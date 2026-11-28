@@ -75,13 +75,13 @@ jobs:
           [[ "$APPLE_TEAM_ID" == "$TEAM_IDENTIFIER" ]]
           umask 077
           keychain="$RUNNER_TEMP/sentlu-release.keychain-db"
-          cert="$(mktemp "$RUNNER_TEMP/sentlu-certificate.XXXXXXXX")"
+          cert="$RUNNER_TEMP/sentlu-release-identity.p12"
           trap 'rm -f "$cert"' EXIT
           printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 -D > "$cert"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
           security set-keychain-settings -lut 14400 "$keychain"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
-          security import "$cert" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security import "$cert" -f pkcs12 -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
           identity="$(security find-identity -v -p codesigning "$keychain" | awk -v team="($TEAM_IDENTIFIER)" '/Developer ID Application:/ && index($0,team) {print $2}')"
