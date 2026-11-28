@@ -89,8 +89,6 @@ struct SidebarView: View {
 	private var headerButton: some View {
 		let activeView = store.activeView
 		let inbox = activeView != nil ? nil : (store.currentInbox ?? (multipleInboxes ? nil : store.inboxAddresses.first))
-		let title = activeView?.name ?? inbox.map { store.label($0) }
-			?? (store.account.map(store.switcherName) ?? "Sentlu")
 		return Button {
 			withAnimation(.snappy(duration: 0.22)) { switcherOpen.toggle() }
 		} label: {
@@ -106,7 +104,7 @@ struct SidebarView: View {
 					avatarStack(store.inboxAddresses, accountID: store.account?.id ?? "", size: 28, step: 15)
 				}
 				VStack(alignment: .leading, spacing: 1) {
-					Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+					Text(store.scopeTitle).font(.system(size: 15, weight: .semibold)).lineLimit(1)
 					Text(activeView.map(viewSummary) ?? inbox?.inboxEmail ?? (multipleInboxes ? addressSummary : (store.account?.email ?? "")))
 						.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 				}
@@ -279,7 +277,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 				ProfileAvatar(key: AvatarCache.key(account: account.id), name: store.accountName(account), size: 32)
 			}
 		} text: {
-			Text(store.switcherName(account)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+			Text(showInboxes ? MailStore.allInboxesTitle : store.switcherName(account)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
 			Text(showInboxes ? "\(account.email) (\(inboxes.count) inboxes)" : account.email)
 				.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 		}

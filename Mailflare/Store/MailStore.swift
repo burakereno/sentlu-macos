@@ -1137,13 +1137,16 @@ final class MailStore {
 	var showsAllInboxes: Bool { activeViewID != nil || (currentInbox == nil && inboxAddresses.count > 1) }
 	var currentInbox: Mailbox? { scopeID.flatMap { id in inboxAddresses.first { $0.id == id } } }
 
+	static let allInboxesTitle = "All Inboxes"
+
 	/// What the sidebar header shows: the chosen inbox, "All Inboxes", or the only inbox there is.
 	var scopeTitle: String {
 		if let view = activeView { return view.name }
 		if let inbox = currentInbox { return label(inbox) }
-		if inboxAddresses.count == 1 { return label(inboxAddresses[0]) }
-		if inboxAddresses.isEmpty, let account { return accountName(account) }
-		return account.map(switcherName) ?? "Inboxes"
+		let inboxes = inboxAddresses
+		if inboxes.count > 1 { return Self.allInboxesTitle }
+		if let inbox = inboxes.first { return label(inbox) }
+		return account.map(accountName) ?? "Sentlu"
 	}
 
 	func setScope(_ id: String?) {
