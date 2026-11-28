@@ -81,14 +81,16 @@ struct SidebarView: View {
 
 	// MARK: Switcher header
 
-	private var multipleInboxes: Bool { store.inboxAddresses.count > 1 }
 	/// The same gutter on the left and the right of the sidebar.
 	static let gutter: CGFloat = 10
 
 	/// The account/inbox in view: pictures, name and address, with a chevron that opens the switcher.
 	private var headerButton: some View {
 		let activeView = store.activeView
-		let inbox = activeView != nil ? nil : (store.currentInbox ?? (multipleInboxes ? nil : store.inboxAddresses.first))
+		let inboxes = store.inboxAddresses
+		let multipleInboxes = inboxes.count > 1
+		let inbox = activeView != nil ? nil : (store.currentInbox ?? (multipleInboxes ? nil : inboxes.first))
+		let accountSubtitle = multipleInboxes ? inboxCountText(inboxes.count) : (store.account?.email ?? "")
 		return Button {
 			withAnimation(.snappy(duration: 0.22)) { switcherOpen.toggle() }
 		} label: {
@@ -101,11 +103,11 @@ struct SidebarView: View {
 					// A single-inbox account (Gmail and the like): the account itself.
 					ProfileAvatar(key: AvatarCache.key(account: account.id), name: store.accountName(account), size: 34)
 				} else {
-					avatarStack(store.inboxAddresses, accountID: store.account?.id ?? "", size: 28, step: 15)
+					avatarStack(inboxes, accountID: store.account?.id ?? "", size: 28, step: 15)
 				}
 				VStack(alignment: .leading, spacing: 1) {
 					Text(store.scopeTitle).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-					Text(activeView.map(viewSummary) ?? inbox?.inboxEmail ?? (multipleInboxes ? addressSummary : (store.account?.email ?? "")))
+					Text(activeView.map(viewSummary) ?? inbox?.inboxEmail ?? accountSubtitle)
 						.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 				}
 				Spacer(minLength: 0)
@@ -142,11 +144,8 @@ struct SidebarView: View {
 		.padding(.horizontal, Self.gutter)
 	}
 
-	/// The first address and how many more there are: "a@x.com +1 more".
-	private var addressSummary: String {
-		let emails = store.inboxAddresses.map(\.inboxEmail)
-		guard let first = emails.first else { return "" }
-		return emails.count > 1 ? "\(first) +\(emails.count - 1) more" : first
+	private func inboxCountText(_ count: Int) -> String {
+		count == 1 ? "1 inbox" : "\(count) inboxes"
 	}
 
 	/// Up to three account pictures, overlapped.
@@ -167,7 +166,7 @@ struct SidebarView: View {
 	/// "2 inboxes · 2 accounts" under a view's name.
 	private func viewSummary(_ view: InboxView) -> String {
 		let inboxes = view.members.count, accounts = view.accountIDs.count
-		return "\(inboxes) inbox\(inboxes == 1 ? "" : "es") · \(accounts) account\(accounts == 1 ? "" : "s")"
+		return "\(inboxCountText(inboxes)) · \(accounts) account\(accounts == 1 ? "" : "s")"
 	}
 
 	/// Up to three pictures, overlapped.
@@ -278,7 +277,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 			}
 		} text: {
 			Text(showInboxes ? MailStore.allInboxesTitle : store.switcherName(account)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-			Text(showInboxes ? "\(account.email) (\(inboxes.count) inboxes)" : account.email)
+			Text(showInboxes ? inboxCountText(inboxes.count) : account.email)
 				.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 		}
 		if showInboxes {
