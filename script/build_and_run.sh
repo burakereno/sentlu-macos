@@ -24,6 +24,9 @@ esac
 app="$PWD/DerivedData/Build/Products/Debug/Sentlu.app"
 xcodebuild -project Mailflare.xcodeproj -scheme Mailflare -configuration Debug \
     -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath DerivedData build 9>&-
+[[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconName' "$app/Contents/Info.plist")" == AppIcon-Dev ]] || {
+    echo "Debug build is missing the DEV icon." >&2; exit 1
+}
 if [[ "$mode" == --test-mail ]]; then
     workspace="${SENTLU_WORKSPACE_DIR:-$PWD/../sentlu-workspace}"
     [[ -f "$workspace/tests/mail-roundtrip.test.mjs" ]] || { echo "Set SENTLU_WORKSPACE_DIR to your Sentlu Workspace checkout." >&2; exit 1; }

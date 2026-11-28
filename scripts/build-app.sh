@@ -33,6 +33,7 @@ check_plist() {
 }
 check_plist CFBundleIdentifier "$BUNDLE_IDENTIFIER"
 check_plist CFBundleExecutable "$EXECUTABLE_NAME"
+check_plist CFBundleIconName AppIcon
 check_plist CFBundleShortVersionString "$APP_VERSION"
 check_plist CFBundleVersion "$APP_BUILD_NUMBER"
 codesign --verify --deep --strict --all-architectures --verbose=2 "$app"

@@ -273,7 +273,7 @@
 		049EB9043088886C00838D5E /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "AppIcon-Dev";
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Mailflare/Mailflare.entitlements;
 				CODE_SIGN_STYLE = Automatic;
@@ -284,7 +284,7 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Mailflare/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Sentlu;
+				INFOPLIST_KEY_CFBundleDisplayName = "Sentlu Dev";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
