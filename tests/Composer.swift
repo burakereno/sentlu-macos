@@ -35,6 +35,49 @@ struct ComposerSmoke {
 		let subject = "Swift composer round trip"
 		let replySubject = "Swift reply round trip"
 		switch role {
+		case "live":
+			for (path, subjects) in [("live-delivery", ["Shared inbox live mail", "Second live message"]),
+									 ("offline-delivery", ["Offline catch-up mail"])] {
+				var control = URLRequest(url: URL(string: server + "/test/" + path)!)
+				// The optional idle regression waits for the real one-minute poll timer to fire.
+				control.timeoutInterval = 100
+				let (data, response) = try await URLSession.shared.data(for: control)
+				guard (response as? HTTPURLResponse)?.statusCode == 204 else {
+					throw NSError(domain: "RealtimeFixture", code: 1,
+								  userInfo: [NSLocalizedDescriptionKey: String(decoding: data, as: UTF8.self)])
+				}
+				try await waitFor("New messages did not appear automatically: " + subjects.joined(separator: ", ")) {
+					Set(subjects).isSubset(of: store.messages.map(\.subject))
+				}
+			}
+			precondition(!store.messages.contains { $0.subject == "Private admin inbox" })
+		case "undo":
+			let titles = ["Undo personal", "Undo shared"]
+			try await waitFor("Both fixture inboxes must load") { Set(titles).isSubset(of: store.messages.map(\.subject)) }
+			let ids = store.messages.filter { titles.contains($0.subject) }.map(\.id)
+			let manager = UndoManager()
+			manager.groupsByEvent = false
+			store.mailUndoManager = manager
+			for step in ["trash", "undo", "redo"] {
+				switch step {
+				case "trash":
+					manager.beginUndoGrouping()
+					store.moveToTrash(ids: ids)
+					manager.endUndoGrouping()
+				case "undo":
+					precondition(manager.canUndo)
+					manager.undo()
+				default:
+					precondition(manager.canRedo)
+					manager.redo()
+				}
+				store.sync()
+				let (data, response) = try await URLSession.shared.data(from: URL(string: server + "/test/" + step)!)
+				guard (response as? HTTPURLResponse)?.statusCode == 204 else {
+					throw NSError(domain: "MailUndoFixture", code: 1,
+								  userInfo: [NSLocalizedDescriptionKey: step + ": " + String(decoding: data, as: UTF8.self)])
+				}
+			}
 		case "send":
 			store.newMessage()
 			guard var draft = store.compose else { fatalError("Composer did not open") }

@@ -28,11 +28,7 @@ enum ChatFiles {
 	static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
 
 	static var supportDirectory: URL {
-		#if DEBUG
-		if let path = ProcessInfo.processInfo.environment["SENTLU_DATA_DIR"] { return URL(fileURLWithPath: path, isDirectory: true) }
-		#endif
-		let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-		return base.appendingPathComponent("Sentlu", isDirectory: true)
+		LocalProfile.directory
 	}
 
 	private static var root: URL { supportDirectory.appendingPathComponent("ChatFiles", isDirectory: true) }

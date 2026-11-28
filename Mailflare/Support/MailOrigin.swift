@@ -3,13 +3,17 @@ import Foundation
 /// Bearer credentials are valid only at the account's own origin. The loopback
 /// exception lets a local workspace run over HTTP without weakening other accounts.
 enum MailOrigin {
+	static func isLoopback(_ host: String?) -> Bool {
+		["localhost", "127.0.0.1", "[::1]", "::1"].contains(host?.lowercased() ?? "")
+	}
+
 	static func server(_ value: String) -> URL? {
 		let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !text.isEmpty else { return nil }
 		let hasScheme = text.contains("://")
 		guard var parts = URLComponents(string: hasScheme ? text : "https://" + text),
 			  let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil else { return nil }
-		let local = ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host.lowercased())
+		let local = isLoopback(host)
 		if !hasScheme && local { parts.scheme = "http" }
 		guard parts.scheme?.lowercased() == "https" || (local && parts.scheme?.lowercased() == "http") else { return nil }
 		return parts.url

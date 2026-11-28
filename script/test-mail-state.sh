@@ -3,5 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-binary="$(python3 tests/build_probe.py tests/MailState.swift "$scratch")"
-SENTLU_DATA_DIR="$scratch/mail" "$binary"
+xcrun swiftc -parse-as-library Mailflare/Support/MailOrigin.swift Mailflare/Support/MailRealtime.swift \
+    script/tests/mail_realtime.swift -o "$scratch/mail-realtime"
+"$scratch/mail-realtime"
+xcrun swiftc -parse-as-library Mailflare/Views/MessageSwipeReader.swift \
+    script/tests/mail_swipe.swift -o "$scratch/mail-swipe"
+"$scratch/mail-swipe"
+for probe in MailState MailUndo NativeTransfers NotificationActions; do
+    binary="$(python3 tests/build_probe.py "tests/$probe.swift" "$scratch")"
+    SENTLU_DATA_DIR="$scratch/$probe-data" "$binary"
+done

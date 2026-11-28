@@ -4,6 +4,10 @@ import MailflareCore
 struct MessageListView: View {
 	@Environment(MailStore.self) private var store
 	@State private var isHoveringFilter = false
+	@FocusState private var listFocused: Bool
+	@AppStorage(LeftSwipeAction.key) private var leftSwipe = LeftSwipeAction.trash
+	@State private var revealedID: String?
+	@State private var swipeOffset: CGFloat = 0
 
 	var body: some View {
 		VStack(spacing: 0) {
@@ -84,7 +88,16 @@ struct MessageListView: View {
 			}
 			.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
 			.focusable()
+			.focused($listFocused)
 			.focusEffectDisabled()
+			.onKeyPress(keys: [.delete, KeyEquivalent("\u{7f}")], phases: .down) { key in
+				guard listFocused, key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
+				let ids = store.multiSelection.isEmpty ? store.selectedID.map { [$0] } ?? [] : Array(store.multiSelection)
+				guard !ids.isEmpty else { return .ignored }
+				closeSwipe()
+				store.moveToTrash(ids: ids)
+				return .handled
+			}
 			.onMoveCommand { direction in
 				guard let i = store.messages.firstIndex(where: { $0.id == store.selectedID }) else {
 					if let first = store.messages.first { store.select(first.id) }
@@ -95,13 +108,23 @@ struct MessageListView: View {
 				store.select(store.messages[next].id)
 				proxy.scrollTo(store.messages[next].id)
 			}
-			.onExitCommand { closeMenu() }
+			.onExitCommand { closeMenu(); closeSwipe() }
 		}
 		.overlay { menuLayer }
 		// Last, so it sees right clicks before anything below; it lets every other event through.
 		.overlay { RightClickCatcher { openMenu(at: $0) } }
-		.onChange(of: store.messages) { _, _ in resync(); loadMoreIfNearEnd() }
+		.onChange(of: store.messages) {
+			if let revealedID, !store.messages.contains(where: { $0.id == revealedID }) { closeSwipe() }
+			resync()
+			loadMoreIfNearEnd()
+		}
 		.onChange(of: listWidth) { _, _ in resync() }
+		.onChange(of: store.sidebar) { closeSwipe() }
+		.onChange(of: store.account?.id) { closeSwipe() }
+		.onChange(of: store.activeViewID) { closeSwipe() }
+		.onChange(of: store.focus) { closeSwipe() }
+		.onChange(of: store.searchText) { closeSwipe() }
+		.onChange(of: leftSwipe) { closeSwipe() }
 		// Older mail stored by the server fetch, which may not change the rows listed yet.
 		.onChange(of: store.total) { _, _ in loadMoreIfNearEnd() }
 		.overlay {
@@ -129,7 +152,10 @@ struct MessageListView: View {
 	/// Called by the scroll observer whenever the list scrolls or is resized; moves the window of
 	/// built rows so a row is a real view by the time it scrolls into sight.
 	private func scrolled(offset: CGFloat, viewport: CGFloat) {
-		if menu != nil, abs(offset - scrollPosition.offset) > 0.5 { menu = nil }
+		if abs(offset - scrollPosition.offset) > 0.5 {
+			if menu != nil { menu = nil }
+			if revealedID != nil { closeSwipe() }
+		}
 		scrollPosition.offset = offset
 		let row = metrics.row(at: offset)
 		if row != firstVisibleRow { firstVisibleRow = row }
@@ -187,32 +213,109 @@ struct MessageListView: View {
 					let index = start + offset
 					let nextIsSelected = messages.indices.contains(index + 1) && (store.multiSelection.isEmpty ? messages[index + 1].id == store.selectedID : store.multiSelection.contains(messages[index + 1].id))
 					let selected = store.multiSelection.isEmpty ? message.id == store.selectedID : store.multiSelection.contains(message.id)
-					MessageRow(
-						message: message, isDraft: store.role(of: message) == "drafts", isSelected: selected,
-						isMenuTarget: menu?.id == message.id,
-						sourceAccount: store.activeViewID == nil ? nil : store.accountID(of: message),
-						showsDivider: index < count - 1 && !selected && !nextIsSelected,
-						height: metrics.height(at: index))
+					row(message, selected: selected, showsDivider: index < count - 1 && !selected && !nextIsSelected, height: metrics.height(at: index))
 						.id(message.id)
-						.onTapGesture {
-							let flags = NSEvent.modifierFlags
-							if flags.contains(.shift) { store.extendSelection(to: message.id) }
-							else if flags.contains(.command) { store.toggleSelection(of: message.id) }
-							else { store.select(message.id) }
-						}
 				}
 			}
 			Color.clear.frame(height: max(metrics.offset(of: count) - metrics.offset(of: end), 0))
 			if count > 0 { footer }
 		}
 		.background(ScrollObserver { offset, viewport in scrolled(offset: offset, viewport: viewport) })
+		.background(MessageSwipeReader(target: swipeTarget, update: updateSwipe, finish: finishSwipe))
 		.padding(.vertical, Self.listInset)
+	}
+
+	private func row(_ message: MessageSummary, selected: Bool, showsDivider: Bool, height: CGFloat) -> some View {
+		let role = store.role(of: message)
+		let offset = revealedID == message.id ? swipeOffset : 0
+		let leftAllowed = leftSwipe == .archive ? role != "archive" : role != "trash"
+		let leftTitle = leftSwipe == .archive ? "Archive" : "Delete"
+		let readTitle = message.seen ? "Mark as Unread" : "Mark as Read"
+		return ZStack {
+			if offset != 0 {
+				let trailing = offset < 0
+				Button {
+					performSwipe(on: message, trailing: trailing)
+				} label: {
+					VStack(spacing: 2) {
+						HIcon(trailing ? (leftSwipe == .archive ? .archive : .trash) : (message.seen ? .markUnread : .markRead), size: 15)
+							.frame(width: 54, height: 24)
+							.background(trailing && leftSwipe == .trash ? Color.red : Color.accentColor, in: Capsule())
+							.foregroundStyle(.white)
+						Text(trailing ? leftTitle : (message.seen ? "Unread" : "Read")).font(.caption).lineLimit(1)
+					}
+					.frame(width: MailSwipeGesture.revealWidth, height: height)
+					.contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+				.accessibilityLabel(trailing ? leftTitle : readTitle)
+				.frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
+			}
+			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menu?.id == message.id,
+					   sourceAccount: store.activeViewID == nil ? nil : store.accountID(of: message),
+					   showsDivider: showsDivider, height: height)
+				.background(AppTheme.background)
+				.onTapGesture {
+					listFocused = true
+					if revealedID != nil { closeSwipe(); return }
+					let flags = NSEvent.modifierFlags
+					if flags.contains(.shift) { store.extendSelection(to: message.id) }
+					else if flags.contains(.command) { store.toggleSelection(of: message.id) }
+					else { store.select(message.id) }
+				}
+				.onDrag { store.dragProvider(for: message.id) }
+				.accessibilityElement(children: .combine)
+				.accessibilityActions {
+					if leftAllowed { Button(leftTitle) { performSwipe(on: message, trailing: true) } }
+					Button(readTitle) { performSwipe(on: message, trailing: false) }
+				}
+				.offset(x: offset)
+		}
+		.clipped()
+	}
+
+	private func swipeTarget(at y: CGFloat) -> MailSwipeTarget? {
+		guard menu == nil, y >= 0, y < metrics.offset(of: store.messages.count) else { return nil }
+		let message = store.messages[metrics.row(at: y)]
+		let role = store.role(of: message)
+		return MailSwipeTarget(id: message.id, account: store.accountID(of: message) ?? store.account?.id ?? "",
+							   allowsLeft: leftSwipe == .archive ? role != "archive" : role != "trash",
+							   startingOffset: revealedID == message.id ? swipeOffset : 0)
+	}
+
+	private func updateSwipe(_ target: MailSwipeTarget, offset: CGFloat) {
+		revealedID = target.id
+		swipeOffset = offset
+	}
+
+	private func finishSwipe(_ target: MailSwipeTarget, offset: CGFloat, result: MailSwipeGesture.Finish) {
+		guard let message = store.messages.first(where: { $0.id == target.id }),
+			  (store.accountID(of: message) ?? store.account?.id ?? "") == target.account else { closeSwipe(); return }
+		switch result {
+		case .close: closeSwipe()
+		case .reveal(let offset):
+			withAnimation(.snappy(duration: 0.18)) { updateSwipe(target, offset: offset) }
+		case .perform: performSwipe(on: message, trailing: offset < 0)
+		}
+	}
+
+	private func performSwipe(on message: MessageSummary, trailing: Bool) {
+		closeSwipe()
+		if !trailing { store.toggleRead(ids: [message.id]) }
+		else if leftSwipe == .archive { store.archive(ids: [message.id]) }
+		else { store.moveToTrash(ids: [message.id]) }
+	}
+
+	private func closeSwipe() {
+		guard revealedID != nil else { return }
+		withAnimation(.snappy(duration: 0.18)) { revealedID = nil; swipeOffset = 0 }
 	}
 
 	// MARK: Right-click menu
 
 	/// Opens the menu on the row under a right click, at the click. A click below the last row does nothing.
 	private func openMenu(at point: CGPoint) {
+		closeSwipe()
 		let y = scrollPosition.offset + point.y - Self.listInset
 		guard y >= 0, y < metrics.offset(of: store.messages.count) else { closeMenu(); return }
 		let message = store.messages[metrics.row(at: y)]

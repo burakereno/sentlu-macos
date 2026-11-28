@@ -374,7 +374,7 @@ index fecbe05..65c3b8d 100644
  	} else {
  		Err(CoreError::server(format!("Revoking the device failed ({})", response.status())))
 diff --git a/src/imap/actions.rs b/src/imap/actions.rs
-index 0b80b24..15d04b5 100644
+index 0b80b24..e1810bb 100644
 --- a/src/imap/actions.rs
 +++ b/src/imap/actions.rs
 @@ -27,19 +27,19 @@ fn uid_set(uids: &[u32]) -> String {
@@ -403,21 +403,110 @@ index 0b80b24..15d04b5 100644
  }
  
  async fn drain<T>(stream: impl futures::Stream<Item = std::result::Result<T, async_imap::error::Error>>) -> Result<()> {
-@@ -69,9 +69,9 @@ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pen
+@@ -59,6 +59,10 @@ async fn store_flags(session: &mut ImapSession, uids: &[u32], flag: &str, on: bo
+ 	.await?
+ }
+ 
++fn current_ids(ctx: &ImapContext<'_>, ids: &[String]) -> Result<Vec<String>> {
++	ids.iter().map(|id| ctx.store.imap_current_id(&ctx.account_id, id)).collect()
++}
++
+ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &PendingAction) -> Result<Outcome> {
+ 	let Ok(payload) = serde_json::from_str::<KeywordAction>(&action.payload) else { return Ok(Outcome::Done) };
+ 	let flag = match payload.keyword.as_str() {
+@@ -68,10 +72,10 @@ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pen
+ 		"$answered" => "\\Answered",
  		_ => return Ok(Outcome::Done),
  	};
- 	let _ = ctx;
+-	let _ = ctx;
 -	for (mailbox, uids) in group_by_mailbox(payload.ids.iter()) {
-+	for ((mailbox, validity), uids) in group_by_mailbox(payload.ids.iter()) {
++	let ids = current_ids(ctx, &payload.ids)?;
++	for ((mailbox, validity), uids) in group_by_mailbox(ids.iter()) {
  		// A folder that no longer exists means the message is gone too.
 -		if !select(session, &mailbox).await? {
 +		if !select(session, &mailbox, validity).await? {
  			continue;
  		}
  		store_flags(session, &uids, flag, payload.value).await?;
-@@ -80,39 +80,37 @@ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pen
+@@ -79,51 +83,169 @@ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pen
+ 	Ok(Outcome::Done)
  }
  
++#[derive(serde::Serialize, serde::Deserialize)]
++pub struct GmailLabel {
++	pub ids: Vec<String>,
++	pub label: String,
++	pub enabled: bool,
++}
++
++impl GmailLabel {
++	pub fn enqueue(&self, store: &crate::store::Store, account: &str) -> Result<()> {
++		if !self.ids.is_empty() {
++			store.enqueue(account, &uuid::Uuid::new_v4().to_string(), "gmailLabel", &serde_json::to_string(self)?, "")?;
++		}
++		Ok(())
++	}
++}
++
++fn label_name(label: &str) -> Result<String> {
++	let name = mailbox_path(label).filter(|p| !p.is_empty() && !p.chars().any(char::is_control))
++		.ok_or_else(|| CoreError::invalid("Choose a Gmail label."))?;
++	Ok(crate::imap::quote(name))
++}
++
++/// Only record additions for messages that did not already have the label.
++async fn missing_label(session: &mut ImapSession, ids: &[String], label: &str) -> Result<std::collections::BTreeSet<String>> {
++	let name = label_name(label)?;
++	let mut missing = std::collections::BTreeSet::new();
++	for ((mailbox, validity), uids) in group_by_mailbox(ids.iter()) {
++		if !select(session, &mailbox, validity).await? { continue; }
++		for chunk in uids.chunks(100) {
++			let query = format!("UID {} NOT X-GM-LABELS {name}", uid_set(chunk));
++			let found = with_timeout(session.uid_search(query)).await?.map_err(CoreError::from)?;
++			for uid in chunk.iter().filter(|uid| found.contains(*uid)) {
++				missing.insert(sync::message_id(&mailbox, validity, *uid));
++			}
++		}
++	}
++	Ok(missing)
++}
++
++pub async fn add_label(ctx: &ImapContext<'_>, ids: &[String], label: &str) -> Result<Vec<String>> {
++	let mut session = ctx.connect().await?;
++	let current = current_ids(ctx, ids)?;
++	let mut missing = missing_label(&mut session, &current, label).await?;
++	let _ = session.logout().await;
++	let requested: std::collections::HashSet<_> = current.iter().collect();
++	for pending in ctx.store.pending_actions(&ctx.account_id)? {
++		if pending.kind != "gmailLabel" || pending.attempts >= MAX_ATTEMPTS { continue; }
++		let action: GmailLabel = serde_json::from_str(&pending.payload)?;
++		if action.label == label {
++			for id in current_ids(ctx, &action.ids)?.into_iter().filter(|id| requested.contains(id)) {
++				if action.enabled { missing.remove(&id); } else { missing.insert(id); }
++			}
++		}
++	}
++	let missing = missing.into_iter().collect::<Vec<_>>();
++	GmailLabel { ids: missing.clone(), label: label.to_string(), enabled: true }.enqueue(ctx.store, &ctx.account_id)?;
++	Ok(missing)
++}
++
++async fn apply_label(session: &mut ImapSession, action: &GmailLabel) -> Result<Outcome> {
++	let name = label_name(&action.label)?;
++	let sign = if action.enabled { '+' } else { '-' };
++	let query = format!("{sign}X-GM-LABELS.SILENT ({name})");
++	for ((mailbox, validity), uids) in group_by_mailbox(action.ids.iter()) {
++		if !select(session, &mailbox, validity).await? { continue; }
++		for chunk in uids.chunks(100) {
++			with_timeout(async {
++				let stream = session.uid_store(uid_set(chunk), &query).await?;
++				drain(stream).await
++			}).await??;
++		}
++	}
++	Ok(Outcome::Done)
++}
++
  async fn expunge(session: &mut ImapSession, uids: &[u32]) -> Result<()> {
 -	store_flags(session, uids, "\\Deleted", true).await?;
 -	// UID EXPUNGE removes only these; plain EXPUNGE would take every \Deleted message.
@@ -444,11 +533,51 @@ index 0b80b24..15d04b5 100644
 +		drain(stream).await
 +	}).await?
 +
++}
++
++/// Parse both allowed forms of COPYUID (tagged OK, or untagged OK for MOVE).
++async fn transfer(session: &mut ImapSession, move_command: bool, uids: &[u32], path: &str) -> Result<Vec<(u32, u32, u32)>> {
++	use async_imap::imap_proto::{Response, ResponseCode, Status, UidSetMember};
++	let verb = if move_command { "MOVE" } else { "COPY" };
++	if path.chars().any(char::is_control) { return Err(CoreError::invalid("Invalid mailbox name.")); }
++	let command = format!("UID {verb} {} {}", uid_set(uids), crate::imap::quote(path));
++	with_timeout(async {
++		let tag = session.run_command(command).await.map_err(CoreError::from)?;
++		let mut mapping = Vec::new();
++		loop {
++			let data = session.read_response().await.map_err(|err| CoreError::Network { message: err.to_string() })?
++				.ok_or_else(|| CoreError::Network { message: "Mail server closed the connection.".into() })?;
++			let (code, done) = match data.parsed() {
++				Response::Done { tag: received, status, code, information } if received == &tag => {
++					if status != &Status::Ok { return Err(CoreError::server(information.as_deref().unwrap_or("The server refused the move."))); }
++					(code, true)
++				}
++				Response::Data { status: Status::Ok, code, .. } => (code, false),
++				_ => continue,
++			};
++			if let Some(ResponseCode::CopyUid(generation, from, to)) = code {
++				// Bound even malformed ranges by our own request size.
++				let expand = |members: &[UidSetMember]| -> Vec<u32> {
++					members.iter().flat_map(|m| match m {
++						UidSetMember::Uid(uid) => *uid..=*uid,
++						UidSetMember::UidRange(range) => range.clone(),
++					}).take(uids.len() + 1).collect()
++				};
++				let from = expand(from);
++				let to = expand(to);
++				if *generation != 0 && from.len() == to.len() && from.len() <= uids.len() &&
++					from.iter().all(|uid| uids.contains(uid)) && to.iter().all(|uid| *uid != 0) {
++					mapping = from.into_iter().zip(to).map(|(a,b)| (a,*generation,b)).collect();
++				}
++			}
++			if done { return Ok(mapping); }
++		}
++	}).await?
  }
  
  async fn moves(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &PendingAction) -> Result<Outcome> {
  	let Ok(payload) = serde_json::from_str::<MoveAction>(&action.payload) else { return Ok(Outcome::Done) };
- 	let _ = ctx;
+-	let _ = ctx;
 -	let can_move = with_timeout(session.capabilities()).await?.map(|c| c.has_str("MOVE")).unwrap_or(false);
 +	let capabilities = with_timeout(session.capabilities()).await?.map_err(CoreError::from)?;
 +	let can_move = capabilities.has_str("MOVE");
@@ -461,7 +590,9 @@ index 0b80b24..15d04b5 100644
  	for (id, target) in &payload.moves {
 -		if let Some((mailbox, uid)) = split_message_id(id) {
 -			groups.entry((mailbox.to_string(), target.clone())).or_default().push(uid);
-+		if let Some((mailbox, validity, uid)) = split_message_id(id) {
++		let current = ctx.store.imap_current_id(&ctx.account_id, id)?;
++		if let Some((mailbox, validity, uid)) = split_message_id(&current) {
++			if mailbox == target { continue; }
 +			groups.entry((mailbox.to_string(), validity, target.clone())).or_default().push(uid);
  		}
  	}
@@ -473,19 +604,44 @@ index 0b80b24..15d04b5 100644
 +		if !select(session, &source, validity).await? {
  			continue;
  		}
- 		let set = uid_set(&uids);
-@@ -137,8 +135,8 @@ async fn moves(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pendin
+-		let set = uid_set(&uids);
+-		let result = if can_move {
+-			with_timeout(session.uid_mv(&set, target_path)).await?.map_err(CoreError::from)
+-		} else {
+-			match with_timeout(session.uid_copy(&set, target_path)).await? {
+-				Ok(()) => expunge(session, &uids).await,
+-				Err(error) => Err(error.into()),
++		let result: Result<()> = async {
++			for slice in uids.chunks(100) {
++				let pairs = transfer(session, can_move, slice, target_path).await?;
++				if !can_move { expunge(session, slice).await?; }
++				let destinations: BTreeMap<_,_> = pairs.into_iter().map(|(old, next_gen, new)|
++					(old, sync::message_id(&target, next_gen, new))).collect();
++				// Even on servers omitting COPYUID, never reuse the old UID for a subsequent edit.
++				let moves = slice.iter().map(|old| (sync::message_id(&source, validity, *old),
++					destinations.get(old).cloned().unwrap_or_default())).collect::<Vec<_>>();
++				ctx.store.record_imap_moves(&ctx.account_id, &moves)?;
+ 			}
+-		};
++			Ok(())
++		}.await;
+ 		if let Err(error) = result {
+ 			if is_transient(&error) {
+ 				return Err(error);
+@@ -136,9 +258,9 @@ async fn moves(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pendin
+ 
  async fn destroy(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &PendingAction) -> Result<Outcome> {
  	let Ok(payload) = serde_json::from_str::<DestroyAction>(&action.payload) else { return Ok(Outcome::Done) };
- 	let _ = ctx;
+-	let _ = ctx;
 -	for (mailbox, uids) in group_by_mailbox(payload.ids.iter()) {
 -		if !select(session, &mailbox).await? {
-+	for ((mailbox, validity), uids) in group_by_mailbox(payload.ids.iter()) {
++	let ids = current_ids(ctx, &payload.ids)?;
++	for ((mailbox, validity), uids) in group_by_mailbox(ids.iter()) {
 +		if !select(session, &mailbox, validity).await? {
  			continue;
  		}
  		expunge(session, &uids).await?;
-@@ -168,7 +166,7 @@ async fn send_or_save(
+@@ -168,7 +290,7 @@ async fn send_or_save(
  ) -> Result<Outcome> {
  	let Ok(mut payload) = serde_json::from_str::<OutgoingAction>(&action.payload) else { return Ok(Outcome::Done) };
  	if payload.submit_attempted {
@@ -494,7 +650,7 @@ index 0b80b24..15d04b5 100644
  			"The app stopped while sending this message. It may have been sent: check Sent, then discard this or retry.".into(),
  		));
  	}
-@@ -208,14 +206,17 @@ async fn send_or_save(
+@@ -208,14 +330,17 @@ async fn send_or_save(
  	ctx.store.update_action_payload(action.seq, &serde_json::to_string(&payload)?)?;
  	match smtp::send(&ctx.config, &ctx.auth, message).await {
  		Ok(()) => {}
@@ -514,7 +670,7 @@ index 0b80b24..15d04b5 100644
  	report.needs_sync = true;
  	// Best effort from here on: the message is already out.
  	if !files_sent_mail(&ctx.config.outgoing.host) {
-@@ -230,20 +231,19 @@ async fn send_or_save(
+@@ -230,41 +355,50 @@ async fn send_or_save(
  /// Removes the draft a saved or sent message replaces.
  async fn delete_replaced(session: &mut ImapSession, payload: &OutgoingAction) -> Result<()> {
  	let Some(old) = payload.message.replaces_draft_id.as_deref() else { return Ok(()) };
@@ -539,8 +695,14 @@ index 0b80b24..15d04b5 100644
  	}
  	let mut session = ctx.connect().await?;
  	for action in pending {
-@@ -252,7 +252,7 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
+ 		let outgoing = matches!(action.kind.as_str(), "send" | "draft");
+ 		let result = match action.kind.as_str() {
  			"keywords" => keywords(ctx, &mut session, &action).await,
++			"gmailLabel" => {
++				let mut label: GmailLabel = serde_json::from_str(&action.payload)?;
++				label.ids = current_ids(ctx, &label.ids)?;
++				apply_label(&mut session, &label).await
++			},
  			"move" => moves(ctx, &mut session, &action).await,
  			"destroy" => destroy(ctx, &mut session, &action).await,
 -			"send" | "draft" => send_or_save(ctx, &mut session, &action, &mut report).await,
@@ -548,7 +710,13 @@ index 0b80b24..15d04b5 100644
  			_ => Ok(Outcome::Failed("Unknown action".into())),
  		};
  		match result {
-@@ -265,6 +265,10 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
+ 			Ok(Outcome::Done) => {
+ 				ctx.store.complete_action(action.seq)?;
+ 				report.flushed += 1;
++				report.needs_sync |= action.kind == "gmailLabel";
+ 				if outgoing {
+ 					report.outbox_changed = true;
+ 					report.needs_sync = true;
  					let _ = std::fs::remove_dir_all(outbox_dir(data_dir, &action.client_id));
  				}
  			}
@@ -559,7 +727,7 @@ index 0b80b24..15d04b5 100644
  			Ok(Outcome::Failed(message)) => {
  				ctx.store.fail_action(action.seq, &message)?;
  				report.outbox_changed |= outgoing;
-@@ -280,5 +284,57 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
+@@ -280,5 +414,96 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
  		}
  	}
  	let _ = session.logout().await;
@@ -585,16 +753,55 @@ index 0b80b24..15d04b5 100644
 +				let capability = if uidplus { "IMAP4rev1 UIDPLUS" } else { "IMAP4rev1" };
 +				let extra = if command.starts_with("SELECT ") {
 +					format!("* OK [UIDVALIDITY {validity}] folder\r\n")
++				} else if command.starts_with("UID SEARCH UID ") {
++					"* SEARCH 7\r\n".into()
 +				} else if command == "CAPABILITY" {
 +					format!("* CAPABILITY {capability}\r\n")
 +				} else { String::new() };
-+				write.write_all(format!("{extra}{tag} OK done\r\n").as_bytes()).await.unwrap();
++				let ok = if command.starts_with("UID COPY 7,8 ") {
++					format!("{tag} OK [COPYUID 23 7:8 51:52] copied\r\n")
++				} else if command.starts_with("UID MOVE 7,8 ") {
++					format!("* OK [COPYUID 23 7:8 51:52] moved\r\n{tag} OK done\r\n")
++				} else { format!("{tag} OK done\r\n") };
++				write.write_all(format!("{extra}{ok}").as_bytes()).await.unwrap();
 +			}
 +			commands
 +		});
 +		let client = async_imap::Client::new(Box::new(client) as Box<dyn Stream>);
 +		let session = client.login("local-test", "local-test").await.unwrap();
 +		(session, responder)
++	}
++
++	#[tokio::test]
++	async fn gmail_label_preserves_existing_memberships_and_never_moves_mail() {
++		let (mut session, server) = fake_folder(true, 22).await;
++		let ids = vec![sync::message_id("m/INBOX", 22, 7), sync::message_id("m/INBOX", 22, 8)];
++		let label = "m/Invoices 2026";
++		let missing = missing_label(&mut session, &ids, label).await.unwrap();
++		assert_eq!(missing.iter().collect::<Vec<_>>(), vec![&ids[0]]);
++		for enabled in [true, false] {
++			apply_label(&mut session, &GmailLabel { ids: missing.iter().cloned().collect(), label: label.into(), enabled }).await.unwrap();
++		}
++		drop(session);
++		let commands = server.await.unwrap();
++		assert!(commands.iter().any(|c| c == r#"UID SEARCH UID 7,8 NOT X-GM-LABELS "Invoices 2026""#));
++		assert!(commands.iter().any(|c| c == r#"UID STORE 7 +X-GM-LABELS.SILENT ("Invoices 2026")"#));
++		assert!(commands.iter().any(|c| c == r#"UID STORE 7 -X-GM-LABELS.SILENT ("Invoices 2026")"#));
++		assert!(!commands.iter().any(|c| c.contains("MOVE") || c.contains("EXPUNGE")));
++		assert!(label_name("m/hello\r\n").is_err());
++	}
++
++	#[tokio::test]
++	async fn moved_messages_keep_the_servers_exact_new_uids() {
++		let (mut session, server) = fake_folder(true, 22).await;
++		for is_move in [true, false] {
++			assert_eq!(transfer(&mut session, is_move, &[7,8], "Custom Folder").await.unwrap(), vec![(7,23,51), (8,23,52)]);
++		}
++		assert!(transfer(&mut session, true, &[7], "Bad\r\nFolder").await.is_err());
++		drop(session);
++		let sent = server.await.unwrap();
++		assert!(sent.iter().any(|cmd| cmd == r#"UID MOVE 7,8 "Custom Folder""#));
++		assert!(sent.iter().any(|cmd| cmd == r#"UID COPY 7,8 "Custom Folder""#));
 +	}
 +
 +	#[tokio::test]
@@ -922,7 +1129,7 @@ index 1651822..b1bb798 100644
  
  	#[test]
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ad1678..950b3b2 100644
+index 5ad1678..0daa144 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -59,6 +59,7 @@ pub trait CoreListener: Send + Sync {
@@ -957,7 +1164,7 @@ index 5ad1678..950b3b2 100644
  			let mut session = ctx.connect().await?;
  			let mailboxes = imap::sync::sync_mailboxes(&ctx, &mut session).await?;
  			self.emit(CoreEvent::MailboxesChanged { account_id: account_id.to_string() });
-@@ -203,18 +208,29 @@ impl Inner {
+@@ -203,18 +208,28 @@ impl Inner {
  	}
  
  	async fn sync(&self, account_id: &str) -> Result<()> {
@@ -969,11 +1176,9 @@ index 5ad1678..950b3b2 100644
  			return self.sync_imap(account_id).await;
  		}
  		let lock = self.lock_for(account_id);
--		let _guard = lock.lock().await;
-+		let _guard = if quick {
-+			let Ok(guard) = lock.try_lock() else { return Ok(()) };
-+			guard
-+		} else { lock.lock().await };
++		// An incoming change may be the last one for a quiet mailbox. Wait for
++		// pending writes so a quick check never silently drops that notification.
+ 		let _guard = lock.lock().await;
  		let ctx = self.context(account_id)?;
 +		if quick && !self.store.has_replayable_actions(account_id)?
 +			&& sync::unchanged(&ctx, account_id).await? {
@@ -991,7 +1196,7 @@ index 5ad1678..950b3b2 100644
  			let mailboxes = sync::sync_mailboxes(&ctx, account_id).await?;
  			self.emit(CoreEvent::MailboxesChanged { account_id: account_id.to_string() });
  			// Deltas when the server keeps a change log; otherwise (or when the
-@@ -246,6 +262,59 @@ impl Inner {
+@@ -246,6 +261,59 @@ impl Inner {
  	}
  
  	/// Verifies `secret` against the first session URL that answers and stores the account.
@@ -1051,7 +1256,7 @@ index 5ad1678..950b3b2 100644
  	async fn add_account(&self, email: &str, secret: &str, candidates: Vec<String>, auth_kind: &str) -> Result<Account> {
  		let credentials = Credentials { username: email.to_string(), secret: secret.to_string() };
  		let mut last_error = None;
-@@ -269,21 +338,33 @@ impl Inner {
+@@ -269,21 +337,33 @@ impl Inner {
  			});
  		};
  		let server = url::Url::parse(&candidate).map(|u| u.origin().ascii_serialization()).unwrap_or(candidate);
@@ -1092,7 +1297,7 @@ index 5ad1678..950b3b2 100644
  			id: &id,
  			email,
  			display_name: &display_name,
-@@ -293,29 +374,40 @@ impl Inner {
+@@ -293,29 +373,40 @@ impl Inner {
  			download_url: &session.download_url,
  			upload_url: &session.upload_url,
  			jmap_account_id: &session.account_id,
@@ -1144,7 +1349,7 @@ index 5ad1678..950b3b2 100644
  		}
  		if report.outbox_changed {
  			self.emit(CoreEvent::OutboxChanged { account_id: account_id.to_string() });
-@@ -367,6 +459,13 @@ impl MailCore {
+@@ -367,6 +458,13 @@ impl MailCore {
  			.user_agent(concat!("Mailflare-Mobile/", env!("CARGO_PKG_VERSION")))
  			.connect_timeout(Duration::from_secs(15))
  			.timeout(Duration::from_secs(60))
@@ -1158,7 +1363,7 @@ index 5ad1678..950b3b2 100644
  			.https_only(false) // enforced per URL by jmap::require_secure (loopback may be http)
  			.build()
  			.map_err(|e| CoreError::Network { message: e.to_string() })?;
-@@ -376,8 +475,9 @@ impl MailCore {
+@@ -376,8 +474,9 @@ impl MailCore {
  			.enable_all()
  			.build()
  			.map_err(|e| CoreError::Storage { message: e.to_string() })?;
@@ -1169,7 +1374,7 @@ index 5ad1678..950b3b2 100644
  				data_dir: dir,
  				store,
  				http,
-@@ -386,7 +486,10 @@ impl MailCore {
+@@ -386,7 +485,10 @@ impl MailCore {
  				locks: Mutex::new(HashMap::new()),
  			}),
  			runtime,
@@ -1181,7 +1386,7 @@ index 5ad1678..950b3b2 100644
  	}
  
  	pub fn set_listener(&self, listener: Option<Arc<dyn CoreListener>>) {
-@@ -483,7 +586,7 @@ impl MailCore {
+@@ -483,7 +585,7 @@ impl MailCore {
  			for origin in device::origins(&email, server_url.as_deref())? {
  				match device::login(&inner.http, &origin, body.clone()).await {
  					Ok(Some(device::DeviceLogin::Key { key, session_url })) => {
@@ -1190,7 +1395,7 @@ index 5ad1678..950b3b2 100644
  						return Ok(PasswordSignIn::SignedIn { account });
  					}
  					Ok(Some(device::DeviceLogin::Mfa { challenge_token })) => {
-@@ -519,7 +622,7 @@ impl MailCore {
+@@ -519,7 +621,7 @@ impl MailCore {
  		self.run(move |inner| async move {
  			let body = device::mfa_body(&challenge_token, code.trim(), &device_name);
  			match device::login(&inner.http, &server_url, body).await? {
@@ -1199,7 +1404,7 @@ index 5ad1678..950b3b2 100644
  				Some(device::DeviceLogin::Mfa { .. }) => Err(CoreError::Auth { message: "The code was not accepted.".into() }),
  				None => Err(CoreError::Discovery { message: "The server stopped answering this sign-in. Start again.".into() }),
  			}
-@@ -527,28 +630,21 @@ impl MailCore {
+@@ -527,28 +629,21 @@ impl MailCore {
  		.await
  	}
  
@@ -1242,7 +1447,35 @@ index 5ad1678..950b3b2 100644
  	}
  
  	/// Registers this device's APNs token for new-mail pushes.
-@@ -685,7 +781,7 @@ impl MailCore {
+@@ -599,6 +694,27 @@ impl MailCore {
+ 		Ok(folders::support(true, &config.incoming.host))
+ 	}
+ 
++	/// Apply a Gmail label without moving the source message; returns the IDs this edit added.
++	pub async fn add_gmail_label(&self, account_id: String, message_ids: Vec<String>, label_id: String) -> Result<Vec<String>> {
++		self.check_gmail_label(&account_id, &label_id)?;
++		let id = account_id.clone();
++		let changed = self.run(move |inner| async move {
++			let lock = inner.lock_for(&id);
++			let _guard = lock.lock().await;
++			imap::actions::add_label(&inner.imap_context(&id).await?, &message_ids, &label_id).await
++		}).await?;
++		if !changed.is_empty() { self.schedule_flush(account_id); }
++		Ok(changed)
++	}
++
++	/// Undo/redo already knows exactly which UIDs changed. Queue the inverse even when offline.
++	pub fn set_gmail_label(&self, account_id: String, message_ids: Vec<String>, label_id: String, enabled: bool) -> Result<()> {
++		self.check_gmail_label(&account_id, &label_id)?;
++		imap::actions::GmailLabel { ids: message_ids, label: label_id, enabled }.enqueue(&self.inner.store, &account_id)?;
++		self.schedule_flush(account_id);
++		Ok(())
++	}
++
+ 	/// Creates a folder under `parent_id` (an account's top-level mailbox when None), then re-reads the list.
+ 	pub async fn create_folder(&self, account_id: String, parent_id: Option<String>, name: String) -> Result<()> {
+ 		self.run(move |inner| async move {
+@@ -685,7 +801,7 @@ impl MailCore {
  			if inner.is_imap(&account_id)? {
  				inner.sync_quick_imap(&account_id).await
  			} else {
@@ -1251,7 +1484,50 @@ index 5ad1678..950b3b2 100644
  			}
  		})
  		.await
-@@ -799,6 +895,8 @@ impl MailCore {
+@@ -717,7 +833,14 @@ impl MailCore {
+ 	}
+ 
+ 	pub fn message_summary(&self, account_id: String, message_id: String) -> Result<Option<MessageSummary>> {
+-		self.inner.store.summary(&account_id, &message_id)
++		let store = &self.inner.store;
++		if imap::sync::split_message_id(&message_id).is_some() && self.inner.is_imap(&account_id)? {
++			let current = store.imap_current_id(&account_id, &message_id)?;
++			if current != message_id {
++				if let Some(found) = store.summary(&account_id, &current)? { return Ok(Some(found)); }
++			}
++		}
++		store.summary(&account_id, &message_id)
+ 	}
+ 
+ 	/// The AI summary saved for a message, if one was made.
+@@ -750,6 +873,11 @@ impl MailCore {
+ 		self.set_keyword(account_id, message_ids, "$flagged", flagged)
+ 	}
+ 
++	/// Cheap local check: a live connection can skip an idle server poll, but queued writes still need retries.
++	pub fn has_replayable_actions(&self, account_id: String) -> Result<bool> {
++		self.inner.store.has_replayable_actions(&account_id)
++	}
++
+ 	pub fn pending_action_count(&self, account_id: String) -> Result<u32> {
+ 		Ok(self.inner.store.pending_actions(&account_id)?.len() as u32)
+ 	}
+@@ -761,6 +889,14 @@ impl MailCore {
+ }
+ 
+ impl MailCore {
++	fn check_gmail_label(&self, account_id: &str, label: &str) -> Result<()> {
++		if self.folder_support(account_id.to_string())?.noun != "label" ||
++			!self.inner.store.mailboxes(account_id)?.iter().any(|b| b.id == label && b.role.is_none() && imap::sync::mailbox_path(label).is_some()) {
++			return Err(CoreError::invalid("Choose a label from this Gmail account."));
++		}
++		Ok(())
++	}
++
+ 	fn set_keyword(&self, account_id: String, message_ids: Vec<String>, keyword: &str, value: bool) -> Result<()> {
+ 		let client_id = uuid::Uuid::new_v4().to_string();
+ 		let payload = serde_json::to_string(&actions::KeywordAction { ids: message_ids.clone(), keyword: keyword.into(), value })?;
+@@ -799,6 +935,8 @@ impl MailCore {
  			send,
  			uploaded: vec![],
  			draft_id: None,
@@ -1260,7 +1536,7 @@ index 5ad1678..950b3b2 100644
  			submit_attempted: false,
  		})?;
  		self.inner.store.enqueue(&account_id, &client_id, if send { "send" } else { "draft" }, &payload, &summary)?;
-@@ -987,3 +1085,194 @@ impl MailCore {
+@@ -987,3 +1125,194 @@ impl MailCore {
  		.await
  	}
  }
@@ -1538,7 +1814,7 @@ index ea49067..30b81ee 100644
 +	}
 +}
 diff --git a/src/store.rs b/src/store.rs
-index 632cb8c..1c806b7 100644
+index 632cb8c..496eb50 100644
 --- a/src/store.rs
 +++ b/src/store.rs
 @@ -10,7 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -1546,7 +1822,7 @@ index 632cb8c..1c806b7 100644
  use crate::types::{Account, Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
  
 -const SCHEMA_VERSION: i32 = 7;
-+const SCHEMA_VERSION: i32 = 9;
++const SCHEMA_VERSION: i32 = 10;
  
  const SCHEMA_V1: &str = r#"
  CREATE TABLE accounts (
@@ -1595,7 +1871,7 @@ index 632cb8c..1c806b7 100644
  			Ok(())
  		})
  	}
-@@ -377,6 +384,29 @@ impl Store {
+@@ -377,6 +384,54 @@ impl Store {
  	}
  
  	/// Ids of the messages held locally for a mailbox.
@@ -1616,6 +1892,31 @@ index 632cb8c..1c806b7 100644
 +		})
 +	}
 +
++	/// IMAP gives a moved message a new UID. Keep prior references usable by queued edits and Undo.
++	pub fn record_imap_moves(&self, account: &str, moves: &[(String, String)]) -> Result<()> {
++		self.write(|conn| {
++			let tx = conn.transaction()?;
++			for (old, new) in moves {
++				tx.execute("UPDATE imap_moved_uids SET current_id=?3 WHERE account_id=?1 AND current_id=?2", params![account, old, new])?;
++				tx.execute("INSERT INTO imap_moved_uids(account_id,original_id,current_id) VALUES(?1,?2,?3)
++					ON CONFLICT(account_id,original_id) DO UPDATE SET current_id=excluded.current_id", params![account, old, new])?;
++			}
++			tx.commit()?;
++			Ok(())
++		})
++	}
++
++	pub fn imap_current_id(&self, account: &str, id: &str) -> Result<String> {
++		let found: Option<String> = self.read(|conn| Ok(conn.query_row(
++			"SELECT current_id FROM imap_moved_uids WHERE account_id=?1 AND original_id=?2",
++			params![account, id], |row| row.get(0)).optional()?))?;
++		match found {
++			Some(current) if current.is_empty() => Err(crate::error::CoreError::invalid("The IMAP server did not identify the moved message. Open its folder to select it again.")),
++			Some(current) => Ok(current),
++			None => Ok(id.to_string()),
++		}
++	}
++
 +	pub fn has_replayable_actions(&self, account_id: &str) -> Result<bool> {
 +		self.read(|conn| Ok(conn.query_row(
 +			"SELECT EXISTS(SELECT 1 FROM actions WHERE account_id=?1 AND attempts < ?2)",
@@ -1625,7 +1926,7 @@ index 632cb8c..1c806b7 100644
  	pub fn message_ids_in_mailbox(&self, account_id: &str, mailbox_id: &str) -> Result<Vec<String>> {
  		self.read(|conn| {
  			let mut stmt = conn.prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND mailbox_id = ?2")?;
-@@ -446,10 +476,11 @@ impl Store {
+@@ -446,10 +501,11 @@ impl Store {
  	pub fn endpoint(&self, account_id: &str) -> Result<AccountEndpoint> {
  		self.read(|conn| {
  			conn.query_row(
@@ -1638,7 +1939,7 @@ index 632cb8c..1c806b7 100644
  						email: row.get(0)?,
  						api_url: row.get(1)?,
  						jmap_account_id: row.get(2)?,
-@@ -464,12 +495,41 @@ impl Store {
+@@ -464,12 +520,41 @@ impl Store {
  		})
  	}
  
@@ -1683,7 +1984,7 @@ index 632cb8c..1c806b7 100644
  			tx.commit()?;
  			Ok(())
  		})
-@@ -804,6 +864,14 @@ impl Store {
+@@ -804,6 +889,14 @@ impl Store {
  		})
  	}
  
@@ -1698,7 +1999,7 @@ index 632cb8c..1c806b7 100644
  	pub fn fail_action(&self, seq: i64, error: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
-@@ -921,6 +989,17 @@ impl Store {
+@@ -921,6 +1014,17 @@ impl Store {
  
  /// Milestone 2: identities, moves, deletes and the send/draft outbox.
  impl Store {
@@ -1716,7 +2017,7 @@ index 632cb8c..1c806b7 100644
  	pub fn email_state(&self, account_id: &str) -> Result<Option<String>> {
  		self.read(|conn| {
  			Ok(conn
-@@ -946,6 +1025,7 @@ impl Store {
+@@ -946,6 +1050,7 @@ impl Store {
  		})
  	}
  
@@ -1724,7 +2025,7 @@ index 632cb8c..1c806b7 100644
  	pub fn set_auth_kind(&self, account_id: &str, kind: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute("UPDATE accounts SET auth_kind = ?2 WHERE id = ?1", params![account_id, kind])?;
-@@ -1086,8 +1166,12 @@ impl Store {
+@@ -1086,8 +1191,12 @@ impl Store {
  	pub fn reset_action(&self, account_id: &str, client_id: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
@@ -1739,7 +2040,7 @@ index 632cb8c..1c806b7 100644
  			)?;
  			Ok(())
  		})
-@@ -1186,7 +1270,22 @@ fn migrate(conn: &Connection) -> Result<()> {
+@@ -1186,7 +1295,30 @@ fn migrate(conn: &Connection) -> Result<()> {
  		conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
  	}
  	if version < 7 {
@@ -1759,11 +2060,19 @@ index 632cb8c..1c806b7 100644
 +			CREATE TABLE imap_generations (
 +				account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 +				mailbox_id TEXT NOT NULL, validity INTEGER NOT NULL, PRIMARY KEY(account_id,mailbox_id));
++			PRAGMA user_version = 9; COMMIT;"))?;
++	}
++	if version < 10 {
++		conn.execute_batch(&format!("BEGIN;
++			CREATE TABLE imap_moved_uids (
++				account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
++				original_id TEXT NOT NULL, current_id TEXT NOT NULL, PRIMARY KEY(account_id, original_id));
++			CREATE INDEX imap_moved_current ON imap_moved_uids(account_id, current_id);
 +			PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
  	}
  	Ok(())
  }
-@@ -1227,7 +1326,7 @@ mod tests {
+@@ -1227,7 +1359,7 @@ mod tests {
  				download_url: "",
  				upload_url: "",
  				jmap_account_id: "u1",
@@ -1772,7 +2081,7 @@ index 632cb8c..1c806b7 100644
  			.unwrap();
  		let mailbox = |id: &str, role: Option<&str>| Mailbox {
  			id: id.into(),
-@@ -1243,6 +1342,65 @@ mod tests {
+@@ -1243,6 +1375,83 @@ mod tests {
  		(dir, store)
  	}
  
@@ -1822,6 +2131,24 @@ index 632cb8c..1c806b7 100644
 +		let queued = store.pending_actions("a").unwrap();
 +		assert_eq!(queued[0].attempts, 0);
 +		assert_eq!(serde_json::from_str::<serde_json::Value>(&queued[0].payload).unwrap()["submit_attempted"], false);
++	}
++
++	#[test]
++	fn imap_undo_and_redo_follow_moved_uids_after_reopen() {
++		let (dir, store) = store();
++		let inbox = "v1/m/INBOX:7";
++		let trash = "v3/m/Trash:51";
++		let restored = "v1/m/INBOX:99";
++		store.record_imap_moves("a", &[(inbox.into(), trash.into())]).unwrap();
++		drop(store);
++		let store = Store::open(&dir.path().join("t.sqlite")).unwrap();
++		assert_eq!(store.imap_current_id("a", inbox).unwrap(), trash);
++		store.record_imap_moves("a", &[(trash.into(), restored.into())]).unwrap();
++		assert_eq!(store.imap_current_id("a", inbox).unwrap(), restored);
++		assert_eq!(store.imap_current_id("a", trash).unwrap(), restored);
++		assert_eq!(store.imap_current_id("another-account", inbox).unwrap(), inbox);
++		store.record_imap_moves("a", &[(restored.into(), String::new())]).unwrap();
++		assert!(store.imap_current_id("a", inbox).is_err());
 +	}
 +
 +	#[test]

@@ -15,9 +15,10 @@ def build_probe(source, directory):
     contents = Path(directory).resolve() / (name + ".app") / "Contents"
     binary = contents / "MacOS" / name
     binary.parent.mkdir(parents=True, exist_ok=True)
+    declarations = plistlib.loads((products / "Sentlu.app/Contents/Info.plist").read_bytes()).get("UTExportedTypeDeclarations", [])
     (contents / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleIdentifier": "com.sentlu.tests." + uuid.uuid4().hex,
-        "CFBundlePackageType": "APPL", "CFBundleExecutable": name,
+        "CFBundlePackageType": "APPL", "CFBundleExecutable": name, "UTExportedTypeDeclarations": declarations,
     }))
     subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-I", products, "-I", products / "include",
                     "-Xlinker", "-rpath", "-Xlinker", library.parent, library, source, "-o", binary], check=True)

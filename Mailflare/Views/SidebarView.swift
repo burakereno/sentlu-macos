@@ -64,6 +64,9 @@ struct SidebarView: View {
 			header
 				.opacity(switcherOpen ? 0 : 1)
 				.allowsHitTesting(!switcherOpen)
+			composeButton
+				.padding(.horizontal, Self.gutter)
+				.padding(.vertical, 8)
 			ScrollView {
 				VStack(alignment: .leading, spacing: 2) {
 					topList
@@ -72,10 +75,9 @@ struct SidebarView: View {
 				.padding(.horizontal, Self.gutter)
 				.padding(.bottom, 12)
 			}
-			// A click anywhere else closes the account dropdown.
-			.overlay {
-				if switcherOpen { Color.clear.contentShape(Rectangle()).onTapGesture { closeSwitcher() } }
-			}
+		}
+		.overlay {
+			if switcherOpen { Color.clear.contentShape(Rectangle()).onTapGesture { closeSwitcher() } }
 		}
 	}
 
@@ -333,6 +335,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 						   isSelected: store.settingsPage == nil && store.focus == nil && store.sidebar == kind.item) {
 					store.openTopItem(kind.item)
 				}
+				.modifier(SidebarMailDrop(target: kind == .archive ? .archive(account: nil, inbox: nil) : nil))
 				if kind == .today { customTabRows }
 			}
 		}
@@ -365,6 +368,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 				) {
 					if let group { store.openGroupItem(kind.item, in: group) } else { store.openTopItem(kind.item) }
 				}
+				.modifier(SidebarMailDrop(target: kind == .archive ? .archive(account: accountID, inbox: inbox?.id) : nil))
 			}
 		}
 	}
@@ -380,6 +384,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		) {
 			if let group { store.openGroupItem(item, in: group) } else { store.openTopItem(item) }
 		}
+		.modifier(SidebarMailDrop(target: MailStore.isPending(box) ? nil : .folder(box)))
 		// Shown before the server has made it.
 		.opacity(MailStore.isPending(box) ? 0.5 : 1)
 		.contextMenu {
@@ -566,7 +571,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 				}
 				.buttonStyle(.plain)
 				.help("Settings (⌘,)")
-				composeButton
 			}
 			HStack(spacing: 6) {
 				Text("\(store.displayBrandName) v\(MailStore.appVersion)").font(Typography.meta.weight(.medium)).foregroundStyle(.tertiary).lineLimit(1)
@@ -585,7 +589,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		.padding(.horizontal, Self.gutter * 2).padding(.top, 8).padding(.bottom, 12)
 	}
 
-	/// New Message, the primary action, below Settings and clear of the footer text.
 	private var composeButton: some View {
 		Button { store.newMessage() } label: {
 			HStack(spacing: 6) {
@@ -602,7 +605,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 			}
 		}
 		.help(store.minimizedDraft == nil ? "New Message (⌘N)" : "Continue your draft (⌘N)")
-		.padding(.top, 6).padding(.bottom, 10)
 	}
 
 	/// A newer release and the button that installs it, or how the install is going.

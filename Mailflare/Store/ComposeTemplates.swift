@@ -15,8 +15,7 @@ final class ComposeTemplates {
 	private(set) var items: [Template] = []
 
 	private static var file: URL {
-		FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-			.appendingPathComponent("Sentlu/templates.json")
+		LocalProfile.directory.appendingPathComponent("templates.json")
 	}
 
 	init() {

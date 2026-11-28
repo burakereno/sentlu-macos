@@ -13,7 +13,38 @@ enum NotificationSettings {
 	static func flag(_ key: String) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
 }
 
-/// Local notifications for new inbox mail, and the Dock badge. The store polls every account and
+/// Notification payloads keep the account and its raw message ID together, even in unified views.
+struct MailNotificationAction: Equatable, Sendable {
+	enum Kind { case open, reply, markRead }
+	let kind: Kind
+	let accountID: String
+	let messageID: String?
+
+	static let categoryID = "sentlu.message"
+	static let replyID = "sentlu.message.reply"
+	static let markReadID = "sentlu.message.mark-read"
+
+	static var category: UNNotificationCategory {
+		let reply = UNNotificationAction(identifier: replyID, title: "Reply", options: [.foreground])
+		let read = UNNotificationAction(identifier: markReadID, title: "Mark as Read", options: [])
+		return UNNotificationCategory(identifier: categoryID, actions: [reply, read], intentIdentifiers: [], options: [])
+	}
+
+	init?(identifier: String, userInfo: [AnyHashable: Any]) {
+		guard let account = userInfo["account"] as? String, !account.isEmpty else { return nil }
+		let message = (userInfo["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+		switch identifier {
+		case UNNotificationDefaultActionIdentifier where message != nil || userInfo["summary"] as? Bool == true: kind = .open
+		case Self.replyID where message != nil: kind = .reply
+		case Self.markReadID where message != nil: kind = .markRead
+		default: return nil
+		}
+		accountID = account
+		messageID = message
+	}
+}
+
+/// Local notifications for new inbox mail, and the Dock badge. The store
 /// hands each account's inbox here after a sync; mail that was not in the previous look, is unread
 /// and arrived in the last day is announced. The first look at an account only records what is there.
 @MainActor
@@ -31,8 +62,7 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 		UserDefaults.standard.set(Array(mutedAccounts), forKey: "notificationMutedAccounts")
 	}
 
-	/// Called with the account and message ids when a notification is clicked.
-	@ObservationIgnored var open: (String, String) -> Void = { _, _ in }
+	@ObservationIgnored var handle: (MailNotificationAction) async -> Void = { _ in }
 	@ObservationIgnored private var known: [String: Set<String>] = [:]
 	@ObservationIgnored private let center = UNUserNotificationCenter.current()
 
@@ -43,6 +73,7 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 	override init() {
 		super.init()
 		center.delegate = self
+		center.setNotificationCategories([MailNotificationAction.category])
 		// The permission is changed in System Settings, so look again whenever the app comes back.
 		NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
 			Task { @MainActor in await self?.refreshAuthorization() }
@@ -104,7 +135,7 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 		let fresh = inbox.filter { !previous.contains($0.id) && !$0.seen && $0.date > cutoff }
 		guard !fresh.isEmpty else { return }
 		if fresh.count > Self.individualLimit {
-			post(id: "summary-\(accountID)-\(Int(Date().timeIntervalSince1970))", accountID: accountID, messageID: fresh[0].id,
+			post(id: "summary-\(accountID)-\(Int(Date().timeIntervalSince1970))", accountID: accountID, messageID: nil,
 				title: "\(fresh.count) new messages", body: accountLabel ?? "", accountLabel: nil)
 		} else {
 			for message in fresh {
@@ -117,13 +148,18 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 		}
 	}
 
-	private func post(id: String, accountID: String, messageID: String, title: String, body: String, accountLabel: String?) {
+	private func post(id: String, accountID: String, messageID: String?, title: String, body: String, accountLabel: String?) {
 		let content = UNMutableNotificationContent()
 		content.title = title
 		if let accountLabel { content.subtitle = accountLabel }
 		content.body = body
 		content.threadIdentifier = accountID
-		content.userInfo = ["account": accountID, "message": messageID]
+		if let messageID {
+			content.categoryIdentifier = MailNotificationAction.categoryID
+			content.userInfo = ["account": accountID, "message": messageID]
+		} else {
+			content.userInfo = ["account": accountID, "summary": true]
+		}
 		if NotificationSettings.flag(NotificationSettings.soundKey) { content.sound = .default }
 		center.add(UNNotificationRequest(identifier: accountID + "\n" + id, content: content, trigger: nil))
 	}
@@ -149,8 +185,7 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 	}
 
 	nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-		let info = response.notification.request.content.userInfo
-		guard let account = info["account"] as? String, let message = info["message"] as? String else { return }
-		await MainActor.run { self.open(account, message) }
+		guard let action = MailNotificationAction(identifier: response.actionIdentifier, userInfo: response.notification.request.content.userInfo) else { return }
+		await handle(action)
 	}
 }

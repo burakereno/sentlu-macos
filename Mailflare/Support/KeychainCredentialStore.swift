@@ -7,8 +7,8 @@ import Security
 final class KeychainCredentialStore: CredentialStore {
 	private let service: String
 
-	init(service: String = "com.sentlu.macos.account") {
-		self.service = service
+	init(service: String = "account") {
+		self.service = "\(LocalProfile.identifier).\(service)"
 	}
 
 	private func query(_ accountId: String) -> [String: Any] {

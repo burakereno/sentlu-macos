@@ -3,6 +3,7 @@ import MailflareCore
 
 struct RootView: View {
 	@Environment(MailStore.self) private var store
+	@Environment(\.openWindow) private var openWindow
 
 	var body: some View {
 		Group {
@@ -18,9 +19,23 @@ struct RootView: View {
 			case .connecting: AppTheme.background
 			}
 		}
-		// Hidden only while the saved account is being looked for, so neither view flashes up first.
-		.background(WindowVisibility(isVisible: store.phase != .connecting))
+		// A background notification can mark mail read without bringing up a window.
+		.background(WindowVisibility(isVisible: store.phase != .connecting && !store.backgroundNotificationLaunch))
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.willBecomeActiveNotification)) { _ in
+			store.backgroundNotificationLaunch = false
+		}
 		.background(MovableByBackground(isOn: store.phase == .signedOut))
+		.onAppear {
+			store.presentNotificationWindow = { [openWindow] in
+				NSApp.activate(ignoringOtherApps: true)
+				if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.sheetParent == nil && !($0 is NSPanel) }) {
+					if window.isMiniaturized { window.deminiaturize(nil) }
+					window.makeKeyAndOrderFront(nil)
+				} else {
+					openWindow(id: "main")
+				}
+			}
+		}
 	}
 }
 
@@ -54,6 +69,7 @@ struct ContentView: View {
 	@State private var sidebarWidthAtDragStart: Double?
 	@FocusState private var searchFocused: Bool
 	@State private var moreOpen = false
+	@Environment(\.undoManager) private var undoManager
 	@Environment(\.colorScheme) private var colorScheme
 	@AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
 
@@ -67,6 +83,7 @@ struct ContentView: View {
 		GeometryReader { proxy in
 			mainContent
 				.frame(width: proxy.size.width, height: proxy.size.height)
+				.onChange(of: undoManager, initial: true) { _, manager in store.mailUndoManager = manager }
 				.onChange(of: proxy.size.width, initial: true) { _, width in windowWidth = width }
 		}
 	}

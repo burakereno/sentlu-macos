@@ -25,7 +25,7 @@ final class AppUpdater {
 
 	static let repository = Bundle.main.object(forInfoDictionaryKey: "SentluUpdateRepository") as? String ?? "burakereno/sentlu-macos"
 	private static let checkInterval: Duration = .seconds(6 * 60 * 60)
-	private let credentials = KeychainCredentialStore(service: "com.sentlu.macos.updates")
+	private let credentials = KeychainCredentialStore(service: "updates")
 	private static let network = URLSession(configuration: .ephemeral, delegate: ReleaseRedirects(), delegateQueue: nil)
 	@ObservationIgnored private var lookup: Task<Release?, Error>?
 	private(set) var accessMessage: String?
@@ -55,6 +55,12 @@ final class AppUpdater {
 
 	/// Looks up the latest release. A check the user asked for reports when there is nothing new.
 	func check(userInitiated: Bool = true) async {
+		#if DEBUG
+		if Bundle.main.bundleIdentifier == "com.sentlu.macos.dev", ProcessInfo.processInfo.environment["SENTLU_UPDATE_FEED"] == nil {
+			if userInitiated { alert("Sentlu Dev", "Build the app locally to update this development copy.") }
+			return
+		}
+		#endif
 		do {
 			let task: Task<Release?, Error>
 			if let lookup { task = lookup } else {

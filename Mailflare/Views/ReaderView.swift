@@ -114,17 +114,8 @@ private struct MessageDetail: View {
 						Divider().overlay(AppTheme.cardStroke)
 						ScrollView(.horizontal) {
 							HStack(spacing: 8) {
-								ForEach(body.attachments) { a in
-									Button { store.save(a) } label: {
-										HStack(spacing: 6) {
-											HIcon(.attachment, size: 14)
-											Text(a.displayName).font(Typography.notice).lineLimit(1)
-											Text(ByteCountFormatter.string(fromByteCount: Int64(a.size), countStyle: .file))
-												.font(Typography.meta).foregroundStyle(.secondary)
-										}
-										.noticeSurface(radius: 10)
-									}
-									.buttonStyle(.light).help("Save \(a.displayName)…")
+								ForEach(body.attachments) { attachment in
+									ReceivedAttachmentView(attachment: attachment, source: source)
 								}
 							}
 							.padding(12)

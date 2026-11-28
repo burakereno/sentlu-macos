@@ -314,6 +314,7 @@ private struct GeneralSettings: View {
 	@AppStorage(ReadingSettings.autoCheckUpdatesKey) private var autoCheck = true
 	@AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
 	@AppStorage(MessageAppearance.adaptKey) private var adaptColors = true
+	@AppStorage(LeftSwipeAction.key) private var leftSwipe = LeftSwipeAction.trash
 	@AppStorage(ReadingSettings.markReadDelayKey) private var markReadDelay = 0
 	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemote = false
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
@@ -344,6 +345,8 @@ private struct GeneralSettings: View {
 				isOn: $adaptColors)
 		}
 		SettingsGroup(title: "Emails") {
+			SettingsPicker(title: "Swipe left", options: [("Move to Trash", LeftSwipeAction.trash), ("Archive", .archive)], selection: $leftSwipe)
+			SettingsDivider()
 			SettingsToggle(
 				title: "Show avatars in the email list",
 				detail: "Show a contact picture or the sender’s initial.",
@@ -396,7 +399,7 @@ private struct NotificationSettingsPage: View {
 	}
 
 	var body: some View {
-		SettingsGroup(title: "Notifications", footer: "Sentlu checks every account for new mail about once a minute while it is open. Each account can be muted on its page under Accounts.") {
+			SettingsGroup(title: "Notifications", footer: "Sentlu can notify you about new mail while the app is open. To mute an account, open its page under Accounts.") {
 			SettingsToggle(title: "Allow notifications", detail: allowDetail, isOn: allowSwitch)
 			SettingsDivider()
 			SettingsRow {
