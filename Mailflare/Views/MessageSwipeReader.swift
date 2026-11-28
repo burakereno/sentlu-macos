@@ -15,6 +15,10 @@ struct MailSwipeGesture {
 	private var y: CGFloat = 0
 	let startingOffset: CGFloat
 
+	init(startingOffset: CGFloat) {
+		self.startingOffset = startingOffset
+	}
+
 	mutating func advance(dx: CGFloat, dy: CGFloat, width: CGFloat, allowsLeft: Bool) -> CGFloat? {
 		x += dx
 		y += dy
