@@ -153,9 +153,14 @@ struct ContentView: View {
 		.coordinateSpace(name: "mailflareRoot")
 		// Dropdowns that must sit above every pane, web views included.
 		.overlay(alignment: .topLeading) { if let menu = store.overlayMenu { OverlayMenuHost(menu: menu) } }
-		// An empty toolbar keeps the unified titlebar band, which centres the traffic lights on
-		// `titlebarRowCenter`; everything in the band is drawn by this view.
-		.toolbar { ToolbarItem(placement: .navigation) { Color.clear.frame(width: 1, height: 1) } }
+		// Keep the window buttons aligned with our controls in the unified toolbar.
+		.toolbar {
+			if #available(macOS 26.0, *) {
+				ToolbarSpacer(.fixed, placement: .navigation)
+			} else {
+				ToolbarItem(placement: .navigation) { Color.clear.frame(width: 1, height: 1) }
+			}
+		}
 		.toolbarBackground(.hidden, for: .windowToolbar)
 		.overlay { if let session = store.imageEditor { ImageEditorView(session: session) { store.imageEditor = nil }.id(session.id).transition(.opacity) } }
 		.sheet(item: $store.compose) { draft in ComposeView(draft: draft) }
