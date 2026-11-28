@@ -21,6 +21,7 @@ struct SettingsView: View {
 					case .general: GeneralSettings()
 					case .notifications: NotificationSettingsPage()
 					case .accounts: AccountSettings()
+					case .outbox: OutboxSettings()
 					case .ai: AISettingsPage()
 					case .mcp: MCPSettingsPage()
 					case .license: LicenseSettings()
@@ -314,8 +315,9 @@ private struct GeneralSettings: View {
 	@AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
 	@AppStorage(MessageAppearance.adaptKey) private var adaptColors = true
 	@AppStorage(ReadingSettings.markReadDelayKey) private var markReadDelay = 0
-	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemote = true
+	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemote = false
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
+	@AppStorage(ReadingSettings.useGravatarKey) private var useGravatar = false
 	@State private var launchAtLogin = LaunchAtLogin.isEnabled
 
 	var body: some View {
@@ -344,8 +346,10 @@ private struct GeneralSettings: View {
 		SettingsGroup(title: "Emails") {
 			SettingsToggle(
 				title: "Show avatars in the email list",
-				detail: "A sender's Gravatar, or their initial on a colored circle.",
+				detail: "Show a contact picture or the sender’s initial.",
 				isOn: $showAvatars)
+			SettingsDivider()
+			SettingsToggle(title: "Look up pictures on Gravatar", detail: "Send a hash of each email address to Gravatar to find a picture.", isOn: $useGravatar)
 			SettingsDivider()
 			SettingsPicker(
 				title: "Mark as read",
@@ -354,7 +358,7 @@ private struct GeneralSettings: View {
 			SettingsDivider()
 			SettingsToggle(
 				title: "Load remote content",
-				detail: "Images, styles and fonts a message loads from the internet. Always blocked in Spam.",
+				detail: "Load external images, styles and fonts automatically, except in Spam.",
 				isOn: $loadRemote)
 		}
 		.onChange(of: appearance) { _, value in (AppAppearance(rawValue: value) ?? .system).apply() }
@@ -580,7 +584,7 @@ private struct AccountsTab: View {
 	var body: some View {
 		ZStack(alignment: .top) {
 			if let account = store.accountList.first(where: { $0.id == openID }) {
-				AccountDetail(account: account) { withAnimation(.snappy(duration: 0.25)) { openID = nil } }
+				AccountDetail(account: account, back: { withAnimation(.snappy(duration: 0.25)) { openID = nil } }, requestSignOut: { signingOut = account })
 					.transition(.move(edge: .trailing).combined(with: .opacity))
 			} else {
 				list.transition(.move(edge: .leading).combined(with: .opacity))
@@ -594,7 +598,7 @@ private struct AccountsTab: View {
 			titleVisibility: .visible,
 			presenting: signingOut
 		) { account in
-			Button("Sign Out", role: .destructive) { store.signOut(account) }
+			Button("Sign Out", role: .destructive) { Task { await store.signOut(account) } }
 		} message: { _ in
 			Text("Its saved mail and any unsent changes are removed from this Mac. Mail on the server is not affected.")
 		}
@@ -637,6 +641,7 @@ private struct AccountDetail: View {
 	@Environment(MailStore.self) private var store
 	var account: Account
 	var back: () -> Void
+	var requestSignOut: () -> Void
 
 	@State private var name = ""
 	@State private var signature = ""
@@ -720,7 +725,7 @@ private struct AccountDetail: View {
 				Text(note).font(Typography.meta).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
 			}
 
-			WideButton(title: "Sign Out") { store.signOut(account) }
+			WideButton(title: "Sign Out", action: requestSignOut)
 		}
 		.task {
 			fill()
@@ -1004,73 +1009,18 @@ private struct ProviderEditor: View {
 
 private struct LicenseSettings: View {
 	@Environment(MailStore.self) private var store
-	@Environment(\.openURL) private var openURL
-	@State private var keyText = ""
-
-	private var license: LicenseManager { store.license }
 
 	var body: some View {
-		SettingsGroup(title: "Mailflare Pro", footer: footer) {
-			SettingsRow {
-				Text("Plan").font(Typography.body)
-				Spacer()
-				Text(license.isPro ? "Pro" : "Free").font(Typography.body).foregroundStyle(.secondary)
-			}
-			if license.serverLicensed {
-				SettingsDivider()
+		SettingsGroup(title: "Workspace branding") {
+			ForEach(store.accountList.filter { !$0.serverUrl.hasPrefix("imap://") }, id: \.id) { account in
 				SettingsRow {
-					Text("Activated by").font(Typography.body)
+					Text(account.email).font(Typography.body)
 					Spacer(minLength: 16)
-					Text(store.account.map { "\($0.serverUrl)" } ?? "Your server")
-						.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-				}
-			}
-			if let masked = license.maskedKey {
-				SettingsDivider()
-				SettingsRow {
-					Text("License key").font(Typography.body)
-					Spacer(minLength: 16)
-					Text(masked).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
+					Text(store.license.licensedAccounts.contains(account.id) ? "Custom" : "Default")
+						.font(Typography.body).foregroundStyle(.secondary)
 				}
 			}
 		}
-		if license.licenseKey != nil {
-			if license.busy {
-				ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-			} else {
-				WideButton(title: "Deactivate This Mac") { Task { await license.deactivate() } }
-			}
-		} else {
-			SettingsGroup(title: "Activate a license key") {
-				SettingsRow {
-					TextField("License key", text: $keyText)
-						.textFieldStyle(.plain)
-						.font(Typography.body)
-						.onSubmit(activate)
-					Button("Activate", action: activate)
-						.buttonStyle(.pillProminent)
-						.disabled(keyText.trimmingCharacters(in: .whitespaces).isEmpty || license.busy)
-				}
-			}
-			if license.busy { ProgressView().controlSize(.small).frame(maxWidth: .infinity) }
-			if !license.isPro {
-				WideButton(title: "Buy Mailflare Pro", prominent: true) { openURL(LicenseManager.buyURL) }
-			}
-		}
-		if let message = license.message {
-			Text(message).font(Typography.meta).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-		}
-	}
-
-	private var footer: String {
-		license.serverLicensed
-			? "Your Mailflare server has an active license, so this app is activated while you are signed in to it."
-			: "Signing in to a Mailflare account whose server has a Pro license activates the app automatically. Otherwise enter the key from your purchase email."
-	}
-
-	private func activate() {
-		let key = keyText
-		Task { await license.activate(key: key); if license.keyActive { keyText = "" } }
 	}
 }
 
@@ -1099,6 +1049,7 @@ private struct SupportSettings: View {
 
 private struct AboutSettings: View {
 	@Environment(AppUpdater.self) private var updater
+	@State private var updateToken = ""
 
 	var body: some View {
 		SettingsGroup(title: "Sentlu") {
@@ -1131,6 +1082,19 @@ private struct AboutSettings: View {
 			}
 		} else {
 			WideButton(title: "Check for Updates") { Task { await updater.check() } }
+		}
+		DisclosureGroup("Private release access") {
+			SettingsGroup(title: "GitHub token", footer: "For private releases, use a fine-grained token with read-only Contents access to \(AppUpdater.repository).") {
+				SettingsRow {
+					SecureField("Access token", text: $updateToken)
+					Button("Save") {
+						updater.setAccessToken(updateToken)
+						updateToken = ""
+					}.disabled(updateToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+					Button("Remove") { updater.setAccessToken(""); updateToken = "" }
+				}
+			}
+			if let message = updater.accessMessage { Text(message).font(Typography.meta) }
 		}
 	}
 }

@@ -2,3 +2,7 @@ xcuserdata/
 .DS_Store
 build/
 DerivedData/
+__pycache__/
+.build/
+*.dmg
+*.p12

@@ -10,7 +10,8 @@ struct ReaderView: View {
 			EmptyStateView(icon: .inbox, title: "\(store.multiSelection.count) Messages Selected", message: "Right-click to archive, flag or delete them together.")
 				.background(AppTheme.background)
 		} else if let message = store.selectedMessage {
-			MessageDetail(message: message).id(message.id)
+			let source = store.qualifiedID(message.id)
+			MessageDetail(message: message, source: source).id(source)
 		} else {
 			EmptyStateView(icon: .inbox, title: "No Message Selected")
 				.background(AppTheme.background)
@@ -21,11 +22,12 @@ struct ReaderView: View {
 private struct MessageDetail: View {
 	@Environment(MailStore.self) private var store
 	let message: MessageSummary
+	let source: String
 	@Environment(\.colorScheme) private var colorScheme
 	@State private var showDetails = false
 	@State private var editingContact = false
 	/// The AI summary saved with this message, kept in the store so the toolbar button can make it.
-	private var summary: String? { store.summaries[message.id] }
+	private var summary: String? { store.summaries[store.quickReplyKey(source)] }
 	/// Whether this sender's mail is re-colored for the dark window; the toolbar's colors button sets it.
 	private var adapts: Bool { store.adaptColors }
 	/// The Settings default; changing it re-derives `adapts` for the open message.
@@ -40,10 +42,11 @@ private struct MessageDetail: View {
 	@State private var replyAttachments: [OutgoingAttachment] = []
 	@State private var dropError: String?
 	@State private var isDropTarget = false
-	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemoteContent = true
+	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemoteContent = false
 
-	init(message: MessageSummary) {
+	init(message: MessageSummary, source: String) {
 		self.message = message
+		self.source = source
 	}
 
 	/// The dark-only toggle shows when the body has no dark styles of its own to defer to.
@@ -67,7 +70,7 @@ private struct MessageDetail: View {
 		content
 			.safeAreaInset(edge: .bottom, spacing: 0) {
 				if store.role(of: message) != "drafts" {
-					QuickReplyBox(message: message, attachments: $replyAttachments, error: $dropError)
+					QuickReplyBox(message: message, source: source, attachments: $replyAttachments, error: $dropError)
 						.background {
 							LinearGradient(stops: [
 								.init(color: AppTheme.background.opacity(0), location: 0),
@@ -129,7 +132,7 @@ private struct MessageDetail: View {
 					}
 				}
 				// Replies sent from the reply box slide in at the end, like the rest of the conversation.
-				ForEach(store.sentReplies[message.id] ?? []) { reply in
+				ForEach(store.sentReplies[store.quickReplyKey(source)] ?? []) { reply in
 					SentReplyView(reply: reply) {
 						// Its text is measured after it appears, so follow the growth to the bottom.
 						withAnimation(.snappy(duration: 0.3)) { scroller.scrollTo("end", anchor: .bottom) }
@@ -140,7 +143,7 @@ private struct MessageDetail: View {
 			}
 			.frame(maxWidth: .infinity, alignment: .leading)
 		}
-		.onChange(of: store.sentReplies[message.id]?.count ?? 0) { _, _ in
+		.onChange(of: store.sentReplies[store.quickReplyKey(source)]?.count ?? 0) { _, _ in
 			DispatchQueue.main.async { withAnimation(.snappy(duration: 0.35)) { scroller.scrollTo("end", anchor: .bottom) } }
 		}
 		}

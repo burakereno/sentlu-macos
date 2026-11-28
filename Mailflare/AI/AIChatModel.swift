@@ -2,9 +2,12 @@ import Foundation
 import Observation
 import MailflareCore
 
-/// A tool call that waits for the user: an MCP tool that may change something.
+/// A request for permission to run an external tool.
 struct ToolApproval: Codable {
 	enum Decision: String, Codable { case allowed, always, denied }
+	var requestID: UUID?
+	var connectionVersion: UUID?
+	var host: String?
 	var serverID: String
 	var server: String
 	var tool: String
@@ -93,20 +96,22 @@ final class AIChatModel {
 	private(set) var history: [SavedChat] = []
 	private var wire: [[String: Any]] = []
 	private var task: Task<Void, Never>?
+	private var turnID = UUID()
+	@ObservationIgnored private weak var mcp: MCPStore?
 	private var currentID = UUID().uuidString
 	private var archiveAccount: String?
 	private static let maxRounds = 8
 	private static let maxSaved = 30
 
 	/// Tool calls waiting for the user's answer, by call id.
-	private var decisions: [String: CheckedContinuation<ToolApproval.Decision, Never>] = [:]
+	private var decisions: [UUID: CheckedContinuation<ToolApproval.Decision, Never>] = [:]
 
 	/// The user's answer to a waiting tool call.
-	func decide(_ callID: String, _ decision: ToolApproval.Decision) {
+	func decide(_ callID: UUID, _ decision: ToolApproval.Decision) {
 		decisions.removeValue(forKey: callID)?.resume(returning: decision)
 	}
 
-	private func waitForDecision(_ callID: String) async -> ToolApproval.Decision {
+	private func waitForDecision(_ callID: UUID) async -> ToolApproval.Decision {
 		await withCheckedContinuation { decisions[callID] = $0 }
 	}
 
@@ -118,8 +123,8 @@ final class AIChatModel {
 	}
 
 	func reset() {
-		task?.cancel()
-		denyWaiting()
+		cancelTurn()
+		mcp?.discardPending()
 		messages = []; wire = []; busy = false
 		currentID = UUID().uuidString
 	}
@@ -127,13 +132,14 @@ final class AIChatModel {
 	// MARK: History
 
 	private static func archiveURL(_ accountID: String) -> URL? {
-		let safe = accountID.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
-		return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-			.appendingPathComponent("Sentlu", isDirectory: true).appendingPathComponent("ai-chats-\(safe).json")
+		guard UUID(uuidString: accountID) != nil else { return nil }
+		return ChatFiles.supportDirectory.appendingPathComponent("ai-chats-\(accountID).json")
 	}
 
 	/// Loads the account's saved conversations.
 	func loadHistory(accountID: String) {
+		guard accountID != archiveAccount else { return }
+		reset()
 		archiveAccount = accountID
 		guard let url = Self.archiveURL(accountID), let data = try? Data(contentsOf: url),
 			  let saved = try? JSONDecoder().decode([SavedChat].self, from: data) else { history = []; return }
@@ -148,18 +154,56 @@ final class AIChatModel {
 		var title = first.text.replacingOccurrences(of: "\n", with: " ")
 		if title.count > 60 { title = String(title.prefix(60)) + "…" }
 		let chat = SavedChat(id: currentID, title: title, updated: Date(), messages: messages, wire: String(decoding: wireData, as: UTF8.self))
+		let replaced = history.filter { $0.id == chat.id }
 		history.removeAll { $0.id == chat.id }
 		history.insert(chat, at: 0)
+		let expired = Array(history.dropFirst(Self.maxSaved))
 		history = Array(history.prefix(Self.maxSaved))
+		removeUnusedFiles(in: replaced + expired, keeping: history, account: account)
 		try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 		try? JSONEncoder().encode(history).write(to: url, options: .atomic)
 	}
 
+	private func removeUnusedFiles(in removed: [SavedChat], keeping retained: [SavedChat], account: String) {
+		let keep = Set(retained.flatMap(\.messages).flatMap { $0.attachments ?? [] }.map(\.id))
+		for file in removed.flatMap(\.messages).flatMap({ $0.attachments ?? [] }) where !keep.contains(file.id) && (file.accountID == nil || file.accountID == account) {
+			ChatFiles.remove(file)
+		}
+	}
+
+	func forget(account: String) throws {
+		guard let url = Self.archiveURL(account) else { return }
+		if archiveAccount == account { reset(); history = []; archiveAccount = nil }
+		if FileManager.default.fileExists(atPath: url.path) {
+			if let data = try? Data(contentsOf: url), let records = try? JSONDecoder().decode([SavedChat].self, from: data) {
+				removeUnusedFiles(in: records, keeping: [], account: account)
+			}
+			try FileManager.default.removeItem(at: url)
+		}
+		try ChatFiles.forget(account: account)
+		try removeUnreferencedLegacyFiles()
+	}
+
+	/// Earlier builds kept all attachment copies together. Retain any referenced by another account.
+	private func removeUnreferencedLegacyFiles() throws {
+		let files = FileManager.default
+		let base = ChatFiles.supportDirectory
+		guard files.fileExists(atPath: base.path) else { return }
+		let archives = try files.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+			.filter { $0.lastPathComponent.hasPrefix("ai-chats-") && $0.pathExtension == "json" }
+		var retained = Set<String>()
+		for url in archives {
+			let chats = try JSONDecoder().decode([SavedChat].self, from: Data(contentsOf: url))
+			for file in chats.flatMap(\.messages).flatMap({ $0.attachments ?? [] }) where file.accountID == nil { retained.insert(file.id) }
+		}
+		try ChatFiles.removeLegacyFiles(except: retained)
+	}
+
 	func open(_ chat: SavedChat) {
-		task?.cancel()
-		busy = false
+		guard history.contains(where: { $0.id == chat.id }) else { return }
+		cancelTurn()
+		mcp?.discardPending()
 		currentID = chat.id
-		denyWaiting()
 		messages = chat.messages
 		wire = (chat.wire.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }) ?? []
 		// Chats saved before messages knew their place in the history: the nth user message is the nth
@@ -174,13 +218,29 @@ final class AIChatModel {
 	}
 
 	func delete(_ chat: SavedChat) {
+		guard let account = archiveAccount, let existing = history.first(where: { $0.id == chat.id }) else { return }
 		history.removeAll { $0.id == chat.id }
+		removeUnusedFiles(in: [existing], keeping: history, account: account)
 		if chat.id == currentID { reset() }
-		guard let account = archiveAccount, let url = Self.archiveURL(account) else { return }
+		guard let url = Self.archiveURL(account) else { return }
 		try? JSONEncoder().encode(history).write(to: url, options: .atomic)
 	}
 
 	func stop() {
+		guard busy else { return }
+		cancelTurn()
+		saveCurrent()
+	}
+
+	private func cancelTurn() {
+		for m in messages.indices {
+			for t in messages[m].tools.indices where messages[m].tools[t].status == .waiting || messages[m].tools[t].status == .running {
+				if messages[m].tools[t].status == .waiting { messages[m].tools[t].approval?.decision = .denied }
+				messages[m].tools[t].status = .failed
+			}
+		}
+		busy = false
+		turnID = UUID()
 		task?.cancel()
 		denyWaiting()
 	}
@@ -229,11 +289,11 @@ final class AIChatModel {
 				batch.items[index].status = .failed; batch.items[index].error = describe(error)
 			}
 		}
-		if !batch.items.contains(where: { $0.included && $0.status == .failed }) { batch.state = send ? .sent : .drafted }
+		if !batch.items.contains(where: { $0.included && $0.status == .failed }) { batch.state = send ? .queued : .draftQueued }
 		let result = batch
 		updateBatch(runID) { $0 = result }
 		store.aiDidChangeMail()
-		if queued > 0 { store.showToast(send ? "Sending \(queued) email\(queued == 1 ? "" : "s")" : "Saved \(queued) draft\(queued == 1 ? "" : "s")", icon: send ? .send : .check) }
+		if queued > 0 { store.showToast(send ? "Queued \(queued) email\(queued == 1 ? "" : "s") to send" : "Queued \(queued) draft\(queued == 1 ? "" : "s") to save", icon: send ? .send : .check) }
 		saveCurrent()
 	}
 
@@ -243,9 +303,10 @@ final class AIChatModel {
 	func send(_ text: String, attachments files: [ChatAttachment] = [], store: MailStore) {
 		var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 		if text.isEmpty, !files.isEmpty { text = files.count == 1 ? "Look at the attached file." : "Look at the attached files." }
-		guard !text.isEmpty, !busy else { return }
+		loadHistory(accountID: store.currentAccountID)
+		guard !text.isEmpty, !busy, UUID(uuidString: store.currentAccountID) != nil, files.allSatisfy({ $0.accountID == nil || $0.accountID == store.currentAccountID }) else { return }
 		guard let client = store.ai.client else { return }
-		archiveAccount = store.currentAccountID
+		mcp = store.mcp
 		var prompt = text
 		var userIndex: Int?
 		// MCP servers pasted into the chat are added for this chat only: the chat shows the secret
@@ -295,6 +356,7 @@ final class AIChatModel {
 			wire.append(["role": "user", "content": parts])
 		}
 		if let userIndex { messages[userIndex].wireStart = wire.count - 1 }
+		saveCurrent()
 		begin(client: client, store: store)
 	}
 
@@ -321,12 +383,11 @@ final class AIChatModel {
 
 	/// Answers again from a user message: what came after it is dropped, and the model is asked anew.
 	func regenerate(from id: UUID, store: MailStore) {
-		guard !busy, let index = messages.firstIndex(where: { $0.id == id }), messages[index].role == .user,
+		guard archiveAccount == store.currentAccountID, !busy, let index = messages.firstIndex(where: { $0.id == id }), messages[index].role == .user,
 			  let start = messages[index].wireStart, start < wire.count, let client = store.ai.client else { return }
 		denyWaiting()
 		wire = Array(wire.prefix(start + 1))
 		messages = Array(messages.prefix(index + 1))
-		archiveAccount = store.currentAccountID
 		// A message written before secrets were kept out of the history may still hold one: it is
 		// saved to the Keychain now and hidden, and the model is given the request without it.
 		if let content = wire[start]["content"] as? String {
@@ -348,7 +409,7 @@ final class AIChatModel {
 	/// is sent in its place, so the conversation continues from the edit.
 	func edit(_ id: UUID, to text: String, store: MailStore) {
 		let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard !busy, !text.isEmpty, store.ai.client != nil,
+		guard archiveAccount == store.currentAccountID, !busy, !text.isEmpty, store.ai.client != nil,
 			  let index = messages.firstIndex(where: { $0.id == id }), messages[index].role == .user,
 			  let start = messages[index].wireStart, start <= wire.count else { return }
 		denyWaiting()
@@ -360,32 +421,39 @@ final class AIChatModel {
 
 	private func begin(client: AIClient, store: MailStore) {
 		busy = true
+		let turn = UUID()
+		turnID = turn
 		let tools = AIMailTools(store: store)
 		let system = Self.systemPrompt(instructions: store.ai.instructions, mcpServers: store.mcp.allServers.map { "\($0.name) (\($0.host))" })
 		task = Task { [weak self] in
-			await self?.run(client: client, tools: tools, system: system)
-			self?.busy = false
-			self?.saveCurrent()
+			guard let self, self.turnID == turn else { return }
+			await self.run(client: client, tools: tools, system: system)
+			guard self.turnID == turn else { return }
+			self.busy = false
+			self.saveCurrent()
 		}
 	}
 
 	private func run(client: AIClient, tools: AIMailTools, system: String) async {
 		for _ in 0..<Self.maxRounds {
+			guard !Task.isCancelled else { return }
 			messages.append(ChatMessage(role: .assistant, text: ""))
 			let index = messages.count - 1
 			var calls: [AIToolCall] = []
 			do {
 				for try await event in client.stream(messages: [["role": "system", "content": system]] + wire, tools: AIMailTools.allDefinitions()) {
+					guard !Task.isCancelled else { return }
 					switch event {
 					case .text(let piece): messages[index].text += piece
 					case .toolCalls(let list): calls = list
 					}
 				}
 			} catch {
+				guard !Task.isCancelled else { return }
 				fail(index, error.localizedDescription)
 				return
 			}
-			if Task.isCancelled { dropIfEmpty(index); return }
+			if Task.isCancelled { return }
 
 			var assistant: [String: Any] = ["role": "assistant", "content": messages[index].text]
 			if !calls.isEmpty {
@@ -403,21 +471,25 @@ final class AIChatModel {
 				ChatToolRun(id: $0.id, name: $0.name, status: .running, detail: AIMailTools.detail($0.name, arguments: $0.arguments))
 			}
 			for (n, call) in calls.enumerated() {
-				if Task.isCancelled { wire.append(["role": "tool", "tool_call_id": call.id, "content": "{\"error\":\"Cancelled\"}"]); continue }
-				if let request = tools.approval(for: call.name, arguments: call.arguments) {
+				guard !Task.isCancelled else { return }
+				var permission: ToolApproval?
+				if var request = tools.approval(for: call.name, arguments: call.arguments), let requestID = request.requestID {
 					messages[index].tools[n].approval = request
 					messages[index].tools[n].status = .waiting
-					let decision = await waitForDecision(call.id)
-					messages[index].tools[n].approval?.decision = decision
+					let decision = await waitForDecision(requestID)
+					guard !Task.isCancelled else { return }
+					request.decision = decision
+					permission = request
+					messages[index].tools[n].approval = request
 					if decision == .denied {
 						messages[index].tools[n].status = .failed
 						wire.append(["role": "tool", "tool_call_id": call.id, "content": "{\"error\":\"The user declined to run this tool.\"}"])
 						continue
 					}
-					if decision == .always { tools.store.mcp.allow(tool: request.tool, on: request.serverID) }
 					messages[index].tools[n].status = .running
 				}
-				let result = await tools.run(name: call.name, arguments: call.arguments)
+				let result = await tools.run(name: call.name, arguments: call.arguments, approval: permission)
+				guard !Task.isCancelled else { return }
 				messages[index].tools[n].status = result.ok ? .done : .failed
 				if result.ok, call.name == "propose_emails" { messages[index].tools[n].batch = tools.capture.takeBatch() }
 				if result.ok, AIMailTools.savesDraft(call.name),

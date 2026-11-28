@@ -65,8 +65,8 @@ extension Attachment: Identifiable {
 	var displayName: String { name ?? "attachment" }
 }
 
-struct ComposeDraft: Identifiable {
-	let id = UUID()
+struct ComposeDraft: Identifiable, Codable, Equatable {
+	var id = UUID()
 	/// The composer's heading: what kind of message this is, which the subject never changes.
 	var title = "New Message"
 	var identityID: String?
@@ -84,6 +84,26 @@ struct ComposeDraft: Identifiable {
 	var replacesDraftID: String?
 	/// The account the message is written in; nil is the account in view.
 	var accountID: String?
+}
+
+extension OutgoingAttachment: @retroactive Codable {
+	private enum CodingKeys: String, CodingKey { case filePath, blobId, name, mimeType, size }
+	public init(from decoder: Decoder) throws {
+		let values = try decoder.container(keyedBy: CodingKeys.self)
+		self.init(filePath: try values.decodeIfPresent(String.self, forKey: .filePath),
+				  blobId: try values.decodeIfPresent(String.self, forKey: .blobId),
+				  name: try values.decode(String.self, forKey: .name),
+				  mimeType: try values.decode(String.self, forKey: .mimeType),
+				  size: try values.decode(UInt64.self, forKey: .size))
+	}
+	public func encode(to encoder: Encoder) throws {
+		var values = encoder.container(keyedBy: CodingKeys.self)
+		try values.encodeIfPresent(filePath, forKey: .filePath)
+		try values.encodeIfPresent(blobId, forKey: .blobId)
+		try values.encode(name, forKey: .name)
+		try values.encode(mimeType, forKey: .mimeType)
+		try values.encode(size, forKey: .size)
+	}
 }
 
 extension OutgoingAttachment: Identifiable {

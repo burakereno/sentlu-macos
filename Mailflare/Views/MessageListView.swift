@@ -115,7 +115,10 @@ struct MessageListView: View {
 				}
 			} else if store.messages.isEmpty {
 				if store.searchText.isEmpty {
-					EmptyStateView(icon: .inbox, title: "No Messages")
+					VStack(spacing: 10) {
+						EmptyStateView(icon: .inbox, title: "No Messages").fixedSize(horizontal: false, vertical: true)
+						if store.needsManualOlder { Button("Check Older Mail") { store.retryLoadMore() }.buttonStyle(.pill) }
+					}
 				} else {
 					EmptyStateView(icon: .search, title: "No Results", message: "Nothing matches “\(store.searchText)”.")
 				}
@@ -160,6 +163,8 @@ struct MessageListView: View {
 				Button("Retry") { store.retryLoadMore() }.buttonStyle(.link).font(Typography.meta)
 			}
 			.frame(maxWidth: .infinity).frame(height: 44)
+		} else if store.needsManualOlder && !store.messages.isEmpty {
+			Button("Check Older Mail") { store.retryLoadMore() }.buttonStyle(.pill).frame(height: 44)
 		}
 	}
 
@@ -467,6 +472,7 @@ struct MessageRow: View {
 /// A sender's picture: their Gravatar when they have one, otherwise their initial on a color
 /// picked from a hash of the address (the same palette and hash as the web app).
 struct SenderAvatar: View {
+	@AppStorage(ReadingSettings.useGravatarKey) private var useGravatar = false
 	@Environment(MailStore.self) private var store
 
 	let email: String
@@ -497,7 +503,7 @@ struct SenderAvatar: View {
 		}
 		.frame(width: size, height: size)
 		.clipShape(Circle())
-		.task(id: email) { store.avatars.loadContact(email: email) }
+		.task(id: email + String(useGravatar)) { store.avatars.loadContact(email: email) }
 	}
 }
 

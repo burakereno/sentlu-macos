@@ -114,7 +114,7 @@
 			mainGroup = 049EB8EC3088886A00838D5E;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "vendor/mailflare-core" */,
+				A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "build/sentlu-core" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 049EB8F63088886A00838D5E /* Products */;
@@ -356,9 +356,9 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "vendor/mailflare-core" */ = {
+		A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "build/sentlu-core" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = "vendor/mailflare-core";
+			relativePath = "build/sentlu-core";
 		};
 /* End XCLocalSwiftPackageReference section */
 

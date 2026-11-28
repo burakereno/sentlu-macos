@@ -25,19 +25,7 @@ struct ComposeView: View {
 	@State private var writeTask: Task<Void, Never>?
 	@FocusState private var promptFocused: Bool
 
-	/// The draft as the composer opened (a reply arrives with recipients and a subject filled in).
-	private let initial: ComposeDraft
-
-	/// Whether the user has typed, attached or changed anything since it opened.
-	private var hasChanges: Bool {
-		func clean(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-		return clean(draft.to) != clean(initial.to) || clean(draft.cc) != clean(initial.cc) || clean(draft.bcc) != clean(initial.bcc)
-			|| clean(draft.subject) != clean(initial.subject) || clean(draft.body) != clean(initial.body)
-			|| draft.attachments.map(\.id) != initial.attachments.map(\.id)
-	}
-
 	init(draft: ComposeDraft) {
-		initial = draft
 		_draft = State(initialValue: draft)
 		_showCc = State(initialValue: !draft.cc.isEmpty)
 		_showBcc = State(initialValue: !draft.bcc.isEmpty)
@@ -56,7 +44,7 @@ struct ComposeView: View {
 			HStack {
 				Text(draft.title)
 					.font(Typography.bodySemibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-				TitlebarIconButton(icon: .minimize, help: "Minimize (keeps what you wrote)") { if hasChanges { store.minimize(draft) } else { store.compose = nil } }
+				TitlebarIconButton(icon: .minimize, help: "Minimize (keeps what you wrote)") { store.minimize(draft) }
 			}
 			.padding(.horizontal, 12).padding(.leading, 4).padding(.vertical, 8)
 			rule
@@ -100,6 +88,8 @@ struct ComposeView: View {
 				.padding(.horizontal, 16).padding(.vertical, 12)
 				.zIndex(5)
 		}
+		.onChange(of: draft) { _, updated in if store.compose?.id == updated.id { store.compose = updated } }
+		.onDisappear { writeTask?.cancel() }
 		.frame(width: 680, height: height)
 		.background(AppTheme.background)
 		.overlay { if isDropTarget { Rectangle().stroke(Color.accentColor, lineWidth: 2) } }
@@ -204,7 +194,7 @@ struct ComposeView: View {
 
 	private var actionBar: some View {
 		HStack(spacing: 8) {
-			Button("Discard") { writeTask?.cancel(); store.compose = nil }.buttonStyle(.pill)
+			Button("Discard") { writeTask?.cancel(); store.discardComposer(draft) }.buttonStyle(.pill)
 			TitlebarIconButton(
 				icon: .sparkles,
 				help: aiReady ? "AI Writer" : "Set AI Provider to enable AI Writer",

@@ -552,21 +552,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 			if let release = updater.available {
 				updateNotice(release)
 			}
-			if !store.license.isPro {
-				Button { store.settingsPage = .license } label: {
-					HStack(spacing: 8) {
-						HIcon(.crown, size: 15)
-						Text("Upgrade to Pro").font(.system(size: 13, weight: .medium))
-					}
-					.frame(maxWidth: .infinity)
-					.padding(.vertical, 9)
-					.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-					.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.outline, lineWidth: 1))
-					.contentShape(Rectangle())
-				}
-				.buttonStyle(.plain)
-				.padding(.bottom, 4)
-			}
 			// Inside Settings the menu above is the way around, so this entry is only for the mail view.
 			if store.settingsPage == nil {
 				Button { store.settingsPage = .general } label: {
@@ -611,6 +596,11 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 			.padding(.vertical, 3)
 		}
 		.buttonStyle(.pillProminent)
+		.contextMenu {
+			ForEach(store.minimizedDrafts) { draft in
+				Button(draft.subject.isEmpty ? "(No Subject)" : draft.subject) { store.compose = draft }
+			}
+		}
 		.help(store.minimizedDraft == nil ? "New Message (⌘N)" : "Continue your draft (⌘N)")
 		.padding(.top, 6).padding(.bottom, 10)
 	}

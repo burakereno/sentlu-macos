@@ -158,8 +158,8 @@ struct EmailBatchCard: View {
 				}
 				.buttonStyle(.pillProminent).disabled(batch.included == 0)
 			}
-		case .sent: Text("Queued \(batch.items.filter { $0.status == .queued }.count) of \(batch.items.count) to send.").font(Typography.meta).foregroundStyle(.secondary)
-		case .drafted: Text("Saved \(batch.items.filter { $0.status == .queued }.count) drafts. Find them in Drafts.").font(Typography.meta).foregroundStyle(.secondary)
+		case .sent, .queued: Text("Queued \(batch.items.filter { $0.status == .queued }.count) of \(batch.items.count) to send.").font(Typography.meta).foregroundStyle(.secondary)
+		case .drafted, .draftQueued: Text("Queued \(batch.items.filter { $0.status == .queued }.count) drafts to save.").font(Typography.meta).foregroundStyle(.secondary)
 		case .cancelled: Text("Cancelled. Nothing was sent.").font(Typography.meta).foregroundStyle(.secondary)
 		}
 	}

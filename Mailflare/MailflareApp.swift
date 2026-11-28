@@ -17,7 +17,6 @@ struct SentluApp: App {
 				.environment(store)
 				.environment(updater)
 				.task { await store.restore() }
-				.task { await store.license.revalidate() }
 				.task { await updater.checkPeriodically() }
 				.frame(minWidth: 540, minHeight: 560)
 		}

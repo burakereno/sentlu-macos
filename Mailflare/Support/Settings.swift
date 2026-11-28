@@ -3,7 +3,7 @@ import ServiceManagement
 
 /// The pages of the Settings view, listed in the sidebar in this order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-	case general, accounts, ai, mcp, notifications, license, support, about
+	case general, accounts, outbox, ai, mcp, notifications, license, support, about
 
 	var id: String { rawValue }
 
@@ -12,6 +12,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 		case .general: "Preferences"
 		case .notifications: "Notifications"
 		case .accounts: "Accounts"
+		case .outbox: "Outbox"
 		case .ai: "AI Providers"
 		case .mcp: "MCP Credentials"
 		case .license: "License"
@@ -25,6 +26,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 		case .general: .settings
 		case .notifications: .bell
 		case .accounts: .allInboxes
+		case .outbox: .send
 		case .ai: .sparkles
 		case .mcp: .link
 		case .license: .vip
@@ -49,7 +51,7 @@ enum SettingsSection: CaseIterable, Identifiable {
 
 	var pages: [SettingsPage] {
 		switch self {
-		case .general: [.general, .accounts, .notifications, .ai, .mcp]
+		case .general: [.general, .accounts, .outbox, .notifications, .ai, .mcp]
 		case .about: [.license, .support, .about]
 		}
 	}
@@ -61,6 +63,8 @@ enum ReadingSettings {
 	static let loadRemoteContentKey = "loadRemoteContent"
 	static let autoCheckUpdatesKey = "autoCheckUpdates"
 	static let showAvatarsKey = "showListAvatars"
+	static let useGravatarKey = "lookupGravatar"
+	static var useGravatar: Bool { UserDefaults.standard.bool(forKey: useGravatarKey) }
 
 	/// Whether the message list shows a sender avatar beside each row.
 	static var showAvatars: Bool { UserDefaults.standard.object(forKey: showAvatarsKey) as? Bool ?? true }

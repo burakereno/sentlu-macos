@@ -8,6 +8,7 @@ struct ChatAttachment: Codable, Identifiable, Equatable {
 	enum Kind: String, Codable { case table, text, pdf, document, image }
 
 	var id: String
+	var accountID: String?
 	var name: String
 	var kind: Kind
 	/// What the model is told about it up front: the kind, its size, and for a table its columns.
@@ -26,19 +27,45 @@ enum ChatFiles {
 	static let documentExtensions: Set<String> = ["docx", "doc", "rtf", "rtfd", "odt"]
 	static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"]
 
-	private static var root: URL {
+	static var supportDirectory: URL {
+		#if DEBUG
+		if let path = ProcessInfo.processInfo.environment["SENTLU_DATA_DIR"] { return URL(fileURLWithPath: path, isDirectory: true) }
+		#endif
 		let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-		return base.appendingPathComponent("Sentlu/ChatFiles", isDirectory: true)
+		return base.appendingPathComponent("Sentlu", isDirectory: true)
 	}
 
-	private static func folder(_ id: String) -> URL { root.appendingPathComponent(id, isDirectory: true) }
+	private static var root: URL { supportDirectory.appendingPathComponent("ChatFiles", isDirectory: true) }
 
-	private static func stored(_ attachment: ChatAttachment) -> URL { folder(attachment.id).appendingPathComponent(attachment.name) }
+	private static func folder(_ id: String, account: String?) -> URL {
+		let parent = account.map { root.appendingPathComponent($0, isDirectory: true) } ?? root
+		return parent.appendingPathComponent(id, isDirectory: true)
+	}
+
+	static func forget(account: String) throws {
+		guard UUID(uuidString: account) != nil else { return }
+		let directory = root.appendingPathComponent(account, isDirectory: true)
+		if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+	}
+
+	/// Legacy directories hold a file or document package directly. Account directories hold UUID folders.
+	static func removeLegacyFiles(except retained: Set<String>) throws {
+		let files = FileManager.default
+		guard files.fileExists(atPath: root.path) else { return }
+		for directory in try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+			let id = directory.lastPathComponent
+			guard UUID(uuidString: id) != nil, !retained.contains(id) else { continue }
+			let children = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+			if children.contains(where: { UUID(uuidString: $0.lastPathComponent) == nil }) { try files.removeItem(at: directory) }
+		}
+	}
+
+	private static func stored(_ attachment: ChatAttachment) -> URL { folder(attachment.id, account: attachment.accountID).appendingPathComponent(attachment.name) }
 
 	// MARK: Attaching
 
 	/// Copies the file into the chat's storage and describes it.
-	static func ingest(_ url: URL) throws -> ChatAttachment {
+	static func ingest(_ url: URL, account: String) throws -> ChatAttachment {
 		let name = url.lastPathComponent
 		let ext = url.pathExtension.lowercased()
 		let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -53,10 +80,14 @@ enum ChatFiles {
 		else { throw Failure(message: "\(name): this kind of file can't be read. Use CSV, text, PDF, Word or an image.") }
 
 		let id = UUID().uuidString
-		let target = folder(id)
+		guard UUID(uuidString: account) != nil else { throw Failure(message: "Choose a mail account first.") }
+		let target = folder(id, account: account)
 		try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-		try FileManager.default.copyItem(at: url, to: target.appendingPathComponent(name))
-		var attachment = ChatAttachment(id: id, name: name, kind: kind, summary: "")
+		do { try FileManager.default.copyItem(at: url, to: target.appendingPathComponent(name)) } catch {
+			try? FileManager.default.removeItem(at: target)
+			throw error
+		}
+		var attachment = ChatAttachment(id: id, accountID: account, name: name, kind: kind, summary: "")
 		do { attachment.summary = try describe(attachment, bytes: size) } catch {
 			remove(attachment)
 			throw error
@@ -65,7 +96,8 @@ enum ChatFiles {
 	}
 
 	static func remove(_ attachment: ChatAttachment) {
-		try? FileManager.default.removeItem(at: folder(attachment.id))
+		guard UUID(uuidString: attachment.id) != nil, attachment.accountID.map({ UUID(uuidString: $0) != nil }) ?? true else { return }
+		try? FileManager.default.removeItem(at: folder(attachment.id, account: attachment.accountID))
 	}
 
 	private static func describe(_ attachment: ChatAttachment, bytes: Int) throws -> String {

@@ -7,6 +7,7 @@ import AppKit
 final class QuickReplies {
 	private var replies: [String: String] = [:]
 	private let file: URL?
+	private let writes = DispatchQueue(label: "com.sentlu.quick-reply-writes", qos: .utility)
 	private var writeTask: Task<Void, Never>?
 	private var quitObserver: NSObjectProtocol?
 	private static let interval: Duration = .seconds(1)
@@ -37,12 +38,12 @@ final class QuickReplies {
 		let prefix = account + "\n"
 		let before = replies.count
 		replies = replies.filter { !$0.key.hasPrefix(prefix) }
-		if replies.count != before { scheduleWrite() }
+		if replies.count != before { writeTask?.cancel(); writeTask = nil; write(synchronously: true) }
 	}
 
 	/// Writes now what a scheduled write would.
 	func flush() {
-		guard writeTask != nil else { return }
+		guard writeTask != nil else { writes.sync {}; return }
 		writeTask?.cancel()
 		writeTask = nil
 		write(synchronously: true)
@@ -62,9 +63,9 @@ final class QuickReplies {
 	private func write(synchronously: Bool) {
 		guard let file, let data = try? JSONEncoder().encode(replies) else { return }
 		if synchronously {
-			try? data.write(to: file, options: .atomic)
+			writes.sync { try? data.write(to: file, options: .atomic) }
 		} else {
-			Task.detached(priority: .utility) { try? data.write(to: file, options: .atomic) }
+			writes.async { try? data.write(to: file, options: .atomic) }
 		}
 	}
 }

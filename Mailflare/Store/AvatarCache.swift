@@ -28,7 +28,7 @@ final class AvatarCache {
 		if let image = NSImage(contentsOf: localFile(key)) { images[key] = image; return }
 		if let data = try? Data(contentsOf: file), let image = NSImage(data: data) { images[key] = image }
 		Task {
-			guard let result = await Self.fetch(account: account, mailboxID: mailboxID, email: email) else { return }
+			guard let result = await Self.fetch(account: account, mailboxID: mailboxID, email: email), requested.contains(key), !hasLocal(key) else { return }
 			switch result {
 			case .none:
 				try? FileManager.default.removeItem(at: file)
@@ -70,13 +70,18 @@ final class AvatarCache {
 	}
 
 	func forget(account id: String) {
-		images = images.filter { !$0.key.contains(id) }
-		requested = requested.filter { !$0.contains(id) }
+		let owns: (String) -> Bool = { $0 == Self.key(account: id) || $0.hasPrefix(id + "/") }
+		images = images.filter { !owns($0.key) }
+		requested = requested.filter { !owns($0) }
+		for file in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+			let base = file.deletingPathExtension().lastPathComponent
+			if base == "account_" + id || base.hasPrefix(id + "_") { try? FileManager.default.removeItem(at: file) }
+		}
 	}
 
 	/// `.some(data)` is a picture, `.none` means the server has none, nil means try again later.
 	private static func fetch(account: Account, mailboxID: String?, email: String) async -> Data??  {
-		var web = URLComponents(string: account.serverUrl.contains("://") ? account.serverUrl : "https://\(account.serverUrl)")
+		var web = MailOrigin.server(account.serverUrl).flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
 		guard let host = web?.host, !host.isEmpty, ["http", "https"].contains(web?.scheme ?? "") else {
 			return await gravatar(email)
 		}
@@ -86,7 +91,7 @@ final class AvatarCache {
 		guard let url = web?.url else { return nil }
 		var request = URLRequest(url: url)
 		request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-		guard let (data, response) = try? await URLSession.shared.data(for: request), let http = response as? HTTPURLResponse else { return nil }
+		guard let (data, response) = try? await MailOrigin.session.data(for: request), let http = response as? HTTPURLResponse else { return nil }
 		// Nothing on the server: the address's Gravatar, then (in the view) a colored initial.
 		if http.statusCode == 404 { return await gravatar(email) }
 		return http.statusCode == 200 ? .some(data) : nil
@@ -102,8 +107,8 @@ final class AvatarCache {
 		SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
 	}
 
-	private static let foundTTL: TimeInterval = 30 * 86400
-	private static let missTTL: TimeInterval = 7 * 86400
+	private nonisolated static let foundTTL: TimeInterval = 30 * 86400
+	private nonisolated static let missTTL: TimeInterval = 7 * 86400
 
 	/// A sender's Gravatar, once per launch. Both outcomes are remembered on disk: a picture is shown
 	/// at once from the file and refreshed after a month, and a miss (a `.miss` marker) is not asked
@@ -112,11 +117,11 @@ final class AvatarCache {
 		let address = Self.normalize(email)
 		guard address.contains("@") else { return }
 		let key = Self.contactKey(address)
-		guard requested.insert(key).inserted else { return }
 		let base = directory.appendingPathComponent("contact_" + Self.sha256Hex(address))
 		let file = base.appendingPathExtension("img"), miss = base.appendingPathExtension("miss")
 		// A picture chosen on this Mac is never replaced by Gravatar's.
 		if let image = NSImage(contentsOf: localFile(key)) { images[key] = image; return }
+		guard ReadingSettings.useGravatar, requested.insert(key).inserted else { return }
 		Task {
 			let cached = await Task.detached(priority: .utility) { Self.readContact(file: file, miss: miss) }.value
 			if hasLocal(key) { return }
@@ -149,7 +154,7 @@ final class AvatarCache {
 
 	private static func gravatar(_ email: String, size: Int = 256) async -> Data?? {
 		let normalized = normalize(email)
-		guard !normalized.isEmpty else { return nil }
+		guard ReadingSettings.useGravatar, !normalized.isEmpty else { return nil }
 		let hash = sha256Hex(normalized)
 		guard let url = URL(string: "https://gravatar.com/avatar/\(hash)?s=\(size)&d=404"),
 			  let (data, response) = try? await URLSession.shared.data(from: url), let http = response as? HTTPURLResponse else { return nil }

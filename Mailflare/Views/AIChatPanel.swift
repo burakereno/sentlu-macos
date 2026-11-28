@@ -80,6 +80,10 @@ struct AIChatPanel: View {
 		}
 		.onAppear { if isOpen { focused = true } }
 		.task(id: store.currentAccountID) { chat.loadHistory(accountID: store.currentAccountID) }
+		.onChange(of: store.currentAccountID) { _, _ in
+			for file in attachments { ChatFiles.remove(file) }
+			attachments = []; input = ""
+		}
 		.onChange(of: isOpen) { _, open in if open { focused = true } else { modelOpen = false } }
 		.onChange(of: modelOpen) { _, _ in modelQuery = ""; modelProvider = nil }
 	}
@@ -398,7 +402,7 @@ struct AIChatPanel: View {
 	private func attach(_ urls: [URL]) {
 		attachError = nil
 		for url in urls {
-			do { attachments.append(try ChatFiles.ingest(url)) } catch { attachError = error.localizedDescription }
+			do { attachments.append(try ChatFiles.ingest(url, account: store.currentAccountID)) } catch { attachError = error.localizedDescription }
 		}
 	}
 
@@ -967,7 +971,7 @@ private struct ToolRow: View {
 	var body: some View {
 		VStack(alignment: .leading, spacing: 8) {
 			line
-			if run.status == .waiting, let approval = run.approval, approval.decision == nil { ApprovalCard(callID: run.id, approval: approval) }
+			if run.status == .waiting, let approval = run.approval, let requestID = approval.requestID, approval.decision == nil { ApprovalCard(callID: requestID, approval: approval) }
 		}
 	}
 
@@ -1015,12 +1019,13 @@ private struct ToolRow: View {
 /// given. "Always allow" remembers the tool for that server.
 private struct ApprovalCard: View {
 	@Environment(MailStore.self) private var store
-	var callID: String
+	var callID: UUID
 	var approval: ToolApproval
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 8) {
 			Text("Allow \(approval.server) to run \(approval.tool)?").font(Typography.bodySemibold)
+			if let host = approval.host { Text(host).font(Typography.meta).foregroundStyle(.secondary) }
 			ScrollView {
 				Text(approval.arguments).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
 					.frame(maxWidth: .infinity, alignment: .leading)
@@ -1030,7 +1035,9 @@ private struct ApprovalCard: View {
 			.background(AppTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 			HStack(spacing: 6) {
 				Button("Allow") { store.chat.decide(callID, .allowed) }.buttonStyle(.pillProminent)
-				Button("Always allow") { store.chat.decide(callID, .always) }.buttonStyle(.pill)
+				if store.mcp.isSaved(approval.serverID) {
+					Button("Always allow") { store.chat.decide(callID, .always) }.buttonStyle(.pill)
+				}
 				Button("Deny") { store.chat.decide(callID, .denied) }.buttonStyle(.pill)
 			}
 		}

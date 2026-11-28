@@ -4,46 +4,39 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-run}"
 case "$mode" in
-    run|--build|--debug|--logs|--telemetry|--verify) ;;
-    *) echo "Usage: $0 [--build|--debug|--logs|--telemetry|--verify]" >&2; exit 2 ;;
+    run|--build|--test-core|--test-mail|--debug|--logs|--telemetry|--verify) ;;
+    *) echo "Usage: $0 [--build|--test-core|--test-mail|--debug|--logs|--telemetry|--verify]" >&2; exit 2 ;;
 esac
 
-core="vendor/mailflare-core"
-if [[ ! -f "$core/Cargo.toml" ]]; then
-    git submodule update --init -- "$core"
-fi
-if ! command -v cargo >/dev/null && command -v rustup >/dev/null; then
-    export PATH="$(dirname "$(rustup which cargo)"):$PATH"
-fi
+# Rust bindings, the xcframework and Xcode's DerivedData must advance together.
+mkdir -p build
+exec 9>>build/.sentlu-build.lock
+/usr/bin/lockf 9
+./script/prepare_core.sh --locked 9>&-
+case "$mode" in
+    --test-core) ./script/build_core.sh test-core 9>&- ;;
+    --test-mail) ./script/build_core.sh test-mail 9>&- ;;
+    *) ./script/build_core.sh debug 9>&- ;;
+esac
 
-# Build the native slice for this Mac. The upstream helper also builds iOS.
-(
-    cd "$core"
-    export MACOSX_DEPLOYMENT_TARGET=14.0
-    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=none CARGO_PROFILE_DEV_INCREMENTAL=false
-    export CARGO_TARGET_DIR="$PWD/target"
-    cargo build --locked --lib --bin uniffi-bindgen
-    library=target/debug/libmailflare_core.a
-    framework=build/MailflareCoreFFI.xcframework
-    if [[ ! -f "$framework/Info.plist" || "$library" -nt "$framework/Info.plist" ]]; then
-        mkdir -p build
-        scratch="$(mktemp -d "$PWD/build/macos.XXXXXX")"
-        trap 'rm -rf "$scratch"' EXIT
-        target/debug/uniffi-bindgen generate --library target/debug/libmailflare_core.dylib \
-            --language swift --out-dir "$scratch/bindings" --no-format
-        mkdir "$scratch/headers"
-        cp "$scratch/bindings/mailflare_coreFFI.h" "$scratch/headers/"
-        cp "$scratch/bindings/mailflare_coreFFI.modulemap" "$scratch/headers/module.modulemap"
-        xcodebuild -create-xcframework -library "$PWD/$library" -headers "$scratch/headers" \
-            -output "$scratch/MailflareCoreFFI.xcframework"
-        rm -rf "$framework"
-        mv "$scratch/MailflareCoreFFI.xcframework" "$framework"
-    fi
-)
+[[ "$mode" != --test-core ]] || exit 0
 
 app="$PWD/DerivedData/Build/Products/Debug/Sentlu.app"
 xcodebuild -project Mailflare.xcodeproj -scheme Mailflare -configuration Debug \
-    -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath DerivedData build
+    -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath DerivedData build 9>&-
+if [[ "$mode" == --test-mail ]]; then
+    workspace="${SENTLU_WORKSPACE_DIR:-$PWD/../sentlu-workspace}"
+    [[ -f "$workspace/tests/mail-roundtrip.test.mjs" ]] || { echo "Set SENTLU_WORKSPACE_DIR to your Sentlu Workspace checkout." >&2; exit 1; }
+    probe_dir="$(mktemp -d)"
+    trap 'rm -rf "$probe_dir"' EXIT
+    SENTLU_COMPOSER_BINARY="$(python3 tests/build_probe.py tests/Composer.swift "$probe_dir")"
+    export SENTLU_COMPOSER_BINARY
+    export SENTLU_NATIVE_ACTIONS_BINARY="$PWD/vendor/mailflare-core/target/debug/examples/actions"
+    exec 9>&-
+    (cd "$workspace" && node --test tests/mail-roundtrip.test.mjs)
+    exit 0
+fi
+exec 9>&-
 [[ "$mode" != --build ]] || exit 0
 
 # Stop only this project's build before reopening it.

@@ -1,0 +1,79 @@
+import AppKit
+import Foundation
+import MailflareCore
+@testable import Sentlu
+
+private final class TemporaryCredentials: CredentialStore, @unchecked Sendable {
+	private let lock = NSLock()
+	private var secrets: [String: String] = [:]
+	func load(accountId: String) -> String? { lock.withLock { secrets[accountId] } }
+	func save(accountId: String, secret: String) -> Bool { lock.withLock { secrets[accountId] = secret }; return true }
+	func delete(accountId: String) { lock.withLock { secrets[accountId] = nil } }
+}
+
+@main
+struct ComposerSmoke {
+	@MainActor static func waitFor(_ description: String, _ predicate: () -> Bool) async throws {
+		let deadline = ContinuousClock.now + .seconds(15)
+		while !predicate() {
+			if ContinuousClock.now >= deadline { throw NSError(domain: "ComposerSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: description]) }
+			try await Task.sleep(for: .milliseconds(50))
+		}
+	}
+
+	@MainActor static func main() async throws {
+		let environment = ProcessInfo.processInfo.environment
+		guard Bundle.main.bundleIdentifier?.hasPrefix("com.sentlu.tests.") == true,
+			  let root = environment["SENTLU_DATA_DIR"], let server = environment["SENTLU_DEV_SERVER"],
+			  URL(string: server)?.host == "127.0.0.1", let role = environment["SENTLU_TEST_ROLE"] else { fatalError("Local fixture required") }
+		UserDefaults.standard.set(false, forKey: "notificationsEnabled")
+		_ = NSApplication.shared
+		NSApp.setActivationPolicy(.prohibited)
+		let store = MailStore(credentials: TemporaryCredentials())
+		await store.restore()
+		try await waitFor("No sending identity") { store.phase == .ready && !store.identities.isEmpty }
+		let subject = "Swift composer round trip"
+		let replySubject = "Swift reply round trip"
+		switch role {
+		case "send":
+			store.newMessage()
+			guard var draft = store.compose else { fatalError("Composer did not open") }
+			draft.subject = subject
+			draft.body = "<p>Local test message</p>"
+			draft.to = "support@example.com"
+			let file = URL(fileURLWithPath: root).appendingPathComponent("swift-note.txt")
+			try Data("Swift composer attachment".utf8).write(to: file)
+			draft.attachments = [OutgoingAttachment(filePath: file.path, blobId: nil, name: "swift-note.txt", mimeType: "text/plain", size: UInt64("Swift composer attachment".utf8.count))]
+			try store.commit(draft, send: true)
+			try await waitFor("No send acknowledgement") { store.toast?.title == "Message sent" && store.toast?.detail == subject }
+		case "reply":
+			store.sync()
+			try await waitFor("No received message in the second account") { store.messages.contains { $0.subject == subject } }
+			let received = store.messages.first { $0.subject == subject }!
+			precondition(received.hasAttachment)
+			store.reply(to: received.id, all: false)
+			try await waitFor("Reply composer did not open") { store.compose != nil }
+			var reply = store.compose!
+			precondition(reply.to.contains("delegate@example.com"))
+			reply.subject = replySubject
+			reply.body = "<p>Reply from the Swift composer</p>"
+			try store.commit(reply, send: true)
+			try await waitFor("No reply acknowledgement") { store.toast?.title == "Message sent" && store.toast?.detail == replySubject }
+		case "receive":
+			store.sync()
+			try await waitFor("No received reply in the original Mac inbox") { store.messages.contains { $0.subject == replySubject } }
+			let incoming = store.messages.first { $0.subject == replySubject }!
+			let key = store.quickReplyKey(incoming.id)
+			var queued = false
+			store.sendQuickReply(to: incoming.id, html: "<p>Quick acknowledgement</p>", onQueued: { queued = true },
+								 onFailure: { fatalError("Quick reply failed") })
+			try await waitFor("Quick reply did not reach Outbox") { queued }
+			precondition(store.sentReplies[key, default: []].isEmpty)
+			let gate = URL(string: server + "/test/release-quick-receipt")!
+			_ = try await URLSession.shared.data(from: gate)
+			try await waitFor("Quick reply did not receive its own receipt") { store.sentReplies[key]?.count == 1 }
+		default: fatalError("Unknown test role")
+		}
+		print("Swift composer verified " + role)
+	}
+}

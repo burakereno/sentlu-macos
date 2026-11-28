@@ -49,6 +49,16 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 		}
 	}
 
+	func forget(account id: String) {
+		known.removeValue(forKey: id)
+		setNotifies(true, accountID: id)
+		Task {
+			let delivered = await center.deliveredNotifications()
+			let ids = delivered.filter { ($0.request.content.userInfo["account"] as? String) == id }.map { $0.request.identifier }
+			center.removeDeliveredNotifications(withIdentifiers: ids)
+		}
+	}
+
 	private var canPost: Bool { isAllowed }
 
 	/// Whether macOS lets Mailflare post notifications (System Settings → Notifications).
@@ -115,12 +125,12 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 		content.threadIdentifier = accountID
 		content.userInfo = ["account": accountID, "message": messageID]
 		if NotificationSettings.flag(NotificationSettings.soundKey) { content.sound = .default }
-		center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+		center.add(UNNotificationRequest(identifier: accountID + "\n" + id, content: content, trigger: nil))
 	}
 
 	/// Takes a message's notification away once it has been read.
-	func clear(messageID: String) {
-		center.removeDeliveredNotifications(withIdentifiers: [messageID])
+	func clear(accountID: String, messageID: String) {
+		center.removeDeliveredNotifications(withIdentifiers: [accountID + "\n" + messageID])
 	}
 
 	// MARK: Badge

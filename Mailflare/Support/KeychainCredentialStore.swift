@@ -5,7 +5,11 @@ import Security
 /// Account secrets (app passwords or device keys) live in the Keychain, keyed by the core's
 /// account id. The core asks for them per request and never writes them to its database.
 final class KeychainCredentialStore: CredentialStore {
-	private let service = "com.sentlu.macos.account"
+	private let service: String
+
+	init(service: String = "com.sentlu.macos.account") {
+		self.service = service
+	}
 
 	private func query(_ accountId: String) -> [String: Any] {
 		[kSecClass as String: kSecClassGenericPassword,
@@ -34,6 +38,11 @@ final class KeychainCredentialStore: CredentialStore {
 	}
 
 	func delete(accountId: String) {
-		SecItemDelete(query(accountId) as CFDictionary)
+		_ = remove(accountId: accountId)
+	}
+
+	func remove(accountId: String) -> Bool {
+		let status = SecItemDelete(query(accountId) as CFDictionary)
+		return status == errSecSuccess || status == errSecItemNotFound
 	}
 }

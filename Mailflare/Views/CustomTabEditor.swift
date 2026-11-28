@@ -5,6 +5,7 @@ struct CustomTabEditor: View {
 	@Environment(MailStore.self) private var store
 	@Environment(\.dismiss) private var dismiss
 
+	@State private var previewCount: (total: Int, unread: Int)?
 	@State private var tab: CustomTab
 	@FocusState private var nameFocused: Bool
 	private let isNew: Bool
@@ -178,9 +179,18 @@ struct CustomTabEditor: View {
 			Text("Add a rule to choose which mail this tab shows. Separate several values with commas: any of them matches.")
 				.font(Typography.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 		} else {
-			let found = store.preview(of: tab)
-			Text("Right now: \(found.total) message\(found.total == 1 ? "" : "s") in the Inbox, \(found.unread) unread.")
-				.font(Typography.meta).foregroundStyle(.secondary)
+			Group {
+				if let found = previewCount {
+					Text("\(found.total) matching message\(found.total == 1 ? "" : "s") in the inbox, \(found.unread) unread.")
+				} else { Text("Checking your inbox…") }
+			}
+			.font(Typography.meta).foregroundStyle(.secondary)
+			.task(id: tab) {
+				previewCount = nil
+				do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+				let count = await store.preview(of: tab)
+				if !Task.isCancelled { previewCount = count }
+			}
 		}
 	}
 }

@@ -29,6 +29,7 @@ final class AccountProfiles {
 	private var entries: [String: Entry]
 	private(set) var remote: [String: Remote] = [:]
 	@ObservationIgnored private var fetched: Set<String> = []
+	@ObservationIgnored private var generation: [String: Int] = [:]
 
 	private static let defaultsKey = "accountProfiles"
 
@@ -67,7 +68,8 @@ final class AccountProfiles {
 	/// Reads the name and signature from the server, once per launch unless `force`.
 	func refresh(_ account: Account, force: Bool = false) async {
 		guard force || fetched.insert(account.id).inserted else { return }
-		guard let found = await Self.fetchIdentity(account) else { return }
+		let before = generation[account.id, default: 0]
+		guard let found = await Self.fetchIdentity(account), generation[account.id, default: 0] == before else { return }
 		var current = remote[account.id] ?? Remote()
 		current.name = found.name; current.signature = found.signature; current.identityID = found.id
 		remote[account.id] = current
@@ -82,9 +84,11 @@ final class AccountProfiles {
 		let serverSignature = remote[account.id]?.signature ?? ""
 		let wantedSignature = signature == Self.defaultSignature ? "" : signature
 
+		let before = generation[account.id, default: 0]
 		var note: String?
 		if let id = remote[account.id]?.identityID, name != serverName || wantedSignature != serverSignature {
 			let accepted = await Self.updateIdentity(account, id: id, name: name, signature: wantedSignature)
+			guard generation[account.id, default: 0] == before else { return nil }
 			remote[account.id]?.editable = accepted
 			if accepted {
 				remote[account.id]?.name = name; remote[account.id]?.signature = wantedSignature
@@ -102,6 +106,8 @@ final class AccountProfiles {
 	}
 
 	func forget(_ accountID: String) {
+		generation[accountID, default: 0] += 1
+		fetched.remove(accountID)
 		entries[accountID] = nil
 		remote[accountID] = nil
 		persist()
@@ -120,7 +126,8 @@ final class AccountProfiles {
 	}
 
 	private nonisolated static func session(for account: Account) async -> Session? {
-		var parts = URLComponents(string: account.serverUrl.contains("://") ? account.serverUrl : "https://\(account.serverUrl)")
+		guard let origin = MailOrigin.server(account.serverUrl) else { return nil }
+		var parts = URLComponents(url: origin, resolvingAgainstBaseURL: false)
 		guard let host = parts?.host, !host.isEmpty, ["http", "https"].contains(parts?.scheme ?? ""),
 			  let secret = KeychainCredentialStore().load(accountId: account.id) else { return nil }
 		parts?.path = "/.well-known/jmap"; parts?.query = nil; parts?.fragment = nil
@@ -128,10 +135,10 @@ final class AccountProfiles {
 		var request = URLRequest(url: url)
 		request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
 		request.timeoutInterval = 15
-		guard let (data, response) = try? await URLSession.shared.data(for: request),
+		guard let (data, response) = try? await MailOrigin.session.data(for: request),
 			  (response as? HTTPURLResponse)?.statusCode == 200,
 			  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-			  let api = (json["apiUrl"] as? String).flatMap(URL.init(string:)) else { return nil }
+			  let api = (json["apiUrl"] as? String).flatMap({ URL(string: $0, relativeTo: url)?.absoluteURL }), MailOrigin.same(url, api) else { return nil }
 		let primary = json["primaryAccounts"] as? [String: String]
 		guard let accountID = primary?["urn:ietf:params:jmap:mail"] ?? (json["accounts"] as? [String: Any])?.keys.first else { return nil }
 		return Session(api: api, accountID: accountID, secret: secret)
@@ -150,7 +157,7 @@ final class AccountProfiles {
 			"methodCalls": [[method, arguments, "0"]],
 		]
 		request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-		guard let (data, response) = try? await URLSession.shared.data(for: request),
+		guard let (data, response) = try? await MailOrigin.session.data(for: request),
 			  (response as? HTTPURLResponse)?.statusCode == 200,
 			  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
 			  let first = (json["methodResponses"] as? [[Any]])?.first, first.count > 1, first[0] as? String == method else { return nil }

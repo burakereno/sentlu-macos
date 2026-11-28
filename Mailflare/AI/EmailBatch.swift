@@ -18,7 +18,7 @@ struct ProposedEmail: Codable, Identifiable, Equatable {
 /// Emails the assistant prepared for several people, held for the user to read, edit and accept.
 /// Nothing is sent or saved until they choose; accepting hands each row to the core's outbox.
 struct EmailBatch: Codable, Equatable {
-	enum State: String, Codable { case review, sent, drafted, cancelled }
+	enum State: String, Codable { case review, sent, drafted, queued, draftQueued, cancelled }
 
 	var id = UUID().uuidString
 	var title: String

@@ -9,6 +9,8 @@ import MailflareCore
 struct QuickReplyBox: View {
 	@Environment(MailStore.self) private var store
 	let message: MessageSummary
+	/// Captured when the reader opens, including its account.
+	let source: String
 	@Binding var attachments: [OutgoingAttachment]
 	@Binding var error: String?
 
@@ -33,7 +35,7 @@ struct QuickReplyBox: View {
 	/// The folded card: one line between its top and bottom padding. Send is centred in it.
 	private static let inactiveHeight: CGFloat = lineHeight + 8 + 10
 
-	private var key: String { store.quickReplyKey(message.id) }
+	private var key: String { store.quickReplyKey(source) }
 	private var isBlank: Bool { PreviewText.plain(html).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 	/// A reply needs words or a file to go.
 	private var canSend: Bool { !isBlank || !attachments.isEmpty }
@@ -125,7 +127,7 @@ struct QuickReplyBox: View {
 			onChange: { body in
 				html = body
 				// In memory now; QuickReplies writes the file at most once a second.
-				store.quickReplies.set(body, for: key)
+				store.keepQuickReply(body, source: source)
 			},
 			onFiles: { addFiles($0) },
 			onHeight: { height in
@@ -187,7 +189,7 @@ struct QuickReplyBox: View {
 		guard canSend, !sending, !aiRunning else { return }
 		sending = true
 		// The text stays until the reply is sent; then it leaves the box and joins the message.
-		store.sendQuickReply(to: message.id, html: body, attachments: files, onSent: {
+		store.sendQuickReply(to: source, html: body, attachments: files, onQueued: {
 			sending = false
 			attachments = []
 			error = nil

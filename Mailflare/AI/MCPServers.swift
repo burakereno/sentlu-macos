@@ -41,6 +41,7 @@ final class MCPStore {
 	/// chooses to save them to MCP credentials.
 	private(set) var pending: [MCPServer] = []
 	@ObservationIgnored private var secrets: [String: String] = [:]
+	@ObservationIgnored private var permissionVersions: [String: UUID] = [:]
 	@ObservationIgnored private var connections: [String: MCPConnection] = [:]
 	/// What each server offers, read once per run of the app (or until its details change).
 	@ObservationIgnored private var toolCache: [String: [MCPTool]] = [:]
@@ -74,21 +75,26 @@ final class MCPStore {
 		let all = allServers
 		let wanted = Self.slug(name)
 		guard !wanted.isEmpty else { return nil }
-		if let exact = all.first(where: { Self.slug($0.name) == wanted }) { return exact }
+		let exact = all.filter { Self.slug($0.name) == wanted }
+		if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
 		if let byAddress = server(matchingURL: name) { return byAddress }
 		guard wanted.count >= 3 else { return nil }
 		let partial = all.filter { Self.slug($0.name).contains(wanted) }
 		return partial.count == 1 ? partial[0] : nil
 	}
 
-	/// The server whose address is `text`: the same host, and the same path when `text` has one.
+	/// Matches a full endpoint. A bare origin may select its only configured server.
 	func server(matchingURL text: String) -> MCPServer? {
-		guard let url = URL(string: Self.normalizedURL(text)), let host = url.host?.lowercased() else { return nil }
-		let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-		return allServers.first { server in
-			guard let other = URL(string: Self.normalizedURL(server.url)), other.host?.lowercased() == host else { return false }
+		guard let url = Self.validURL(Self.normalizedURL(text)) else { return nil }
+		func port(_ url: URL) -> Int { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
+		let matches = allServers.filter { server in
+			guard let other = Self.validURL(server.url),
+				  other.scheme?.lowercased() == url.scheme?.lowercased(), other.host?.lowercased() == url.host?.lowercased(),
+				  port(other) == port(url), other.query == url.query else { return false }
+			let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 			return path.isEmpty || other.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == path
 		}
+		return matches.count == 1 ? matches[0] : nil
 	}
 
 	private static func slug(_ text: String) -> String {
@@ -100,7 +106,7 @@ final class MCPStore {
 	/// The address as a URL, when it is one the app will send a secret to: https, or http only to
 	/// this Mac.
 	static func validURL(_ text: String) -> URL? {
-		guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)), let host = url.host?.lowercased() else { return nil }
+		guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)), let host = url.host?.lowercased(), url.user == nil, url.password == nil, url.fragment == nil else { return nil }
 		switch url.scheme?.lowercased() {
 		case "https": return url
 		case "http": return ["localhost", "127.0.0.1", "::1"].contains(host) || host.hasSuffix(".localhost") ? url : nil
@@ -138,6 +144,10 @@ final class MCPStore {
 		server.url = Self.normalizedURL(server.url)
 		server.headerName = server.headerName.trimmingCharacters(in: .whitespaces)
 		let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+		if let previous = servers.first(where: { $0.id == server.id }), previous.url != server.url || previous.auth != server.auth || previous.headerName != server.headerName || (!trimmed.isEmpty && trimmed != self.secret(for: server.id)) {
+			server.allowedTools = []
+			if server.auth != .none && trimmed.isEmpty { return "Enter a credential for the new connection." }
+		}
 		let effective = trimmed.isEmpty ? self.secret(for: server.id) : trimmed
 		if let problem = Self.problem(with: server, secret: effective) { return problem }
 		if server.auth == .none {
@@ -148,6 +158,7 @@ final class MCPStore {
 			secrets[server.id] = trimmed
 		}
 		if let index = servers.firstIndex(where: { $0.id == server.id }) { servers[index] = server } else { servers.append(server) }
+		permissionVersions[server.id] = nil
 		connections[server.id] = nil
 		toolCache[server.id] = nil
 		persist()
@@ -157,6 +168,7 @@ final class MCPStore {
 	func remove(_ id: String) {
 		servers.removeAll { $0.id == id }
 		secrets[id] = nil
+		permissionVersions[id] = nil
 		connections[id] = nil
 		toolCache[id] = nil
 		AIKeychain.delete(Self.account(id))
@@ -174,7 +186,12 @@ final class MCPStore {
 		for candidate in candidates {
 			let url = Self.normalizedURL(candidate.url)
 			if let known = server(matchingURL: url) {
-				if pending.contains(where: { $0.id == known.id }), !candidate.secret.isEmpty { secrets[known.id] = candidate.secret; connections[known.id] = nil }
+				if pending.contains(where: { $0.id == known.id }), !candidate.secret.isEmpty, secrets[known.id] != candidate.secret {
+					secrets[known.id] = candidate.secret
+					connections[known.id] = nil
+					toolCache[known.id] = nil
+					permissionVersions[known.id] = nil
+				}
 				added.append(Added(server: known, note: "“\(known.name)” (\(known.host)) is already here; using it.", isNew: false))
 				continue
 			}
@@ -216,6 +233,23 @@ final class MCPStore {
 
 	// MARK: Allowing tools
 
+	func permissionVersion(for id: String) -> UUID {
+		if let version = permissionVersions[id] { return version }
+		let version = UUID()
+		permissionVersions[id] = version
+		return version
+	}
+
+	func discardPending() {
+		for server in pending {
+			secrets[server.id] = nil
+			connections[server.id] = nil
+			toolCache[server.id] = nil
+			permissionVersions[server.id] = nil
+		}
+		pending.removeAll()
+	}
+
 	func isAllowed(tool: String, on server: MCPServer) -> Bool { server.allowedTools.contains(tool) }
 
 	func allow(tool: String, on id: String) {
@@ -227,6 +261,7 @@ final class MCPStore {
 	func forgetApprovals(for id: String) {
 		guard let index = servers.firstIndex(where: { $0.id == id }) else { return }
 		servers[index].allowedTools = []
+		permissionVersions[id] = nil
 		persist()
 	}
 
@@ -256,11 +291,6 @@ final class MCPStore {
 		let list = try await connection(for: server).listTools()
 		toolCache[server.id] = list
 		return list
-	}
-
-	/// The tools read earlier, without asking the server.
-	func cachedTool(_ name: String, of server: MCPServer) -> MCPTool? {
-		toolCache[server.id]?.first { $0.name == name }
 	}
 
 	func call(_ tool: String, arguments: [String: Any], on server: MCPServer) async throws -> MCPToolResult {
