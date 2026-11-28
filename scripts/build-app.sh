@@ -21,7 +21,7 @@ xcodebuild -project Mailflare.xcodeproj -scheme Mailflare -configuration Release
     "ARCHS=arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
     "MARKETING_VERSION=$APP_VERSION" "CURRENT_PROJECT_VERSION=$APP_BUILD_NUMBER" \
     "PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_IDENTIFIER" "DEVELOPMENT_TEAM=$TEAM_IDENTIFIER" \
-    CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$CODESIGN_IDENTITY" \
+    CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$CODESIGN_IDENTITY" CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
     ENABLE_HARDENED_RUNTIME=YES "OTHER_CODE_SIGN_FLAGS=--timestamp" build 9>&-
 
 app="$derived/Build/Products/Release/$APP_BUNDLE_NAME"
@@ -43,6 +43,11 @@ for arch in arm64 x86_64; do
     grep -Fxq "TeamIdentifier=$TEAM_IDENTIFIER" <<<"$signing"
     grep -q '^Authority=Developer ID Application:' <<<"$signing"
     grep -Eq '^CodeDirectory .*flags=.*\([^)]*runtime[^)]*\)' <<<"$signing"
+    entitlements="$(codesign -d --arch "$arch" --entitlements - --xml "$app" 2>/dev/null)"
+    if [[ "$entitlements" == *'<key>com.apple.security.get-task-allow</key>'* ]]; then
+        echo "Release app allows debugger attachment on $arch." >&2
+        exit 1
+    fi
 done
 
 stage="$(mktemp -d "$PWD/.build/release-app.XXXXXX")"
