@@ -68,7 +68,7 @@ cp "$scratch/bindings/mailflare_coreFFI.modulemap" "$scratch/headers/module.modu
 if [[ "$mode" == release ]]; then
     xcrun lipo -create "$library" "$other_library" -output "$scratch/libmailflare_core.a"
     library="$scratch/libmailflare_core.a"
-    xcrun lipo -verify_arch arm64 x86_64 "$library"
+    for arch in arm64 x86_64; do xcrun lipo "$library" -verify_arch "$arch"; done
 fi
 xcodebuild -create-xcframework -library "$library" -headers "$scratch/headers" \
     -output "$scratch/MailflareCoreFFI.xcframework"

@@ -1,0 +1,141 @@
+name: Release Sentlu for macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (leave empty to increment the patch)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentlu-macos-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'burakereno/sentlu-macos' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Select release version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          source .github/release-contract.env
+          [[ "$GITHUB_REPOSITORY" == "$GITHUB_OWNER/$GITHUB_REPO" && "$TEAM_IDENTIFIER" == "66K3EFBVB6" ]]
+          [[ "$MANIFEST_ASSET_NAME" == "$DMG_ASSET_NAME.update.json" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          cat .github/release-contract.env >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import os, re, subprocess
+          def version(value):
+              if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value):
+                  raise SystemExit("Use a version with three numeric parts, for example 0.1.1.")
+              return tuple(map(int, value.split(".")))
+          def tags(*args):
+              return subprocess.check_output(["git", "tag", *args, "--list", "v*"], text=True).splitlines()
+          released = [version(t[1:]) for t in tags() if re.fullmatch(r"v\d+\.\d+\.\d+", t)]
+          last = max(released, default=(0, 1, 0))
+          requested = os.environ.get("REQUESTED_VERSION", "").strip()
+          selected = version(requested) if requested else (last[0], last[1], last[2] + 1)
+          choice = ".".join(map(str, selected))
+          same_commit = "v" + choice in tags("--points-at", "HEAD")
+          if selected < last or (selected == last and not same_commit):
+              raise SystemExit("The version must be newer than the latest tag.")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print("APP_VERSION=" + choice, file=env)
+              print("APP_BUILD_NUMBER=" + os.environ["GITHUB_RUN_NUMBER"], file=env)
+          PY
+
+      - name: Import Developer ID and notarization credentials
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD; do
+            [[ -n "${!name:-}" ]] || { echo "::error::Missing secret $name"; exit 1; }
+          done
+          [[ "$APPLE_TEAM_ID" == "$TEAM_IDENTIFIER" ]]
+          umask 077
+          keychain="$RUNNER_TEMP/sentlu-release.keychain-db"
+          cert="$(mktemp "$RUNNER_TEMP/sentlu-certificate.XXXXXXXX")"
+          trap 'rm -f "$cert"' EXIT
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 -D > "$cert"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 14400 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$cert" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk -v team="($TEAM_IDENTIFIER)" '/Developer ID Application:/ && index($0,team) {print $2}')"
+          [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]] || { echo "::error::Expected one Developer ID Application identity for $TEAM_IDENTIFIER"; exit 1; }
+          xcrun notarytool store-credentials sentlu-release --keychain "$keychain" --apple-id "$APPLE_ID" --team-id "$TEAM_IDENTIFIER" --password "$APPLE_APP_SPECIFIC_PASSWORD" >/dev/null
+          {
+            echo "CODESIGN_IDENTITY=$identity"
+            echo "NOTARY_PROFILE=sentlu-release"
+            echo "NOTARY_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+
+      - name: Build signed universal app
+        run: |
+          set -euo pipefail
+          ./scripts/build-app.sh
+          app=".build/$APP_BUNDLE_NAME"
+          [[ -x "$app/Contents/MacOS/$EXECUTABLE_NAME" ]]
+          signature="$(codesign -dv --verbose=4 "$app" 2>&1)"
+          [[ "$signature" == *"(runtime)"* ]] || { echo "::error::Missing --options runtime"; exit 1; }
+          [[ "$(sed -n 's/^TeamIdentifier=//p' <<< "$signature")" == "$TEAM_IDENTIFIER" ]]
+          codesign --verify --deep --strict --all-architectures "$app"
+
+      - name: Package the DMG and updater ZIP with xcrun notarytool submit
+        run: ./scripts/package-release.sh
+
+      - name: Verify final assets
+        working-directory: .build/release
+        run: |
+          set -euo pipefail
+          test -s "$ZIP_ASSET_NAME"
+          xcrun stapler validate "$DMG_ASSET_NAME"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_ASSET_NAME"
+          checksum="$(shasum -a 256 "$DMG_ASSET_NAME" | awk '{print $1}')"
+          jq -e --arg sum "$checksum" --arg version "$APP_VERSION" --arg bundle "$BUNDLE_IDENTIFIER" \
+            --arg team "$TEAM_IDENTIFIER" --arg asset "$DMG_ASSET_NAME" \
+            '. == {version:$version, asset:$asset, sha256:$sum, bundleIdentifier:$bundle, teamIdentifier:$team}' "$MANIFEST_ASSET_NAME"
+
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$APP_VERSION"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            [[ "$(git rev-parse "$tag^{commit}")" == "$GITHUB_SHA" ]]
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --target "$GITHUB_SHA" \
+            --title "$APP_NAME $APP_VERSION" --generate-notes \
+            ".build/release/$DMG_ASSET_NAME" ".build/release/$ZIP_ASSET_NAME" ".build/release/$MANIFEST_ASSET_NAME"
+
+      - name: Remove temporary keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/sentlu-release.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
