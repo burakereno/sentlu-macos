@@ -36,8 +36,8 @@ enum MailProtocol: String, CaseIterable, Identifiable, Hashable {
 
 /// What the sign-in form needs for a provider.
 enum ProviderKind: Hashable {
-	/// Mailflare: found over JMAP; the password is the account password or an app password.
-	case mailflare
+	/// Sentlu Workspace accepts either an account password or an app password.
+	case sentlu
 	/// IMAP/SMTP with known servers, filled in by default and open to review.
 	case imap(incoming: ServerEndpoint, outgoing: ServerEndpoint)
 	/// Every field is entered by hand.
@@ -56,7 +56,7 @@ struct MailProvider: Identifiable, Hashable {
 	let color: UInt32
 	let kind: ProviderKind
 	let username: UsernameStyle
-	/// Domains that select this provider automatically.
+	/// Domains used to suggest this provider in the menu.
 	let domains: [String]
 	/// Set when the provider signs in through the browser (OAuth2) instead of a password.
 	var oauth: OAuthProvider? = nil
@@ -84,7 +84,8 @@ struct MailProvider: Identifiable, Hashable {
 }
 
 enum MailProviders {
-	static let mailflare = MailProvider(id: "mailflare", name: "Mailflare", color: 0xF4511E, kind: .mailflare, username: .email, domains: [])
+	static let workspaceHost = "workspace.sentlu.com"
+	static let sentlu = MailProvider(id: "sentlu", name: "Sentlu Workspace", color: 0x285ED7, kind: .sentlu, username: .email, domains: [])
 	static let custom = MailProvider(id: "custom", name: "Other mail server", color: 0x757575, kind: .custom, username: .email, domains: [])
 
 	/// Common providers with their published IMAP and SMTP settings.
@@ -104,10 +105,13 @@ enum MailProviders {
 		.imap("mailru", "Mail.ru", color: 0x005FF9, imap: "imap.mail.ru", smtp: "smtp.mail.ru", domains: ["mail.ru", "inbox.ru", "list.ru", "bk.ru"]),
 	]
 
-	/// The provider an address belongs to, if it is a well-known one.
-	static func match(email: String) -> MailProvider? {
-		guard email.contains("@"), let domain = email.split(separator: "@").last?.lowercased() else { return nil }
-		return common.first { $0.domains.contains(domain) }
+	/// Workspace sign-in addresses can use any domain. Suggest other providers without switching accounts.
+	static func options(for email: String) -> [MailProvider] {
+		guard email.contains("@"), let domain = email.split(separator: "@").last?.lowercased(),
+			let match = common.first(where: { $0.domains.contains(domain) }) else {
+			return [sentlu] + common + [custom]
+		}
+		return [sentlu, match] + common.filter { $0 != match } + [custom]
 	}
 }
 

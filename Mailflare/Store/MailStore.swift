@@ -46,9 +46,12 @@ final class MailStore {
 	var inboxUnread = 0
 	/// The address mailbox the sidebar is scoped to; nil means all inboxes.
 	var scopeID: String? = UserDefaults.standard.string(forKey: "scopeInbox")
-	var brandName = "Mailflare"
+	var brandName = "Sentlu"
 	/// A licensed server's branding follows the app across accounts; otherwise the account's own.
-	var displayBrandName: String { license.brandName ?? brandName }
+	var displayBrandName: String {
+		let name = license.brandName ?? brandName
+		return name == "Mailflare" ? "Sentlu" : name
+	}
 	let license = LicenseManager()
 	let ai = AISettings()
 	/// Remote MCP servers the assistant can use, with their secrets in the Keychain.
@@ -76,7 +79,7 @@ final class MailStore {
 	let contacts = ContactProfiles()
 	/// The rewrite prompts offered in the reply box: built in, and the user's own.
 	let aiPrompts = AIPromptLibrary()
-	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("mailflare-avatars", isDirectory: true))
+	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-avatars", isDirectory: true))
 
 	var sidebar: SidebarItem = .allInboxes
 	var messages: [MessageSummary] = []
@@ -280,16 +283,15 @@ final class MailStore {
 		notifier.open = { [weak self] account, message in self?.openMessage(accountID: account, messageID: message) }
 		do {
 			var base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-				.appendingPathComponent("Mailflare", isDirectory: true)
+				.appendingPathComponent("Sentlu", isDirectory: true)
 			#if DEBUG
 			// Debug builds can point at a scratch directory so tests never touch a real account's cache.
-			if let scratch = ProcessInfo.processInfo.environment["MAILFLARE_DATA_DIR"] { base = URL(fileURLWithPath: scratch, isDirectory: true) }
+			if let scratch = ProcessInfo.processInfo.environment["SENTLU_DATA_DIR"] { base = URL(fileURLWithPath: scratch, isDirectory: true) }
 			#endif
 			avatars = AvatarCache(directory: base.appendingPathComponent("avatars", isDirectory: true))
 			quickReplies = QuickReplies(file: base.appendingPathComponent("quick-replies.json"))
 			let core = try MailCore(dataDir: base.path, credentials: KeychainCredentialStore())
 			core.setListener(listener: events)
-			core.setOfflineDepth(depth: UInt32(clamping: ReadingSettings.offlineDepth))
 			self.core = core
 		} catch {
 			banner = "Could not open the mail database (\(Self.dataDirectoryDescription)): \(describe(error))"
@@ -299,7 +301,7 @@ final class MailStore {
 	private var accountID: String { account?.id ?? "" }
 
 	static var dataDirectoryDescription: String {
-		(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("Mailflare").path ?? "Application Support/Mailflare")
+		(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("Sentlu").path ?? "Application Support/Sentlu")
 			.replacingOccurrences(of: NSHomeDirectory(), with: "~")
 	}
 
@@ -311,9 +313,9 @@ final class MailStore {
 		#if DEBUG
 		// Debug builds only: sign in from launch variables so screenshots need no typing.
 		let env = ProcessInfo.processInfo.environment
-		if let key = env["MAILFLARE_DEV_KEY"], let email = env["MAILFLARE_DEV_EMAIL"] {
+		if let key = env["SENTLU_DEV_KEY"], let email = env["SENTLU_DEV_EMAIL"] {
 			phase = .connecting
-			do { activate(try await core.signIn(email: email, appPassword: key, serverUrl: env["MAILFLARE_DEV_SERVER"])) }
+			do { activate(try await core.signIn(email: email, appPassword: key, serverUrl: env["SENTLU_DEV_SERVER"])) }
 			catch { phase = .signedOut; banner = describe(error) }
 			return
 		}
@@ -349,7 +351,7 @@ final class MailStore {
 				// Say which address was tried: with no server given, the core guesses from the email's domain.
 				if url == nil {
 					let domain = email.split(separator: "@").last.map(String.init) ?? "your email's domain"
-					throw CoreError.Network(message: "Could not reach a Mailflare server at \(domain). Enter your server address (for example mail.\(domain)).")
+					throw CoreError.Network(message: "Could not reach a JMAP server at \(domain). Enter your server address (for example mail.\(domain)).")
 				}
 				throw CoreError.Network(message: "Could not connect to \(server.trimmingCharacters(in: .whitespaces)). Check the address and your connection.")
 			case .Auth, .Discovery:
@@ -565,7 +567,6 @@ final class MailStore {
 		// Record what each inbox holds now, so only mail arriving after this is announced.
 		for a in accountList { checkNewMail(accountID: a.id) }
 		sync()
-		startPush()
 		startPolling()
 		// Nothing below is needed to show the inbox, so it waits for the first frame.
 		Task { [weak self] in
@@ -596,7 +597,7 @@ final class MailStore {
 	/// Signs out one saved account: the one in view the usual way, any other quietly in the background.
 	func signOut(_ target: Account) {
 		if target.id == account?.id { signOut(); return }
-		pushed.remove(target.id)
+		pollBackoff.removeValue(forKey: target.id)
 		try? core?.signOut(accountId: target.id)
 		profiles.forget(target.id)
 		quickReplies.forget(account: target.id)
@@ -606,13 +607,13 @@ final class MailStore {
 
 	func signOut(notice: String? = nil) {
 		stopPolling()
-		if let id = account?.id { pushed.remove(id); try? core?.signOut(accountId: id); profiles.forget(id); quickReplies.forget(account: id) }
+		if let id = account?.id { pollBackoff.removeValue(forKey: id); try? core?.signOut(accountId: id); profiles.forget(id); quickReplies.forget(account: id) }
 		account = nil; mailboxes = []; identities = []; messages = []; detail = nil; selectedID = nil
 		compose = nil; minimizedDraft = nil; searchText = ""; settingsPage = nil
 		chat.reset()
 		// VIPs and reminders belong to the account that was signed in.
 		vips = []; reminders = [:]
-		scopeID = nil; brandName = "Mailflare"
+		scopeID = nil; brandName = "Sentlu"
 		license.retain(accountIDs: (try? core?.accounts().map(\.id)) ?? [])
 		UserDefaults.standard.removeObject(forKey: "scopeInbox")
 		UserDefaults.standard.removeObject(forKey: "vips")
@@ -821,27 +822,41 @@ final class MailStore {
 
 	func sync(quick: Bool = false) {
 		guard let core, account != nil else { return }
-		let id = accountID
+		sync(accountID: accountID, core: core, quick: quick)
+	}
+
+	@ObservationIgnored private var syncingAccounts: Set<String> = []
+	@ObservationIgnored private var pollBackoff: [String: (delay: TimeInterval, until: Date)] = [:]
+
+	private func sync(accountID id: String, core: MailCore, quick: Bool) {
+		guard syncingAccounts.insert(id).inserted else { return }
 		if quick { quietSyncs.insert(id) }
 		Task {
 			// A failed IMAP quick sync sends no `syncFinished` to clear it.
-			defer { if quick { quietSyncs.remove(id) } }
+			defer {
+				syncingAccounts.remove(id)
+				if quick { quietSyncs.remove(id) }
+			}
 			do {
 				if quick { try await core.syncQuick(accountId: id) } else { try await core.sync(accountId: id) }
+				pollBackoff.removeValue(forKey: id)
 				if quick { quickSyncEnded(id) }
-				connectionNote = nil
-			} catch let error as CoreError {
+				if account?.id == id { connectionNote = nil }
+			} catch {
+				guard accountList.contains(where: { $0.id == id }) else { return }
+				let delay = min((pollBackoff[id]?.delay ?? 60) * 2, 900)
+				pollBackoff[id] = (delay, Date().addingTimeInterval(delay))
 				guard account?.id == id else { return }
 				switch error {
-				case .Auth:
+				case CoreError.Auth:
 					// The server no longer accepts this device's key (revoked, or the password changed).
 					endSession("Your session has ended. Sign in again.")
-				case .Network:
+				case CoreError.Network:
 					connectionNote = "Can’t reach the server. Showing saved mail."
 				default:
 					if !quick { banner = describe(error) }
 				}
-			} catch { if !quick { banner = describe(error) } }
+			}
 		}
 	}
 
@@ -855,46 +870,18 @@ final class MailStore {
 		banner = notice
 	}
 
-	/// Accounts the core keeps current by itself (IMAP IDLE), so they are polled only now and then.
-	@ObservationIgnored private var pushed: Set<String> = []
-	@ObservationIgnored private var lastPolled: [String: Date] = [:]
-	/// How long a pushed account goes between safety polls.
-	private let pushedPollInterval: TimeInterval = 600
-
-	/// Asks the core to hold a push connection for every account that can have one.
-	private func startPush() {
-		guard let core else { return }
-		for a in accountList where KeychainCredentialStore().load(accountId: a.id) != nil {
-			if core.startPush(accountId: a.id) { pushed.insert(a.id) }
-		}
-	}
-
 	private func startPolling() {
 		pollTask?.cancel()
-		updatePollActivity()
+		if pollActivity == nil {
+			pollActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Checking for new mail")
+		}
 		pollTask = Task { [weak self] in
 			while !Task.isCancelled {
-				// Only accounts without push need the minute: the rest are checked a few times an hour.
-				let interval = (self?.pollInterval ?? 60)
-				try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(interval / 6))
-				self?.pollAll()
+				do { try await Task.sleep(for: .seconds(60), tolerance: .seconds(10)) }
+				catch { return }
+				guard let self, !Task.isCancelled else { return }
+				self.pollAll()
 			}
-		}
-	}
-
-	private var pollInterval: Int { accountList.allSatisfy { pushed.contains($0.id) } ? Int(pushedPollInterval) : 60 }
-
-	/// Without this a hidden or occluded window is napped and the minute between polls can stretch
-	/// to many, so new mail would be announced late. It is held only while an account needs polling:
-	/// a pushed account is woken by its connection, so the app can nap like any idle one. Idle
-	/// system sleep is still allowed.
-	private func updatePollActivity() {
-		let needed = accountList.contains { !pushed.contains($0.id) }
-		if needed, pollActivity == nil {
-			pollActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Checking for new mail")
-		} else if !needed, let activity = pollActivity {
-			ProcessInfo.processInfo.endActivity(activity)
-			pollActivity = nil
 		}
 	}
 
@@ -905,28 +892,16 @@ final class MailStore {
 		pollActivity = nil
 	}
 
-	/// Whether an account is due a poll: always, unless its mail is pushed to it.
-	private func shouldPoll(_ id: String) -> Bool {
-		guard pushed.contains(id) else { return true }
-		guard Date().timeIntervalSince(lastPolled[id] ?? .distantPast) >= pushedPollInterval - 1 else { return false }
-		lastPolled[id] = Date()
-		return true
-	}
-
-	/// A quick sync of the account in view and of every other saved account, so mail for any of
-	/// them is noticed. Errors on the others are ignored; they show when that account is opened.
+	/// Refresh saved accounts in the background. A slow connection gets one request per account,
+	/// and a failed connection gets progressively more time before the next scheduled attempt.
 	private func pollAll() {
-		updatePollActivity()
-		let current = account?.id
-		if let current, shouldPoll(current) { sync(quick: true) }
-		guard let core else { return }
-		for other in accountList where other.id != current && shouldPoll(other.id) && KeychainCredentialStore().load(accountId: other.id) != nil {
-			let id = other.id
-			quietSyncs.insert(id)
-			Task {
-				try? await core.syncQuick(accountId: id)
-				quickSyncEnded(id)
-			}
+		guard let core, let current = account?.id else { return }
+		let now = Date()
+		for saved in accountList {
+			let id = saved.id
+			guard !syncingAccounts.contains(id), (pollBackoff[id]?.until ?? .distantPast) <= now else { continue }
+			guard id == current || KeychainCredentialStore().load(accountId: id) != nil else { continue }
+			sync(accountID: id, core: core, quick: true)
 		}
 	}
 
@@ -1296,12 +1271,12 @@ final class MailStore {
 	func loadBrand() {
 		guard let account else { return }
 		let key = "brand.\(account.id)"
-		brandName = UserDefaults.standard.string(forKey: key) ?? "Mailflare"
+		brandName = UserDefaults.standard.string(forKey: key) ?? "Sentlu"
 		let id = account.id
 		Task {
 			guard let json = await Self.fetchBranding(of: account), self.account?.id == id else { return }
 			guard let name = json["appName"] as? String else { return }
-			brandName = name.isEmpty ? "Mailflare" : name
+			brandName = name.isEmpty ? "Sentlu" : name
 			UserDefaults.standard.set(brandName, forKey: key)
 		}
 	}
@@ -1404,7 +1379,7 @@ final class MailStore {
 		}
 		switch sidebar {
 		case .mailbox(let id):
-			guard let box = mailbox(id) else { return "Mailflare" }
+			guard let box = mailbox(id) else { return "Sentlu" }
 			let parent = box.parentId.flatMap(mailbox)?.name ?? ""
 			return parent.isEmpty ? box.name : "\(box.name) — \(parent)"
 		case .allInboxes: return scopedTitle("Inbox", all: "Inboxes")
@@ -1417,7 +1392,7 @@ final class MailStore {
 		case .allTrash: return scopedTitle("Trash", all: "Trash")
 		case .allArchive: return scopedTitle("Archive", all: "Archive")
 		case .smartToday: return "Today"
-		case .customTab(let id): return customTab(id)?.name ?? "Mailflare"
+		case .customTab(let id): return customTab(id)?.name ?? "Sentlu"
 		}
 	}
 
@@ -1473,37 +1448,6 @@ final class MailStore {
 		case .remindMe: reminders[m.id] != nil && inScope(m)
 		case .smartToday: role(of: m) == "inbox" && CustomTab.today.matches(m) && inScope(m)
 		case .customTab(let id): role(of: m) == "inbox" && inScope(m) && (customTab(id)?.matches(m) ?? false)
-		}
-	}
-
-	// MARK: Unread mail beyond what is stored
-
-	/// When each folder's unread mail was last read from the server.
-	@ObservationIgnored private var unreadFetchedAt: [String: Date] = [:]
-	@ObservationIgnored private var unreadTask: Task<Void, Never>?
-	/// Unread mail is being read in from the server for the list in view.
-	private(set) var isFetchingUnread = false
-
-	/// The store holds the newest mail of each folder, so unread mail further back would be missing
-	/// from the unread filter while the sidebar, which counts on the server, includes it. Asks the
-	/// server for the unread mail of the folders in view (at most once a minute each), then lists again.
-	private func fetchUnreadIfNeeded(_ sources: [(account: String, folder: Folder)]) {
-		guard unreadOnly, let core else { return }
-		let now = Date()
-		let due = sources.filter { now.timeIntervalSince(unreadFetchedAt["\($0.account)|\($0.folder)"] ?? .distantPast) > 60 }
-		guard !due.isEmpty else { return }
-		for source in due { unreadFetchedAt["\(source.account)|\(source.folder)"] = now }
-		let context = listContext
-		unreadTask?.cancel()
-		isFetchingUnread = true
-		unreadTask = Task { [weak self] in
-			var fetched: UInt32 = 0
-			for source in due where !Task.isCancelled {
-				fetched += (try? await core.fetchUnread(accountId: source.account, folder: source.folder)) ?? 0
-			}
-			guard let self, !Task.isCancelled else { return }
-			self.isFetchingUnread = false
-			if fetched > 0, self.listContext == context { self.invalidateCaches(); self.reload() }
 		}
 	}
 
@@ -1572,11 +1516,6 @@ final class MailStore {
 				}
 			} else if sidebar == .remindMe {
 				list = reminders.keys.compactMap { try? core.messageSummary(accountId: id, messageId: $0) }.filter(inScope).sorted { $0.receivedAt > $1.receivedAt }
-			} else if unreadOnly, let folder {
-				// Unread mail is asked of the store (and, once, of the server), not found by scanning the
-				// newest rows: the unread count counts mail older than anything stored here.
-				list = try core.unreadMessages(accountId: id, folder: folder, limit: 1000).filter(matchesSidebar)
-				fetchUnreadIfNeeded([(id, folder)])
 			} else if let folder, !unreadOnly {
 				let page = try fetch(id, folder, limit: UInt32(pageLimit))
 				list = page.list
@@ -1695,15 +1634,10 @@ final class MailStore {
 				}
 			} else {
 				for source in paged {
-					if unreadOnly, let core {
-						list += try core.unreadMessages(accountId: source.account, folder: source.folder, limit: 1000).map { tag($0, source.account) }
-						continue
-					}
 					let page = try fetch(source.account, source.folder, limit: filtered ? scanLimit : UInt32(pageLimit))
 					list += page.list.map { tag($0, source.account) }
 					count += page.count
 				}
-				if unreadOnly { fetchUnreadIfNeeded(paged) }
 				for source in scanned {
 					list += try fetch(source.account, source.folder, limit: scanLimit).list.filter { matches(source.account, $0) }.map { tag($0, source.account) }
 				}
@@ -1826,7 +1760,7 @@ final class MailStore {
 	var canLoadMore: Bool { messages.count < total || (!reachedEnd && !olderSources.isEmpty) }
 
 	/// The list is empty for now but mail is on its way, so it shows placeholder rows, not "No Messages".
-	var isAwaitingMail: Bool { messages.isEmpty && (isSyncing || isLoadingMore || isFetchingUnread || (canLoadMore && !loadMoreFailed)) }
+	var isAwaitingMail: Bool { messages.isEmpty && (isSyncing || isLoadingMore || (canLoadMore && !loadMoreFailed)) }
 
 	/// Starts the older-mail state over when the list is of something else.
 	private func resetOlderIfListChanged() {
@@ -1949,7 +1883,6 @@ final class MailStore {
 		detailTask?.cancel()
 		markReadTask?.cancel()
 		guard let id, let core else { return }
-		prefetchNeighbors(of: id)
 		if let m = messages.first(where: { $0.id == id }), !m.seen {
 			if openedContext != listContext { opened.removeAll(); openedContext = listContext }
 			opened[id] = m
@@ -1963,30 +1896,6 @@ final class MailStore {
 				if !Task.isCancelled, self?.selectedID == id { self?.detail = Self.tagged(d, id: id) }
 			} catch { if !Task.isCancelled { self?.banner = describe(error) } }
 		}
-	}
-
-	/// Reads the bodies of the messages around the one opened, once the reader pauses, so moving to
-	/// the next or previous one finds them already on this Mac.
-	@ObservationIgnored private var prefetchTask: Task<Void, Never>?
-
-	private func prefetchNeighbors(of id: String) {
-		prefetchTask?.cancel()
-		prefetchTask = Task { [weak self] in
-			try? await Task.sleep(for: .milliseconds(150))
-			guard let self, !Task.isCancelled, let core = self.core,
-				  let index = self.messages.firstIndex(where: { $0.id == id }) else { return }
-			var byAccount: [String: [String]] = [:]
-			for message in self.messages[max(0, index - 1)...min(self.messages.count - 1, index + 4)] where message.id != id {
-				let (account, raw) = self.owner(of: message.id)
-				byAccount[account, default: []].append(raw)
-			}
-			for (account, ids) in byAccount { try? await core.prefetchBodies(accountId: account, messageIds: ids) }
-		}
-	}
-
-	/// Changes how much mail of each folder the core keeps (and fills toward) on this Mac.
-	func setOfflineDepth(_ depth: Int) {
-		core?.setOfflineDepth(depth: UInt32(clamping: depth))
 	}
 
 	// MARK: Multiple selection

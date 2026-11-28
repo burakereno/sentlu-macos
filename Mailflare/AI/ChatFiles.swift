@@ -28,7 +28,7 @@ enum ChatFiles {
 
 	private static var root: URL {
 		let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-		return base.appendingPathComponent("Mailflare/ChatFiles", isDirectory: true)
+		return base.appendingPathComponent("Sentlu/ChatFiles", isDirectory: true)
 	}
 
 	private static func folder(_ id: String) -> URL { root.appendingPathComponent(id, isDirectory: true) }

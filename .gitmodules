@@ -1,0 +1,3 @@
+[submodule "vendor/mailflare-core"]
+	path = vendor/mailflare-core
+	url = https://github.com/hieunc229/mailflare-core.git

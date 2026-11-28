@@ -1,14 +1,12 @@
 import SwiftUI
 
 @main
-struct MailflareApp: App {
+struct SentluApp: App {
 	@State private var store: MailStore
 	@State private var updater = AppUpdater()
 
 	init() {
 		AppAppearance.applySaved()
-		// Before the store opens the mail database, which may still be in the old sandbox container.
-		ContainerMigration.run()
 		_store = State(initialValue: MailStore())
 	}
 

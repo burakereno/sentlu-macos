@@ -1,90 +1,27 @@
-<img src="docs/icon.png" alt="Mailflare" width="128" height="128">
+<img src="docs/icon.png" alt="" width="96" height="96">
 
-# Mailflare for macOS
+# Sentlu for macOS
 
-A fast Mac mail app for your Mailflare server, Gmail, Outlook, iCloud and more.
+Sentlu connects to your mailbox at [workspace.sentlu.com](https://workspace.sentlu.com). Choose **Sentlu Workspace** and enter the email address you use to sign in to Workspace, even if your mailbox has a different domain. Use your Workspace password or generate an app password in Workspace settings. If your account requires two-factor authentication, the app will ask for your code.
 
-![](docs/demo.png)
+The app keeps recent mail on your Mac. You can search saved messages and write drafts offline. Queued changes sync when the server is available again. Mail is stored in `~/Library/Application Support/Sentlu`. Account credentials are stored in the macOS Keychain.
 
-This is the Mac app for [Mailflare](https://github.com/hieunc229/mailflare), the self-hosted mail platform that runs on Cloudflare. Your mail is saved on your Mac, so it opens fast and works offline.
+## Run locally
 
-## Features
+You need macOS 15.3 or later, Xcode 16 or later and stable Rust with Cargo. From the root of this repository, run:
 
-- **Made for Mailflare.** Sign in with your password, an app password or a QR code.
-- **Other accounts.** Easy setup for Gmail, Outlook, iCloud, Yahoo, Fastmail and more, or enter your own server.
-- **Many accounts.** Switch accounts from the sidebar. See one inbox per address, or all together.
-- **Works offline.** Read mail without internet. Your actions are sent when you reconnect.
-- **Writing.** Rich text, Cc and Bcc, drafts, reply, forward, undo and redo, and templates. Quick reply from under the message.
-- **Attachments.** Drop or paste files and screenshots. Preview an image and crop it, add text and arrows, or hide private details before you send.
-- **AI Writer.** Tell the AI what to write, and it writes the email for you.
-- **Organize.** Archive, delete, mark as junk, flag, move to folders, and unsubscribe from newsletters.
-- **Search.** Search from the title bar across senders, subjects and the text of every message kept on your Mac, and on the server for older mail. Filter by unread or flagged.
-- **Fast.** The next message is read ahead before you open it, IMAP accounts get new mail the moment it arrives, and Settings → Storage sets how much of each folder stays on your Mac.
-- **Safe reading.** Block remote images, and view the original message.
-- **Notifications.** New-mail alerts and an unread count on the Dock icon.
-- **Mac style.** Light and dark mode and keyboard shortcuts.
-- **Auto updates.** The app updates itself.
-- **AI assistant.** A chat panel that finds mail, drafts replies and tidies your inbox. It can read files you attach and use your MCP servers.
+```sh
+./script/build_and_run.sh
+```
 
-### Keyboard shortcuts
+The script checks out the pinned mail engine, builds it for this Mac and opens `Sentlu.app`. To build without opening a window, add `--build`. The app is in `DerivedData/Build/Products/Debug/`. After the first build you can also open `Mailflare.xcodeproj` and run the `Mailflare` scheme in Xcode.
 
-| Shortcut | Action |
-| --- | --- |
-| `⌘N` | New message |
-| `⌘,` | Settings |
-| `⌘R` / `⇧⌘R` | Reply / Reply all |
-| `⇧⌘F` | Forward |
-| `⌘⌥F` | Search |
-| `⌘⌫` | Delete |
-| `⌘↩` | Send |
-| `⎋` | Back to inbox (from Settings) |
+For a self-hosted or local Workspace, choose **Other mail server**, select **JMAP** and enter its URL. Use HTTPS for a remote server.
 
-## AI features
+## Upstream projects
 
-Add an AI provider in **Settings → AI Providers** to turn them on. The AI never sends mail. Drafts open in the composer, and you press Send.
+The Mac app is adapted from [Mailflare for macOS](https://github.com/hieunc229/mailflare-macos). Its license is [GNU AGPL v3](LICENSE). The shared [mailflare-core](https://github.com/hieunc229/mailflare-core) engine is pinned as a Git submodule in `vendor/mailflare-core`. That revision carries no license file.
 
-- **Providers.** OpenAI, Anthropic, OpenRouter, Groq, Ollama on your Mac, or a similar service. Keys are stored in the macOS Keychain.
-- **Models and prompts.** Choose a model for the assistant and another for AI Writer. Each has its own custom prompt, such as your tone or sign-off.
-- **Assistant.** Open it with the sparkles button in the title bar. Ask it to find emails, summarize a thread or write a reply.
-- **AI Writer.** In the composer, click the sparkles button, type what you want and press Enter. You can undo the result.
-- **Files.** Attach a spreadsheet, CSV or document to the chat. The assistant reads it page by page and can search table rows.
-- **Emails for many people.** Ask for a personal email to each person in a list. A table shows every email to read, edit, untick and accept. You choose whether to send them or keep them as drafts.
-- **MCP servers.** Connect remote MCP servers in **Settings → MCP Credentials**. Tokens are stored in the Keychain. The assistant asks before it runs a tool that may change data, and you can allow trusted tools.
-- **Bigger chat.** Expand the assistant to fill the window. Answers show tables and lists, and the message box styles Markdown as you type.
+This build uses the public engine's offline cache and checks for new mail about once a minute. It loads older mail as you scroll and message bodies as you open them. The public engine has no API for adjusting cache size or receiving IMAP IDLE notifications.
 
-The AI sends the mail it reads to your chosen provider. Use Ollama to keep everything on your Mac.
-
-## Changelog
-
-Release notes for every version are in [`changelog/`](changelog). Latest: [1.7](changelog/1.7.md).
-
-## Requirements
-
-macOS 15.3 or later.
-
-## Build from source
-
-Install Xcode 16 or later, open `Mailflare.xcodeproj` and run the **Mailflare** scheme. Clone [`mailflare-core`](../mailflare-core) next to this project first.
-
-## Outlook sign-in (OAuth)
-
-Outlook and Microsoft 365 sign in through the system browser (authorization code + PKCE), because Outlook.com no longer accepts passwords over IMAP. Register an app in Microsoft Entra with platform "Mobile and desktop applications", redirect `msauth.xyz.hieunguyen.Mailflare://auth`, supported accounts "personal and organizational", and delegated permissions `IMAP.AccessAsUser.All`, `SMTP.Send` and `offline_access`. Then set the build setting `MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID` to its application (client) id. `MAILFLARE_OAUTH_MICROSOFT_REDIRECT_SCHEME` is optional and defaults to `msauth.<bundle id>`. Debug builds also read both from the environment. Without a client id, Outlook shows the password form. Microsoft 365 tenants may need admin consent and SMTP AUTH enabled for the mailbox.
-
-## Privacy
-
-- Passwords and keys stay in the macOS Keychain.
-- Your mail is saved on your Mac. **Settings → About** shows where.
-- The app only connects to your mail servers, GitHub (for updates) and your AI provider, if you use AI.
-
-## Help
-
-Found a bug or have an idea? [Create an issue on GitHub](https://github.com/hieunc229/mailflare-macos/issues). It is also in **Settings → Support**.
-
-## Related projects
-
-- [`mailflare`](https://github.com/hieunc229/mailflare): the server
-- [`mailflare-core`](../mailflare-core): the shared engine for Mailflare apps
-
-## License
-
-[GNU AGPL v3](LICENSE)
+Outlook browser sign-in requires a Microsoft Entra app registration for Sentlu. Set `MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID` at build time and register the redirect URI `msauth.com.sentlu.macos://auth`.

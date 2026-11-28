@@ -6,10 +6,9 @@ struct SignInView: View {
 	var isPopup = false
 
 	@Environment(MailStore.self) private var store
-	@AppStorage("lastServer") private var server = ""
+	@AppStorage("lastServer") private var customServer = ""
 	@AppStorage("lastEmail") private var email = ""
-	@State private var provider = MailProviders.mailflare
-	@State private var providerPicked = false
+	@State private var provider = MailProviders.sentlu
 	@State private var providerOpen = false
 	@State private var password = ""
 	@State private var customProtocol: MailProtocol = .jmap
@@ -45,14 +44,6 @@ struct SignInView: View {
 					.keyboardShortcut(.cancelAction)
 					.padding(14)
 			}
-		}
-		.onAppear {
-			if !email.isEmpty, let match = MailProviders.match(email: email) { select(match, picked: false) }
-		}
-		.onChange(of: email) { _, value in
-			guard !providerPicked, value.contains("@") || provider != MailProviders.mailflare else { return }
-			let match = MailProviders.match(email: value) ?? MailProviders.mailflare
-			if match != provider { select(match, picked: false) }
 		}
 	}
 
@@ -99,7 +90,7 @@ struct SignInView: View {
 		}
 	}
 
-	/// The provider picker at the top: Mailflare, the common providers, or another server. A dropdown
+	/// The provider picker at the top: Sentlu, the common providers, or another server. A dropdown
 	/// card like the ones in the toolbar, opening below the button.
 	private var providerMenu: some View {
 		Button {
@@ -123,9 +114,9 @@ struct SignInView: View {
 			if providerOpen {
 				DropdownCard(width: nil, anchor: .topLeading) {
 					DropdownScroll(maxHeight: 290) {
-						ForEach([MailProviders.mailflare] + MailProviders.common + [MailProviders.custom]) { item in
+						ForEach(MailProviders.options(for: email)) { item in
 							DropdownRow(label: item.name, isSelected: item == provider) {
-								select(item, picked: true)
+								select(item)
 								withAnimation(.snappy(duration: 0.2)) { providerOpen = false }
 							}
 						}
@@ -140,11 +131,6 @@ struct SignInView: View {
 
 	private var accountFields: some View {
 		VStack(alignment: .leading, spacing: 14) {
-			if provider.kind == .mailflare {
-				labeled("Server") {
-					TextField("mail.example.com", text: $server).textFieldStyle(.card).autocorrectionDisabled()
-				}
-			}
 			labeled("Email") {
 				TextField("you@example.com", text: $email).textFieldStyle(.card).textContentType(.username).autocorrectionDisabled()
 			}
@@ -159,8 +145,11 @@ struct SignInView: View {
 
 	@ViewBuilder
 	private var hint: some View {
-		if usesOAuth {
-			Text("You'll sign in on \(provider.name)'s own page. Mailflare never sees your password.")
+		if provider.kind == .sentlu {
+			Text("Sign in with your \(MailProviders.workspaceHost) account.")
+				.font(Typography.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+		} else if usesOAuth {
+			Text("You'll sign in on \(provider.name)'s website.")
 				.font(Typography.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 		} else if usesIMAP {
 			Text("Gmail, iCloud, Yahoo and most other providers need an app password here, not your account password.")
@@ -179,7 +168,7 @@ struct SignInView: View {
 			}
 			if customProtocol == .jmap {
 				labeled("Server") {
-					TextField("https://mail.example.com", text: $server).textFieldStyle(.card).autocorrectionDisabled()
+					TextField("https://mail.example.com", text: $customServer).textFieldStyle(.card).autocorrectionDisabled()
 				}
 			} else {
 				endpointCard("Incoming (IMAP)", endpoint: $incoming, showsUsername: true)
@@ -277,7 +266,7 @@ struct SignInView: View {
 		switch provider.kind {
 		case .imap: true
 		case .custom: customProtocol == .imap
-		case .mailflare: false
+		case .sentlu: false
 		}
 	}
 
@@ -291,7 +280,7 @@ struct SignInView: View {
 		if challenge != nil { return code.trimmingCharacters(in: .whitespaces).count >= 6 }
 		let blank = { (s: String) in s.trimmingCharacters(in: .whitespaces).isEmpty }
 		let needsHosts = usesIMAP && (blank(incoming.host) || blank(outgoing.host))
-		let needsServer = provider.kind == .custom && customProtocol == .jmap && blank(server)
+		let needsServer = provider.kind == .custom && customProtocol == .jmap && blank(customServer)
 		return !needsHosts && !needsServer && !blank(email) && (usesOAuth || !password.isEmpty)
 	}
 
@@ -309,9 +298,10 @@ struct SignInView: View {
 		return password
 	}
 
-	private func select(_ new: MailProvider, picked: Bool) {
+	private func select(_ new: MailProvider) {
+		guard new != provider else { return }
 		provider = new
-		providerPicked = providerPicked || picked
+		password = ""
 		error = nil
 		username = ""
 		switch new.kind {
@@ -321,7 +311,7 @@ struct SignInView: View {
 		case .custom:
 			incoming = ServerEndpoint(host: "", port: 993, security: .tls)
 			outgoing = ServerEndpoint(host: "", port: 465, security: .tls)
-		case .mailflare:
+		case .sentlu:
 			break
 		}
 	}
@@ -329,7 +319,8 @@ struct SignInView: View {
 	private func submit() {
 		guard canSubmit, !busy else { return }
 		busy = true; error = nil; store.banner = nil
-		let device = "Mailflare (\(Host.current().localizedName ?? "Mac"))"
+		let server = provider.kind == .sentlu ? "https://\(MailProviders.workspaceHost)" : customServer
+		let device = "Sentlu (\(Host.current().localizedName ?? "Mac"))"
 		Task {
 			defer { busy = false }
 			do {

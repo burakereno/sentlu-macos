@@ -25,7 +25,7 @@ enum OAuthConfig {
 		switch provider {
 		case .microsoft:
 			guard let id = setting("MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID") else { return nil }
-			let bundle = Bundle.main.bundleIdentifier ?? "xyz.hieunguyen.Mailflare"
+			let bundle = Bundle.main.bundleIdentifier ?? "com.sentlu.macos"
 			let scheme = setting("MAILFLARE_OAUTH_MICROSOFT_REDIRECT_SCHEME") ?? "msauth.\(bundle)"
 			return OAuthClient(provider: .microsoft, clientId: id, redirectUri: "\(scheme)://auth")
 		}

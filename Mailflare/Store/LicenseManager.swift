@@ -241,7 +241,7 @@ final class LicenseManager {
 
 /// The license key, kept in the Keychain apart from account secrets.
 private struct LicenseKeychain {
-	private let service = "xyz.hieunguyen.Mailflare.license"
+	private let service = "com.sentlu.macos.license"
 	private let account = "pro"
 
 	private var query: [String: Any] {

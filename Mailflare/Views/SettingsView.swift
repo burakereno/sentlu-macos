@@ -316,20 +316,18 @@ private struct GeneralSettings: View {
 	@AppStorage(ReadingSettings.markReadDelayKey) private var markReadDelay = 0
 	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemote = true
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
-	@AppStorage(ReadingSettings.offlineDepthKey) private var offlineDepth = 1000
-	@Environment(MailStore.self) private var store
 	@State private var launchAtLogin = LaunchAtLogin.isEnabled
 
 	var body: some View {
 		SettingsGroup(title: "Startup & Updates") {
-			SettingsToggle(title: "Open Mailflare at login", isOn: Binding(
+			SettingsToggle(title: "Open Sentlu at login", isOn: Binding(
 				get: { launchAtLogin },
 				set: { launchAtLogin = $0; if !LaunchAtLogin.set($0) { launchAtLogin = LaunchAtLogin.isEnabled } }
 			))
 			SettingsDivider()
 			SettingsToggle(
 				title: "Check for updates automatically",
-				detail: "New versions come from the Mailflare releases on GitHub.",
+				detail: "New versions come from the Sentlu releases on GitHub.",
 				isOn: $autoCheck)
 		}
 		SettingsGroup(title: "Appearance") {
@@ -359,17 +357,7 @@ private struct GeneralSettings: View {
 				detail: "Images, styles and fonts a message loads from the internet. Always blocked in Spam.",
 				isOn: $loadRemote)
 		}
-		SettingsGroup(title: "Storage") {
-			SettingsPicker(
-				title: "Keep on this Mac",
-				options: [("Newest 50 per folder", 50), ("1,000 per folder", 1000), ("5,000 per folder", 5000), ("25,000 per folder", 25000), ("Everything", Int(UInt32.max))],
-				selection: $offlineDepth)
-			Text("Mail kept here opens, scrolls and searches without waiting for the server. Older mail is downloaded in the background after each sync.")
-				.font(Typography.meta).foregroundStyle(.secondary)
-				.padding(.horizontal, 14).padding(.bottom, 10)
-		}
 		.onChange(of: appearance) { _, value in (AppAppearance(rawValue: value) ?? .system).apply() }
-		.onChange(of: offlineDepth) { _, value in store.setOfflineDepth(value) }
 	}
 }
 
@@ -397,18 +385,18 @@ private struct NotificationSettingsPage: View {
 
 	private var allowDetail: String {
 		switch store.notifier.authorization {
-		case .denied: "Turned off for Mailflare in System Settings. Turn it on there, then come back."
-		case .notDetermined: "Mailflare will ask macOS for permission."
-		default: "Alert on new mail in any account's inbox. Turning this off stops Mailflare's alerts; macOS's own setting stays as it is."
+		case .denied: "Turned off for Sentlu in System Settings. Turn it on there, then come back."
+		case .notDetermined: "Sentlu will ask macOS for permission."
+		default: "Alert on new mail in any account's inbox. Turning this off stops Sentlu's alerts; macOS's own setting stays as it is."
 		}
 	}
 
 	var body: some View {
-		SettingsGroup(title: "Notifications", footer: "Mailflare checks every account for new mail about once a minute while it is open. Each account can be muted on its page under Accounts.") {
+		SettingsGroup(title: "Notifications", footer: "Sentlu checks every account for new mail about once a minute while it is open. Each account can be muted on its page under Accounts.") {
 			SettingsToggle(title: "Allow notifications", detail: allowDetail, isOn: allowSwitch)
 			SettingsDivider()
 			SettingsRow {
-				Text("Banner style and sounds for Mailflare are also managed by macOS.")
+				Text("Banner style and sounds for Sentlu are also managed by macOS.")
 					.font(Typography.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 				Spacer(minLength: 8)
 				Button("Open System Settings") { MailNotifier.openSystemSettings() }
@@ -1087,10 +1075,10 @@ private struct LicenseSettings: View {
 }
 
 private struct SupportSettings: View {
-	private static let issuesURL = URL(string: "https://github.com/hieunc229/mailflare-macos/issues")!
+	private static let issuesURL = URL(string: "https://github.com/burakereno/sentlu-macos/issues")!
 
 	var body: some View {
-		SettingsGroup(title: "Need help?", footer: "Include your macOS version, the Mailflare version (see Version) and, for a bug, the steps that cause it. Please leave out passwords, API keys and private mail.") {
+		SettingsGroup(title: "Need help?", footer: "Include your macOS version, the Sentlu version (see Version) and, for a bug, the steps that cause it. Please leave out passwords, API keys and private mail.") {
 			VStack(alignment: .leading, spacing: 6) {
 				Text("Found a bug, or want a feature?").font(Typography.bodySemibold)
 				Text("Create an issue on GitHub and describe what happened or what you would like. Every report is read there.")
@@ -1101,7 +1089,7 @@ private struct SupportSettings: View {
 			SettingsRow {
 				Text("Issues").font(Typography.body)
 				Spacer(minLength: 16)
-				Text("github.com/hieunc229/mailflare-macos/issues").font(Typography.meta).foregroundStyle(.secondary)
+				Text("github.com/burakereno/sentlu-macos/issues").font(Typography.meta).foregroundStyle(.secondary)
 					.lineLimit(1).truncationMode(.middle).textSelection(.enabled)
 			}
 		}
@@ -1113,7 +1101,7 @@ private struct AboutSettings: View {
 	@Environment(AppUpdater.self) private var updater
 
 	var body: some View {
-		SettingsGroup(title: "Mailflare") {
+		SettingsGroup(title: "Sentlu") {
 			SettingsRow {
 				Text("Version").font(Typography.body)
 				Spacer()

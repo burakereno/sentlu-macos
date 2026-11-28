@@ -11,12 +11,25 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		049EB8F53088886A00838D5E /* Mailflare.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mailflare.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		049EB8F53088886A00838D5E /* Sentlu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Sentlu.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		C7EC6A4B3088886A00838D5E /* Build file exceptions */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 049EB8F43088886A00838D5E /* Mailflare */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		049EB8F73088886A00838D5E /* Mailflare */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				C7EC6A4B3088886A00838D5E /* Build file exceptions */,
+			);
 			path = Mailflare;
 			sourceTree = "<group>";
 		};
@@ -45,7 +58,7 @@
 		049EB8F63088886A00838D5E /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				049EB8F53088886A00838D5E /* Mailflare.app */,
+				049EB8F53088886A00838D5E /* Sentlu.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -72,8 +85,8 @@
 			packageProductDependencies = (
 				A1B2C3D4E5F600010000BB03 /* MailflareCore */,
 			);
-			productName = Mailflare;
-			productReference = 049EB8F53088886A00838D5E /* Mailflare.app */;
+			productName = Sentlu;
+			productReference = 049EB8F53088886A00838D5E /* Sentlu.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -101,7 +114,7 @@
 			mainGroup = 049EB8EC3088886A00838D5E;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "../mailflare-core" */,
+				A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "vendor/mailflare-core" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 049EB8F63088886A00838D5E /* Products */;
@@ -170,7 +183,7 @@
 				COPY_PHASE_STRIP = NO;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = 67329XW74P;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -235,7 +248,7 @@
 				COPY_PHASE_STRIP = NO;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = 67329XW74P;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -266,22 +279,22 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 67329XW74P;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Mailflare/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Mailflare;
+				INFOPLIST_KEY_CFBundleDisplayName = Sentlu;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID = "509ebb90-d7a2-4fd8-847b-3307433093d1";
-				MARKETING_VERSION = 1.7;
-				PRODUCT_BUNDLE_IDENTIFIER = xyz.hieunguyen.Mailflare;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				MACOSX_DEPLOYMENT_TARGET = 15.3;
+				MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID = "";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.sentlu.macos;
+				PRODUCT_NAME = Sentlu;
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -297,22 +310,22 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = 67329XW74P;
+				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Mailflare/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Mailflare;
+				INFOPLIST_KEY_CFBundleDisplayName = Sentlu;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID = "509ebb90-d7a2-4fd8-847b-3307433093d1";
-				MARKETING_VERSION = 1.7;
-				PRODUCT_BUNDLE_IDENTIFIER = xyz.hieunguyen.Mailflare;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				MACOSX_DEPLOYMENT_TARGET = 15.3;
+				MAILFLARE_OAUTH_MICROSOFT_CLIENT_ID = "";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.sentlu.macos;
+				PRODUCT_NAME = Sentlu;
 				REGISTER_APP_GROUPS = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -343,9 +356,9 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "../mailflare-core" */ = {
+		A1B2C3D4E5F600010000BB01 /* XCLocalSwiftPackageReference "vendor/mailflare-core" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = "../mailflare-core";
+			relativePath = "vendor/mailflare-core";
 		};
 /* End XCLocalSwiftPackageReference section */
 

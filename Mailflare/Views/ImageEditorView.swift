@@ -920,7 +920,7 @@ struct ImageEditorView: View {
 		guard let model else { return }
 		commitPendingIfNeeded(model, 1)
 		guard let data = model.render() else { close(); return }
-		let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mailflare-edits/\(UUID().uuidString)", isDirectory: true)
+		let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-edits/\(UUID().uuidString)", isDirectory: true)
 		let base = (session.name as NSString).deletingPathExtension
 		let url = dir.appendingPathComponent(base + ".png")
 		do {
