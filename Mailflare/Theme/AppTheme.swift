@@ -7,6 +7,7 @@ import SwiftUI
 enum AppTheme {
 	/// The base the content sits on: #181818 dark.
 	static let background = adaptive(dark: 0x181818, light: NSColor(white: 1, alpha: 1))
+	static let mailBackground = adaptive(dark: 0x1E1E1E, light: NSColor(white: 1, alpha: 1))
 	/// One step above the base, for cards laid on it.
 	static let elevated = adaptive(dark: 0x212121, light: NSColor(white: 0.98, alpha: 1))
 	/// The boxed input: the compose box.

@@ -349,7 +349,7 @@ struct ContentView: View {
 			}
 		}
 		.environment(\.colorScheme, columnScheme ?? colorScheme)
-		.background(AppTheme.background)
+		.background(store.settingsPage == nil ? AppTheme.mailBackground : AppTheme.background)
 		// One loader bar along the top of the card: syncing, or a message body loading.
 		.overlay(alignment: .top) {
 			LoaderBar(isActive: store.isSyncing || store.isSearchingServer || (store.selectedID != nil && store.detail == nil))

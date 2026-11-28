@@ -5,6 +5,9 @@ struct SidebarView: View {
 	@Environment(MailStore.self) private var store
 	@Environment(AppUpdater.self) private var updater
 	@State private var switcherOpen = false
+	#if DEBUG
+	@State private var showingUpdatePreview = false
+	#endif
 
 	var body: some View {
 		ZStack(alignment: .top) {
@@ -554,9 +557,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 			if let note = store.connectionNote {
 				Text(note).font(.footnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
 			}
-			if let release = updater.available {
-				updateNotice(release)
-			}
 			// Inside Settings the menu above is the way around, so this entry is only for the mail view.
 			if store.settingsPage == nil {
 				Button { store.settingsPage = .general } label: {
@@ -572,18 +572,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 				.buttonStyle(.plain)
 				.help("Settings (⌘,)")
 			}
-			HStack(spacing: 6) {
-				Text("\(store.displayBrandName) v\(MailStore.appVersion)").font(Typography.meta.weight(.medium)).foregroundStyle(.tertiary).lineLimit(1)
-				Spacer(minLength: 0)
-				if store.license.isPro {
-					Text("PRO")
-						.font(.system(size: 10, weight: .bold)).tracking(0.6)
-						.foregroundStyle(.secondary)
-						.padding(.horizontal, 6).padding(.vertical, 2)
-						.background(AppTheme.elevated, in: Capsule())
-						.overlay(Capsule().stroke(AppTheme.outline, lineWidth: 1))
-				}
-			}
+			versionRow
 		}
 		.frame(maxWidth: .infinity, alignment: .leading)
 		.padding(.horizontal, Self.gutter * 2).padding(.top, 8).padding(.bottom, 12)
@@ -607,15 +596,12 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		.help(store.minimizedDraft == nil ? "New Message (⌘N)" : "Continue your draft (⌘N)")
 	}
 
-	/// A newer release and the button that installs it, or how the install is going.
-	private func updateNotice(_ release: AppUpdater.Release) -> some View {
-		VStack(alignment: .leading, spacing: 6) {
+	@ViewBuilder private var versionRow: some View {
+		if let release = updater.available {
 			switch updater.phase {
 			case .idle:
-				Text("Version \(release.version) is available").font(.footnote.weight(.medium))
-				Button("Update and Restart") { Task { await updater.install() } }
-					.buttonStyle(.pillProminent)
-					.controlSize(.small)
+				updateButton { Task { await updater.install() } }
+					.help("Install Sentlu \(release.version) and restart")
 			case .downloading, .installing:
 				HStack(spacing: 6) {
 					ProgressView().controlSize(.mini)
@@ -623,13 +609,41 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 				}
 			case .failed(let message):
 				Text(message).font(.footnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-				Button("Try Again") { Task { await updater.install() } }
-					.buttonStyle(.pill)
+				updateButton("Retry Update") { Task { await updater.install() } }
 			}
+		} else {
+			#if DEBUG
+			if ProcessInfo.processInfo.arguments.contains("--preview-sidebar-update") {
+				updateButton { showingUpdatePreview = true }
+					.alert("Update preview", isPresented: $showingUpdatePreview) {
+						Button("OK") {}
+					} message: {
+						Text("In a release build, this button installs the update and restarts Sentlu.")
+					}
+			} else {
+				installedVersion
+			}
+			#else
+			installedVersion
+			#endif
 		}
-		.frame(maxWidth: .infinity, alignment: .leading)
-		.noticeSurface(radius: 12)
-		.padding(.bottom, 4)
+	}
+
+	private var installedVersion: some View {
+		Text("\(store.displayBrandName) v\(MailStore.appVersion)")
+			.font(Typography.meta.weight(.medium)).foregroundStyle(.tertiary).lineLimit(1)
+	}
+
+	private func updateButton(_ title: LocalizedStringKey = "Update and Restart", action: @escaping () -> Void) -> some View {
+		Button(action: action) {
+			Label(title, systemImage: "arrow.down.circle")
+				.font(Typography.meta.weight(.semibold))
+				.foregroundStyle(Color(white: 0.08))
+				.frame(maxWidth: .infinity)
+		}
+		.buttonStyle(.borderedProminent)
+		.buttonBorderShape(.roundedRectangle(radius: 8))
+		.tint(.green)
 	}
 }
 

@@ -17,7 +17,7 @@ struct MessageListView: View {
 			Rectangle().fill(AppTheme.cardStroke).frame(height: 1)
 			list
 		}
-		.background(AppTheme.background)
+		.background(AppTheme.mailBackground)
 	}
 
 	/// The mailbox in view and how many messages it holds, on one row, with the unread filter.
@@ -239,12 +239,15 @@ struct MessageListView: View {
 				} label: {
 					VStack(spacing: 2) {
 						HIcon(trailing ? (leftSwipe == .archive ? .archive : .trash) : (message.seen ? .markUnread : .markRead), size: 15)
-							.frame(width: 54, height: 24)
-							.background(trailing && leftSwipe == .trash ? Color.red : Color.accentColor, in: Capsule())
+							.frame(minWidth: 0, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
 							.foregroundStyle(.white)
-						Text(trailing ? leftTitle : (message.seen ? "Unread" : "Read")).font(.caption).lineLimit(1)
+							.background(trailing && leftSwipe == .trash ? Color.red : Color.accentColor)
+							.clipShape(Capsule())
+							.padding(.horizontal, 8)
+						Text(trailing ? leftTitle : (message.seen ? "Unread" : "Read")).font(.caption).fixedSize()
 					}
-					.frame(width: MailSwipeGesture.revealWidth, height: height)
+					.frame(width: abs(offset), height: height)
+					.clipped()
 					.contentShape(Rectangle())
 				}
 				.buttonStyle(.plain)
@@ -254,7 +257,7 @@ struct MessageListView: View {
 			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menu?.id == message.id,
 					   sourceAccount: store.activeViewID == nil ? nil : store.accountID(of: message),
 					   showsDivider: showsDivider, height: height)
-				.background(AppTheme.background)
+				.background(AppTheme.mailBackground)
 				.onTapGesture {
 					listFocused = true
 					if revealedID != nil { closeSwipe(); return }
@@ -411,7 +414,7 @@ struct MessageListSkeleton: View {
 			Spacer(minLength: 0)
 		}
 		.padding(.vertical, MessageListView.listInset)
-		.background(AppTheme.background)
+		.background(AppTheme.mailBackground)
 		.allowsHitTesting(false)
 		.accessibilityLabel("Loading messages")
 	}

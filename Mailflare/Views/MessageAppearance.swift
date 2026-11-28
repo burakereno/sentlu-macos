@@ -48,7 +48,7 @@ enum MessageAppearance {
 		const root = document.documentElement;
 		const reveal = () => root.style.removeProperty("visibility");
 		if (root.dataset.adapt !== "1") return reveal();
-		const WINDOW = 0.009; // luminance of the dark window, #181818
+		const WINDOW = 0.013; // relative luminance of the dark mail background, #1E1E1E
 
 		const parse = s => {
 			const m = (s || "").match(/[\d.]+/g);

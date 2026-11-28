@@ -8,13 +8,13 @@ struct ReaderView: View {
 	var body: some View {
 		if store.multiSelection.count > 1 {
 			EmptyStateView(icon: .inbox, title: "\(store.multiSelection.count) Messages Selected", message: "Right-click to archive, flag or delete them together.")
-				.background(AppTheme.background)
+				.background(AppTheme.mailBackground)
 		} else if let message = store.selectedMessage {
 			let source = store.qualifiedID(message.id)
 			MessageDetail(message: message, source: source).id(source)
 		} else {
 			EmptyStateView(icon: .inbox, title: "No Message Selected")
-				.background(AppTheme.background)
+				.background(AppTheme.mailBackground)
 		}
 	}
 }
@@ -73,15 +73,15 @@ private struct MessageDetail: View {
 					QuickReplyBox(message: message, source: source, attachments: $replyAttachments, error: $dropError)
 						.background {
 							LinearGradient(stops: [
-								.init(color: AppTheme.background.opacity(0), location: 0),
-								.init(color: AppTheme.background, location: 0.45),
-								.init(color: AppTheme.background, location: 1),
+								.init(color: AppTheme.mailBackground.opacity(0), location: 0),
+								.init(color: AppTheme.mailBackground, location: 0.45),
+								.init(color: AppTheme.mailBackground, location: 1),
 							], startPoint: .top, endPoint: .bottom)
 							.padding(.top, -32)
 						}
 				}
 			}
-		.background(AppTheme.background)
+		.background(AppTheme.mailBackground)
 		.overlay { if isDropTarget && store.role(of: message) != "drafts" { Rectangle().stroke(Color.accentColor, lineWidth: 2).allowsHitTesting(false) } }
 		.attachmentDrop(enabled: store.role(of: message) != "drafts", isTargeted: $isDropTarget) { urls in
 			let result = AttachmentFiles.make(from: urls, existing: replyAttachments)
