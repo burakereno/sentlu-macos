@@ -76,6 +76,7 @@ struct ComposeDraft: Identifiable, Codable, Equatable {
 	var subject = ""
 	/// The editable part of the message, as HTML.
 	var body = ""
+	var automaticSignature: String?
 	/// The quoted original of a reply or forward: shown folded, and appended below the body on send.
 	var quotedHTML = ""
 	var inReplyTo: String?

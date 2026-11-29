@@ -15,6 +15,10 @@ struct ComposeView: View {
 	@State private var isDropTarget = false
 	@State private var sendMenuOpen = false
 	@State private var fromOpen = false
+	@State private var editorReady = false
+	@State private var pendingSignature: String?
+	@State private var refreshingSignature: Bool
+	@State private var signatureRevision = 0
 	@State private var showCc: Bool
 	/// Fixed when the composer opens: tall, but always shorter than the window it sits in.
 	@State private var height: CGFloat = ComposeView.fittingHeight()
@@ -27,11 +31,36 @@ struct ComposeView: View {
 
 	init(draft: ComposeDraft) {
 		_draft = State(initialValue: draft)
+		_refreshingSignature = State(initialValue: draft.title == "New Message" && draft.automaticSignature != nil && draft.accountID != nil)
 		_showCc = State(initialValue: !draft.cc.isEmpty)
 		_showBcc = State(initialValue: !draft.bcc.isEmpty)
 	}
 
-	private var canSend: Bool { !Addresses.parse(draft.to).isEmpty && !store.identities(for: draft).isEmpty }
+	private func updateSignature() {
+		guard let account = draft.accountID else { return }
+		let next = store.profiles.signatureHTML(account, identityID: draft.identityID)
+		guard draft.automaticSignature != next else { return }
+		if let previous = draft.automaticSignature, draft.body == previous { draft.body = next }
+		draft.automaticSignature = next
+		pendingSignature = next
+		if editorReady { applyPendingSignature() }
+	}
+
+	private func applyPendingSignature() {
+		guard let next = pendingSignature else { return }
+		signatureRevision += 1
+		let revision = signatureRevision
+		controller.replaceSignature(html: next) { body in
+			guard revision == signatureRevision else { return }
+			if let body {
+				draft.body = body
+				pendingSignature = nil
+			} else { error = "Couldn’t update the signature. Reopen this draft to try again." }
+		}
+	}
+
+	private var signatureReady: Bool { !refreshingSignature && pendingSignature == nil }
+	private var canSend: Bool { signatureReady && !Addresses.parse(draft.to).isEmpty && !store.identities(for: draft).isEmpty }
 	private static func fittingHeight() -> CGFloat {
 		let window = (NSApp.mainWindow ?? NSApp.keyWindow)?.frame.height ?? 740
 		return min(660, max(460, window - 80))
@@ -68,7 +97,10 @@ struct ComposeView: View {
 			rule
 			// Above the editor (a web view), so tooltips and the link popover are not drawn under it.
 			formattingBar.zIndex(3)
-			ComposerEditor(initialHTML: draft.body, controller: controller, onChange: { draft.body = $0 }, onFiles: addFiles)
+			ComposerEditor(initialHTML: draft.body, controller: controller, onChange: { draft.body = $0 }, onFiles: addFiles, onReady: {
+				editorReady = true
+				applyPendingSignature()
+			})
 				.frame(minHeight: 140, maxHeight: .infinity)
 			if !draft.quotedHTML.isEmpty { quoted }
 			if !draft.attachments.isEmpty {
@@ -90,6 +122,13 @@ struct ComposeView: View {
 		}
 		.onChange(of: draft) { _, updated in if store.compose?.id == updated.id { store.compose = updated } }
 		.onDisappear { writeTask?.cancel() }
+		.task(id: draft.id) {
+			guard draft.title == "New Message", draft.automaticSignature != nil, let account = draft.accountID else { return }
+			await store.refreshSignatures(account)
+			guard !Task.isCancelled else { return }
+			updateSignature()
+			refreshingSignature = false
+		}
 		.frame(width: 680, height: height)
 		.background(AppTheme.background)
 		.overlay { if isDropTarget { Rectangle().stroke(Color.accentColor, lineWidth: 2) } }
@@ -203,7 +242,7 @@ struct ComposeView: View {
 				tooltipAbove: true
 			) { if aiReady { togglePrompt() } }
 			Spacer()
-			Button("Save Draft") { run(send: false) }.buttonStyle(.pill)
+			Button("Save Draft") { run(send: false) }.buttonStyle(.pill).disabled(!signatureReady)
 			sendButton
 		}
 	}
@@ -349,7 +388,10 @@ struct ComposeView: View {
 								label: identity.name.isEmpty ? identity.email : "\(identity.name) <\(identity.email)>",
 								isSelected: identity.id == (draft.identityID ?? store.identities(for: draft).first?.id)
 							) {
-								draft.identityID = identity.id
+								if draft.identityID != identity.id {
+									draft.identityID = identity.id
+									updateSignature()
+								}
 								withAnimation(.snappy(duration: 0.2)) { fromOpen = false }
 							}
 						}
@@ -390,6 +432,7 @@ struct ComposeView: View {
 
 	private func field(_ title: String, text: Binding<String>, trailing: AnyView? = nil) -> some View {
 		HStack {
+		guard signatureReady else { return }
 			label(title)
 			TextField("", text: text).textFieldStyle(.plain).font(Typography.body)
 			if let trailing { trailing }

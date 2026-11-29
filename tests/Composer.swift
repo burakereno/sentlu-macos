@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import MailflareCore
 @testable import Sentlu
 
@@ -18,6 +19,26 @@ struct ComposerSmoke {
 		while !predicate() {
 			if ContinuousClock.now >= deadline { throw NSError(domain: "ComposerSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: description]) }
 			try await Task.sleep(for: .milliseconds(50))
+		}
+	}
+
+	@MainActor static func verifySignatureSwitch(_ initial: String) async throws {
+		let controller = ComposerController()
+		var ready = false
+		let host = NSHostingView(rootView: ComposerEditor(initialHTML: "<p>Typed before switching</p>" + initial,
+			controller: controller, onChange: { _ in }, onReady: { ready = true }))
+		let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+		window.contentView = host
+		defer { window.contentView = nil }
+		try await waitFor("Signature editor did not load") { ready }
+		for value in ["<div data-mailflare-signature=\"1\">Other sender</div>", ""] {
+			let html: String? = await withCheckedContinuation { continuation in
+				controller.replaceSignature(html: value) { continuation.resume(returning: $0) }
+			}
+			guard let html else { fatalError("Editor did not apply signature") }
+			precondition(html.contains("Typed before switching") && !html.contains("Delegate Mac signature"))
+			precondition(html.contains("Other sender") == !value.isEmpty)
+			precondition(html.components(separatedBy: "data-mailflare-signature").count == (value.isEmpty ? 1 : 2))
 		}
 	}
 
@@ -79,10 +100,18 @@ struct ComposerSmoke {
 				}
 			}
 		case "send":
+			let account = store.account!
+			await store.profiles.refresh(account, force: true)
+			guard let sender = store.profiles.senders[account.id]?.first(where: { $0.email == "delegate@example.com" }) else { fatalError("Missing Workspace sender") }
+			precondition(sender.effective == "Delegate web signature")
+			let saved = await store.profiles.saveSignature(account, sender: sender, value: "Delegate Mac signature")
+			precondition(saved)
 			store.newMessage()
 			guard var draft = store.compose else { fatalError("Composer did not open") }
 			draft.subject = subject
-			draft.body = "<p>Local test message</p>"
+			precondition(draft.body.contains("Delegate Mac signature"))
+			try await verifySignatureSwitch(draft.body)
+			draft.body = "<p>Local test message</p>" + draft.body
 			draft.to = "support@example.com"
 			let file = URL(fileURLWithPath: root).appendingPathComponent("swift-note.txt")
 			try Data("Swift composer attachment".utf8).write(to: file)
@@ -99,7 +128,8 @@ struct ComposerSmoke {
 			var reply = store.compose!
 			precondition(reply.to.contains("delegate@example.com"))
 			reply.subject = replySubject
-			reply.body = "<p>Reply from the Swift composer</p>"
+			precondition(reply.identityID?.hasSuffix("~support@example.com") == true && reply.body.contains("Support signature"))
+			reply.body = "<p>Reply from the Swift composer</p>" + reply.body
 			try store.commit(reply, send: true)
 			try await waitFor("No reply acknowledgement") { store.toast?.title == "Message sent" && store.toast?.detail == replySubject }
 		case "receive":

@@ -83,7 +83,7 @@ final class MailStore {
 	var openEmailIDForAI: String? { selectedID.map { owner(of: $0).message } }
 	/// After the assistant changed mail: refresh what is on screen.
 	func aiDidChangeMail() { invalidateCaches(); reload(); refreshMailboxes() }
-	let profiles = AccountProfiles()
+	let profiles: AccountProfiles
 	/// Names and descriptions given to senders and recipients, kept on this Mac.
 	let contacts = ContactProfiles()
 	/// The rewrite prompts offered in the reply box: built in, and the user's own.
@@ -322,6 +322,7 @@ final class MailStore {
 	private let pageSize = 50
 
 	init(credentials: any CredentialStore = KeychainCredentialStore()) {
+		self.profiles = AccountProfiles(credentials: credentials)
 		self.credentials = credentials
 		events.store = self
 		notifier.handle = { [weak self] action in await self?.handleNotification(action) }
@@ -2572,7 +2573,8 @@ final class MailStore {
 		var d = ComposeDraft()
 		d.accountID = accountID
 		d.identityID = (scopeID.flatMap { scope in identities.first { $0.id.hasPrefix(scope + "~") } } ?? identities.first)?.id
-		d.body = profiles.signatureHTML(accountID)
+		d.body = profiles.signatureHTML(accountID, identityID: d.identityID)
+		d.automaticSignature = d.body
 		compose = d
 	}
 
@@ -2588,7 +2590,11 @@ final class MailStore {
 		d.attachments = t.attachments
 		d.replacesDraftID = t.replacesDraftId
 		// A saved draft already carries the signature it was written with.
-		d.body = title == "Draft" || !t.bodyHtml.isEmpty ? t.bodyHtml : profiles.signatureHTML(acct)
+		if title == "Draft" || !t.bodyHtml.isEmpty { d.body = t.bodyHtml }
+		else {
+			d.body = profiles.signatureHTML(acct, identityID: d.identityID)
+			d.automaticSignature = d.body
+		}
 		d.quotedHTML = t.quotedHtml
 		return d
 	}
@@ -2693,6 +2699,11 @@ final class MailStore {
 			}
 		}
 	}
+	func refreshSignatures(_ id: String) async {
+		guard let mailboxAccount = accountList.first(where: { $0.id == id }) else { return }
+		await profiles.refresh(mailboxAccount, force: true)
+	}
+
 
 	// MARK: Quick reply
 
@@ -2750,6 +2761,7 @@ final class MailStore {
 		let receipt = QuickReplies.key(account: account, message: clientID)
 		if let pending = pendingReplies.removeValue(forKey: receipt) {
 			sentReplies[pending.messageKey, default: []].append(pending.reply)
+				if title != "Draft" { await refreshSignatures(acct) }
 		} else if registeringReplies > 0 {
 			earlyReceipts.insert(receipt)
 		}
@@ -2847,3 +2859,4 @@ extension String {
 		replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
 	}
 }
+				await refreshSignatures(acct)

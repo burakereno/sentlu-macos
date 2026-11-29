@@ -45,6 +45,17 @@ final class ComposerController {
 	/// Replaces the whole body as one undoable edit, for the AI writer.
 	func replaceAll(html: String) { script("__mf.replaceAll(\(Self.literal(ComposerEditor.sanitize(html))))") }
 
+	func replaceSignature(html: String, completion: @escaping (String?) -> Void) {
+		guard let webView else { completion(nil); return }
+		let markup = Self.literal(ComposerEditor.sanitize(html))
+		webView.evaluateJavaScript("__mf.signature(\(markup))", in: nil, in: .defaultClient) { result in
+			switch result {
+			case .success(let html): completion(html as? String)
+			case .failure: completion(nil)
+			}
+		}
+	}
+
 	private func run(_ command: String) { script("__mf.run(\(Self.literal(command)))") }
 
 	private func script(_ source: String) {
@@ -270,6 +281,12 @@ struct ComposerEditor: NSViewRepresentable {
 				const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false);
 				const s = getSelection(); s.removeAllRanges(); s.addRange(r);
 				post("height", height());
+			},
+			signature(markup) {
+				const block = [...ed.children].reverse().find(e => e.hasAttribute("data-mailflare-signature") || e.classList.contains("mailflare-signature"));
+				if (block) { block.insertAdjacentHTML("afterend", markup); block.remove(); }
+				else if (markup) ed.insertAdjacentHTML("beforeend", markup);
+				emit(); return html();
 			},
 			replaceAll(markup) {
 				ed.focus();

@@ -648,6 +648,17 @@ private struct AccountDetail: View {
 
 	@State private var name = ""
 	@State private var signature = ""
+	@State private var senderID = ""
+	@State private var signatureMode = "inherit"
+	private var senders: [AccountProfiles.Sender] { profiles.senders[account.id] ?? [] }
+	private var sender: AccountProfiles.Sender? { senders.first(where: { $0.id == senderID }) ?? senders.first }
+	private var editedValue: String? {
+		switch signatureMode {
+		case "none": return ""
+		case "custom": return signature.trimmingCharacters(in: .whitespacesAndNewlines)
+		default: return nil
+		}
+	}
 	@State private var loaded = false
 	@State private var saving = false
 	@State private var note: String?
@@ -660,7 +671,7 @@ private struct AccountDetail: View {
 
 	private var isDirty: Bool {
 		name.trimmingCharacters(in: .whitespacesAndNewlines) != savedName
-			|| signature.trimmingCharacters(in: .whitespacesAndNewlines) != savedSignature
+			|| (sender != nil ? editedValue != sender?.value : signature.trimmingCharacters(in: .whitespacesAndNewlines) != savedSignature)
 	}
 
 	var body: some View {
@@ -710,19 +721,33 @@ private struct AccountDetail: View {
 					set: { store.notifier.setNotifies($0, accountID: account.id) }))
 			}
 
-			SettingsGroup(title: "Signature", footer: signatureFooter) {
+			SettingsGroup(title: sender == nil ? "Signature" : "Signatures", footer: sender == nil ? signatureFooter : "") {
+				if let sender {
+					Picker("Sender", selection: Binding(get: { sender.id }, set: { id in senderID = id; fillSignature() })) {
+						ForEach(senders) { Text($0.email).tag($0.id) }
+					}.disabled(saving)
+					Picker("Signature", selection: $signatureMode) {
+						Text("Use mailbox signature").tag("inherit")
+						Text("Custom signature").tag("custom")
+						Text("No signature").tag("none")
+					}.disabled(!sender.editable || saving)
+					if signatureMode == "inherit" && !sender.inherited.isEmpty { Text(sender.inherited).font(Typography.body) }
+				}
+				if sender == nil || signatureMode == "custom" {
 				TextEditor(text: $signature)
 					.font(Typography.body)
 					.scrollContentBackground(.hidden)
 					.frame(minHeight: 96)
 					.padding(.vertical, 8)
+					.disabled(sender?.editable == false || saving)
+				}
 			}
 
 			HStack(spacing: 8) {
 				if saving { ProgressView().controlSize(.small) }
 				Spacer()
 				Button("Revert") { fill() }.buttonStyle(.pill).disabled(!isDirty || saving)
-				Button("Save", action: save).buttonStyle(.pillProminent).disabled(!isDirty || saving)
+				Button("Save", action: save).buttonStyle(.pillProminent).disabled(!loaded || !isDirty || saving || (sender != nil && signatureMode == "custom" && editedValue == ""))
 			}
 			if let note {
 				Text(note).font(Typography.meta).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -732,9 +757,8 @@ private struct AccountDetail: View {
 		}
 		.task {
 			fill()
-			await profiles.refresh(account)
-			// Take the server's values unless the user has started typing.
-			if !isDirty { fill() }
+			await profiles.refresh(account, force: true)
+			fill()
 			loaded = true
 		}
 	}
@@ -747,20 +771,34 @@ private struct AccountDetail: View {
 		return text
 	}
 
+	private func fillSignature() {
+		if let sender {
+			signatureMode = sender.value == nil ? "inherit" : sender.value == "" ? "none" : "custom"
+			signature = sender.value ?? ""
+		} else { signature = savedSignature }
+	}
+
 	private func fill() {
 		name = savedName
-		signature = savedSignature
+		fillSignature()
 		note = nil
 	}
 
 	private func save() {
 		saving = true; note = nil
-		let name = name, signature = signature
+		let name = name, signature = signature, sender = sender, value = editedValue
 		Task {
-			note = await profiles.save(account, name: name, signature: signature)
-			saving = false
+			defer { saving = false }
+			if let sender, sender.value != value {
+				guard await profiles.saveSignature(account, sender: sender, value: value) else {
+					note = "Couldn’t save this signature to Workspace."
+					return
+				}
+			}
+			let result = sender == nil || name != savedName
+				? await profiles.save(account, name: name, signature: sender == nil ? signature : savedSignature) : nil
 			fill()
-			if let kept = note { note = kept }
+			note = result
 		}
 	}
 
