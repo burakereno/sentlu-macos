@@ -2564,6 +2564,11 @@ final class MailStore {
 		if keepDraft(draft, owner: draft.accountID ?? accountID) { compose = nil }
 	}
 
+	func refreshSignatures(_ id: String) async {
+		guard let mailboxAccount = accountList.first(where: { $0.id == id }) else { return }
+		await profiles.refresh(mailboxAccount, force: true)
+	}
+
 	func newMessage() {
 		if compose != nil { return }
 		if let draft = minimizedDraft {
@@ -2626,6 +2631,7 @@ final class MailStore {
 		Task {
 			do {
 				let template = try await make(core, acct, raw)
+				if title != "Draft" { await refreshSignatures(acct) }
 				guard accountList.contains(where: { $0.id == acct }) else { return }
 				let result = draft(from: template, title: title, accountID: acct)
 				if account?.id == acct || activeView?.accountIDs.contains(acct) == true { compose = result }
@@ -2699,11 +2705,6 @@ final class MailStore {
 			}
 		}
 	}
-	func refreshSignatures(_ id: String) async {
-		guard let mailboxAccount = accountList.first(where: { $0.id == id }) else { return }
-		await profiles.refresh(mailboxAccount, force: true)
-	}
-
 
 	// MARK: Quick reply
 
@@ -2761,7 +2762,6 @@ final class MailStore {
 		let receipt = QuickReplies.key(account: account, message: clientID)
 		if let pending = pendingReplies.removeValue(forKey: receipt) {
 			sentReplies[pending.messageKey, default: []].append(pending.reply)
-				if title != "Draft" { await refreshSignatures(acct) }
 		} else if registeringReplies > 0 {
 			earlyReceipts.insert(receipt)
 		}
@@ -2781,6 +2781,7 @@ final class MailStore {
 		let key = quickReplyKey(id)
 		Task {
 			do {
+				await refreshSignatures(acct)
 				var reply = draft(from: try await core.composeTemplate(accountId: acct, messageId: raw, kind: .reply), title: "Reply", accountID: acct)
 				// The template's body is the signature, which goes below what was written.
 				reply.body = reply.body.isEmpty ? html : html + reply.body
@@ -2859,4 +2860,3 @@ extension String {
 		replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
 	}
 }
-				await refreshSignatures(acct)

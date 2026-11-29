@@ -121,7 +121,6 @@ struct ComposeView: View {
 				.zIndex(5)
 		}
 		.onChange(of: draft) { _, updated in if store.compose?.id == updated.id { store.compose = updated } }
-		.onDisappear { writeTask?.cancel() }
 		.task(id: draft.id) {
 			guard draft.title == "New Message", draft.automaticSignature != nil, let account = draft.accountID else { return }
 			await store.refreshSignatures(account)
@@ -129,6 +128,7 @@ struct ComposeView: View {
 			updateSignature()
 			refreshingSignature = false
 		}
+		.onDisappear { writeTask?.cancel() }
 		.frame(width: 680, height: height)
 		.background(AppTheme.background)
 		.overlay { if isDropTarget { Rectangle().stroke(Color.accentColor, lineWidth: 2) } }
@@ -418,6 +418,7 @@ struct ComposeView: View {
 	}
 
 	private func run(send: Bool) {
+		guard signatureReady else { return }
 		error = nil
 		do { try store.commit(draft, send: send) } catch { self.error = describe(error) }
 	}
@@ -432,7 +433,6 @@ struct ComposeView: View {
 
 	private func field(_ title: String, text: Binding<String>, trailing: AnyView? = nil) -> some View {
 		HStack {
-		guard signatureReady else { return }
 			label(title)
 			TextField("", text: text).textFieldStyle(.plain).font(Typography.body)
 			if let trailing { trailing }
