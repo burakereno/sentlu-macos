@@ -69,18 +69,19 @@ struct ComposeView: View {
 	private static let attachmentLimit = 10 * 1024 * 1024
 
 	var body: some View {
+		let identities = store.identities(for: draft)
 		VStack(spacing: 0) {
 			HStack {
 				Text(draft.title)
 					.font(Typography.bodySemibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-				TitlebarIconButton(icon: .minimize, help: "Minimize (keeps what you wrote)") { store.minimize(draft) }
+				TitlebarIconButton(icon: .close, help: "Close and Keep Draft") { store.minimize(draft) }
 			}
 			.padding(.horizontal, 12).padding(.leading, 4).padding(.vertical, 8)
 			rule
 
 			// Headers, then the body and its tools, flat on the window with hairlines between.
-			if store.identities(for: draft).count > 1 {
-				fromRow
+			if identities.count > 1 {
+				fromRow(identities)
 				rule
 			}
 			recipientField("To", text: $draft.to, trailing: AnyView(ccToggles))
@@ -367,42 +368,52 @@ struct ComposeView: View {
 
 	// MARK: From
 
-	private var fromLabel: String {
-		let identity = store.identities(for: draft).first { $0.id == draft.identityID } ?? store.identities(for: draft).first
-		return identity.map { $0.name.isEmpty ? $0.email : "\($0.name) <\($0.email)>" } ?? ""
-	}
-
 	/// Like a Settings dropdown: the label on the left, then the choice across the rest of the row
 	/// with its chevron at the far right, opening the same card below it.
-	private var fromRow: some View {
-		HStack(spacing: 0) {
+	private func fromRow(_ identities: [Identity]) -> some View {
+		let selected = identities.first { $0.id == draft.identityID } ?? identities.first
+		return HStack(spacing: 0) {
 			label("From")
-			FromPickerButton(text: fromLabel, isOpen: fromOpen) {
+			FromPickerButton(text: selected?.composerLabel ?? "", isOpen: fromOpen) {
 				withAnimation(.snappy(duration: 0.2)) { fromOpen.toggle() }
 			}
 			.overlay(alignment: .topLeading) {
 				if fromOpen {
-					DropdownCard(width: nil, anchor: .topLeading) {
-						ForEach(store.identities(for: draft)) { identity in
-							DropdownRow(
-								label: identity.name.isEmpty ? identity.email : "\(identity.name) <\(identity.email)>",
-								isSelected: identity.id == (draft.identityID ?? store.identities(for: draft).first?.id)
-							) {
-								if draft.identityID != identity.id {
-									draft.identityID = identity.id
-									updateSignature()
-								}
-								withAnimation(.snappy(duration: 0.2)) { fromOpen = false }
-							}
-						}
-					}
-					.offset(y: 32)
+					fromDropdown(identities, selectedID: selected?.id)
+						.offset(y: 32)
 				}
 			}
 			.clickAway(isActive: fromOpen) { withAnimation(.snappy(duration: 0.2)) { fromOpen = false } }
 		}
 		.padding(.horizontal, 16).padding(.vertical, 5)
 		.zIndex(fromOpen ? 10 : 0)
+	}
+
+	private func fromDropdown(_ identities: [Identity], selectedID: String?) -> some View {
+		let groups = Dictionary(grouping: identities, by: \.senderDomain)
+		var seen = Set<String>()
+		let domains = identities.map(\.senderDomain).filter { seen.insert($0).inserted }
+		let rows = VStack(spacing: 2) {
+			ForEach(domains, id: \.self) { domain in
+				if domain != domains.first { DropdownDivider().accessibilityHidden(true) }
+				ForEach(groups[domain, default: []]) { identity in
+					DropdownRow(label: identity.composerLabel, isSelected: identity.id == selectedID) {
+						if draft.identityID != identity.id {
+							draft.identityID = identity.id
+							updateSignature()
+						}
+						withAnimation(.snappy(duration: 0.2)) { fromOpen = false }
+					}
+				}
+			}
+		}
+		return DropdownCard(width: nil, anchor: .topLeading) {
+			ViewThatFits(in: .vertical) {
+				rows
+				ScrollView { rows }
+			}
+		}
+		.frame(height: height - 84, alignment: .top)
 	}
 
 	private func apply(_ template: ComposeTemplates.Template) {
@@ -483,6 +494,15 @@ struct ComposeView: View {
 			let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
 			draft.attachments.append(OutgoingAttachment(filePath: url.path, blobId: nil, name: url.lastPathComponent, mimeType: type, size: UInt64(size)))
 		}
+	}
+}
+
+private extension Identity {
+	var composerLabel: String { name.isEmpty ? email : "\(name) <\(email)>" }
+
+	var senderDomain: String {
+		guard let separator = email.lastIndex(of: "@") else { return "" }
+		return email[email.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 	}
 }
 

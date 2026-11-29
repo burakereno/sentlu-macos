@@ -2373,25 +2373,155 @@ final class MailStore {
 	func archive(ids: [String]) { moveToRole(ids, role: "archive", name: "Archive") }
 	func junk(ids: [String]) { moveToRole(ids, role: "junk", name: "Move to Spam") }
 
+	struct TrashFolder: Identifiable, Hashable {
+		let accountID: String
+		let mailboxID: String
+		let name: String
+		var id: String { ViewMessageID.make(account: accountID, message: mailboxID) }
+	}
+
+	struct TrashDeletion {
+		enum Action {
+			case emptyFolder, emptyAll, deleteMessages
+
+			var label: String {
+				switch self {
+				case .emptyFolder: "Empty Trash"
+				case .emptyAll: "Empty All Trash"
+				case .deleteMessages: "Delete Permanently"
+				}
+			}
+		}
+
+		struct Batch {
+			let folder: TrashFolder
+			let ids: [String]
+		}
+
+		let batches: [Batch]
+		let action: Action
+		var count: Int { batches.reduce(0) { $0 + $1.ids.count } }
+		var folderNames: String { batches.map(\.folder.name).joined(separator: "\n") }
+	}
+
+	var trashConfirmation: TrashDeletion?
+	private(set) var trashBusy = false
+
+	/// Trash folders in the current scope, independent of the list's unread and search filters.
+	var trashFolders: [TrashFolder] {
+		switch sidebar {
+		case .mailbox(let id):
+			let key = ViewMessageID.split(id)
+			let owner = key.account ?? accountID
+			return mailboxes(of: owner).first { $0.id == key.message }
+				.flatMap { trashFolder($0, accountID: owner) }.map { [$0] } ?? []
+		case .allTrash:
+			if let view = loadView {
+				return view.accountIDs.flatMap { id in
+					mailboxes(of: id).filter { Self.isMember($0, of: id, in: view) }.compactMap { trashFolder($0, accountID: id) }
+				}
+			}
+			let scope = scopeInbox?.id
+			return mailboxes.filter { scope == nil || $0.parentId == scope }
+				.compactMap { trashFolder($0, accountID: accountID) }
+		default:
+			return []
+		}
+	}
+
+	private func trashFolder(_ mailbox: Mailbox, accountID: String) -> TrashFolder? {
+		guard mailbox.role == "trash", let owner = accountList.first(where: { $0.id == accountID }) else { return nil }
+		let parent = mailboxes(of: accountID).first { $0.id == mailbox.parentId }
+		let address = parent?.isAccount == true ? parent?.inboxEmail ?? owner.email : owner.email
+		let name = parent?.isAccount == true ? parent.map(label) ?? accountName(owner) : accountName(owner)
+		return TrashFolder(accountID: accountID, mailboxID: mailbox.id, name: name == address ? address : "\(name) (\(address))")
+	}
+
+	func prepareEmptyTrash(_ folders: [TrashFolder]) {
+		let scope = Set(trashFolders.map(\.id))
+		guard !trashBusy, trashConfirmation == nil, let core, let first = folders.first,
+			  folders.allSatisfy({ scope.contains($0.id) }) else { return }
+		trashBusy = true
+		Task {
+			defer { trashBusy = false }
+			var batches: [TrashDeletion.Batch] = []
+			for folder in folders {
+				guard Set(trashFolders.map(\.id)) == scope else { return }
+				do {
+					let ids = try await core.trashMessageIds(accountId: folder.accountID, mailboxId: folder.mailboxID)
+					batches.append(.init(folder: folder, ids: ids))
+				} catch {
+					if Set(trashFolders.map(\.id)) == scope {
+						banner = "Couldn’t check Trash for \(folder.name). \(describe(error))"
+					}
+					return
+				}
+			}
+			guard Set(trashFolders.map(\.id)) == scope else { return }
+			let all = folders.count > 1
+			let confirmation = TrashDeletion(batches: batches, action: all ? .emptyAll : .emptyFolder)
+			if confirmation.count == 0 {
+				showToast(all ? "All Trash folders are empty" : "Trash is empty", detail: all ? "" : first.name, icon: .trash)
+			} else {
+				trashConfirmation = confirmation
+			}
+		}
+	}
+
 	func trash(ids: [String]) {
-		guard let core else { return }
-		var permanent: [String: [String]] = [:], recoverable: [String] = []
+		guard let core, !ids.isEmpty else { return }
+		var folders: [TrashFolder] = []
+		var messagesByFolder: [TrashFolder: [String]] = [:]
 		for id in ids {
 			let (account, raw) = owner(of: id)
-			guard let message = try? core.messageSummary(accountId: account, messageId: raw) else { continue }
-			if mailboxes(of: account).first(where: { $0.id == message.mailboxId })?.role == "trash" {
-				permanent[account, default: []].append(raw)
-			} else { recoverable.append(id) }
+			guard let message = try? core.messageSummary(accountId: account, messageId: raw),
+				  let mailbox = mailboxes(of: account).first(where: { $0.id == message.mailboxId }),
+				  let folder = trashFolder(mailbox, accountID: account) else {
+				moveToTrash(ids: ids)
+				return
+			}
+			if messagesByFolder[folder] == nil { folders.append(folder) }
+			messagesByFolder[folder, default: []].append(message.id)
 		}
-		moveToTrash(ids: recoverable)
-		var removed = Set<String>()
-		for (account, raw) in permanent {
+		guard !trashBusy, trashConfirmation == nil else { return }
+		trashConfirmation = TrashDeletion(
+			batches: folders.map { .init(folder: $0, ids: messagesByFolder[$0, default: []]) }, action: .deleteMessages)
+	}
+
+	func confirmTrashDeletion(_ confirmation: TrashDeletion) {
+		guard !trashBusy, let core else { return }
+		trashConfirmation = nil
+		trashBusy = true
+		Task {
+			var deleted = Set<String>()
+			var accounts = Set<String>()
+			defer {
+				if !deleted.isEmpty { refreshAfterEdit(affected: deleted) }
+				trashBusy = false
+				for id in accounts { sync(accountID: id, core: core, quick: false) }
+			}
 			do {
-				_ = try core.deleteMessages(accountId: account, messageIds: raw)
-				for id in raw { removed.insert(ViewMessageID.make(account: account, message: id)) }
-			} catch { banner = describe(error) }
+				for batch in confirmation.batches where !batch.ids.isEmpty {
+					let folder = batch.folder
+					guard accountList.contains(where: { $0.id == folder.accountID }),
+						  !removingAccounts.contains(folder.accountID) else { throw CoreError.InvalidInput(message: "This account is no longer signed in.") }
+					accounts.insert(folder.accountID)
+					let result = try await core.deleteFromTrash(accountId: folder.accountID, mailboxId: folder.mailboxID, messageIds: batch.ids)
+					deleted.formUnion(result.deletedIds.map { ViewMessageID.make(account: folder.accountID, message: $0) })
+					if let error = result.error { throw CoreError.Server(message: error) }
+				}
+				if deleted.count == confirmation.count {
+					let title = deleted.count == 1 ? "Message deleted" : "\(deleted.count) messages deleted"
+					let detail = confirmation.action == .emptyFolder ? confirmation.folderNames : ""
+					showToast(title, detail: detail, icon: .trash)
+				} else {
+					banner = "Deleted \(deleted.count) of \(confirmation.count) messages. The rest are no longer in Trash."
+				}
+			} catch {
+				let progress = deleted.isEmpty ? "" : " Deleted \(deleted.count) of \(confirmation.count) messages."
+				banner = "Couldn’t finish deleting from Trash.\(progress) \(describe(error))"
+			}
 		}
-		if !removed.isEmpty { refreshAfterEdit(affected: removed) }
 	}
 
 	func toggleFlag(ids: [String]) {

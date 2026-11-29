@@ -190,6 +190,17 @@ struct ContentView: View {
 		.sheet(item: $store.customTabEditor) { tab in
 			CustomTabEditor(tab: tab, isNew: !store.customTabs.contains { $0.id == tab.id })
 		}
+		.alert(store.trashConfirmation.map { "\($0.action.label)?" } ?? "",
+			   isPresented: Binding(get: { store.trashConfirmation != nil }, set: { if !$0 { store.trashConfirmation = nil } }),
+			   presenting: store.trashConfirmation) { confirmation in
+			Button("Cancel", role: .cancel) {}
+			Button(confirmation.action.label, role: .destructive) {
+				store.confirmTrashDeletion(confirmation)
+			}
+		} message: { confirmation in
+			let count = confirmation.count
+			Text("\(confirmation.folderNames)\n\n\(count == 1 ? "1 message will be permanently deleted." : "\(count) messages will be permanently deleted.") You can’t undo this.")
+		}
 		.onChange(of: store.sidebar) { _, _ in store.sidebarChanged() }
 		.onChange(of: store.unreadOnly) { _, _ in store.reload() }
 		.onChange(of: store.searchText) { _, _ in store.searchChanged() }
@@ -486,7 +497,7 @@ struct ContentView: View {
 		func count(_ actions: [HeaderAction]) -> Int { actions.filter(shown.contains).count }
 		let first = count([.reply, .replyAll, .forward]), second = count([.archive, .trash, .junk])
 		let buttons = first + second + count([.summarize, .colors]) + (isDraft ? 0 : 2)
-		let separators = 1 + (first > 0 ? 1 : 0) + (second > 0 && !isDraft ? 1 : 0)
+		let separators = (first > 0 ? 1 : 0) + (second > 0 && !isDraft ? 1 : 0)
 		let items = buttons + separators
 		return CGFloat(buttons) * TitlebarIconButton.size + CGFloat(separators) * 17 + CGFloat(max(items - 1, 0)) * 8
 	}
@@ -554,7 +565,8 @@ struct ContentView: View {
 						.keyboardShortcut("a", modifiers: [.command, .control])
 				}
 				if shown.contains(.trash) {
-					TitlebarIconButton(icon: .trash, help: "Move to Trash (⌘⌫)") { store.trash(message.id) }
+					TitlebarIconButton(icon: .trash, help: role == "trash" ? "Delete Permanently (⌘⌫)" : "Move to Trash (⌘⌫)",
+									   isEnabled: role != "trash" || !store.trashBusy) { store.trash(message.id) }
 						.keyboardShortcut(.delete, modifiers: .command)
 				}
 				if shown.contains(.junk) {
@@ -577,7 +589,6 @@ struct ContentView: View {
 					flagMenu(message)
 					moreMenu(message, role: role, hidden: hidden)
 				}
-				separator
 			}
 		}
 		.background {
@@ -642,11 +653,16 @@ struct ContentView: View {
 					}
 					DropdownRow(label: "Block Contact", icon: .block) { choose { store.block(message.sender, messageID: message.id) } }
 					DropdownRow(label: "Show Original", icon: .sourceCode) { choose { store.original = message } }
+					if role == "trash" {
+						DropdownRow(label: "Delete Permanently", icon: .trash, isEnabled: !store.trashBusy) { choose { store.trash(message.id) } }
+					}
 					DropdownDivider()
 					DropdownLabel(title: "Move to")
 					DropdownRow(label: "Archive", icon: .archive, isEnabled: role != "archive") { choose { store.archive(message.id) } }
 					DropdownRow(label: "Spam", icon: .junk, isEnabled: role != "junk") { choose { store.junk(message.id) } }
-					DropdownRow(label: "Trash", icon: .trash, isEnabled: role != "trash") { choose { store.trash(message.id) } }
+					if role != "trash" {
+						DropdownRow(label: "Trash", icon: .trash) { choose { store.trash(message.id) } }
+					}
 				}
 				.offset(y: TitlebarIconButton.size + 6)
 			}

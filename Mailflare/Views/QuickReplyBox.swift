@@ -117,8 +117,11 @@ struct QuickReplyBox: View {
 			.font(.system(size: 14))
 			.foregroundStyle(isBlank ? .tertiary : .primary)
 			.lineLimit(1)
+			.frame(maxWidth: .infinity, alignment: .leading)
 			.frame(height: Self.lineHeight)
-			.allowsHitTesting(false)
+			.contentShape(Rectangle())
+			.pointerStyle(!isActive && !sending ? .horizontalText : nil)
+			.allowsHitTesting(!isActive)
 	}
 
 	private var editor: some View {
@@ -143,20 +146,27 @@ struct QuickReplyBox: View {
 	}
 
 	private var sendButton: some View {
-		Button(action: send) {
+		let readyToSend = canSend && !aiRunning
+		let emphasized = readyToSend || sending
+		return Button(action: send) {
 			Group {
-				if sending { SendSpinner() } else { HIcon(.sent, size: 14) }
+				if sending {
+					SendSpinner()
+				} else {
+					Image(systemName: "arrow.up")
+						.font(.system(size: 14, weight: .bold))
+				}
 			}
-				.foregroundStyle(AppTheme.prominentPillText)
+				.foregroundStyle(emphasized ? AppTheme.prominentPillText : Color.primary)
 				.frame(width: Self.sendSize, height: Self.sendSize)
-				.background(Circle().fill(AppTheme.prominentPillFill))
+				.background(Circle().fill(emphasized ? AppTheme.prominentPillFill : AppTheme.railSelection))
 				.contentShape(Circle())
 		}
 		.buttonStyle(.plain)
-		.disabled(!canSend || sending || aiRunning)
-		.opacity(!canSend || aiRunning ? 0.4 : 1)
+		.disabled(!readyToSend || sending)
 		.keyboardShortcut(isActive ? KeyboardShortcut(.return, modifiers: .command) : nil)
 		.help("Send Reply (⌘↩)")
+		.accessibilityLabel("Send Reply")
 	}
 
 	/// Opens an attached image in the full-window editor; the edited copy replaces it.

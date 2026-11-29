@@ -29,6 +29,7 @@ struct MessageListView: View {
 				+ Text(store.subtitle).font(Typography.meta).foregroundStyle(.secondary))
 				.lineLimit(1)
 			Spacer(minLength: 4)
+			emptyTrashButton
 			Button { store.unreadOnly.toggle() } label: {
 				HIcon(.filter, size: 15)
 					.frame(width: 26, height: 26)
@@ -43,6 +44,25 @@ struct MessageListView: View {
 		}
 		.padding(.horizontal, 16)
 		.frame(height: PaneHeader.height)
+	}
+
+	@ViewBuilder private var emptyTrashButton: some View {
+		let folders = store.trashFolders
+		if let first = folders.first {
+			if folders.count == 1 || store.trashBusy {
+				TitlebarIconButton(icon: .trash, help: "Empty Trash", isEnabled: !store.trashBusy, isLoading: store.trashBusy) {
+					store.prepareEmptyTrash([first])
+				}
+			} else {
+				TitlebarMenu(icon: .trash, help: "Empty Trash") {
+					Button("Empty All Trash") { store.prepareEmptyTrash(folders) }
+					Divider()
+					ForEach(folders) { folder in
+						Button(folder.name) { store.prepareEmptyTrash([folder]) }
+					}
+				}
+			}
+		}
 	}
 
 	/// A row is at most this tall (sender, subject, two preview lines). A row with a shorter preview is
@@ -363,6 +383,7 @@ struct MessageListView: View {
 		let ids = store.actionIDs(for: m.id)
 		let many = ids.count > 1
 		let picked = ids.compactMap { id in store.messages.first { $0.id == id } }
+		let trashSelection = picked.count == ids.count && picked.allSatisfy { store.role(of: $0) == "trash" }
 		func choose(_ action: () -> Void) {
 			closeMenu()
 			action()
@@ -379,7 +400,8 @@ struct MessageListView: View {
 			DropdownDivider()
 			DropdownRow(label: "Archive", icon: .archive, isEnabled: role != "archive", labelFont: font, verticalPadding: 3.5) { choose { store.archive(ids: ids) } }
 			DropdownRow(label: "Move to Junk", icon: .junk, isEnabled: role != "junk", labelFont: font, verticalPadding: 3.5) { choose { store.junk(ids: ids) } }
-			DropdownRow(label: "Delete", icon: .trash, labelFont: font, verticalPadding: 3.5) { choose { store.trash(ids: ids) } }
+			DropdownRow(label: trashSelection ? "Delete Permanently" : "Delete", icon: .trash,
+						isEnabled: !trashSelection || !store.trashBusy, labelFont: font, verticalPadding: 3.5) { choose { store.trash(ids: ids) } }
 		}
 	}
 }
