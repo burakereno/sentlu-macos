@@ -5,13 +5,14 @@ import WebKit
 /// as sent; other mail is either re-colored to suit the dark window ("adapted") or shown on a light
 /// page exactly as the sender designed it ("original").
 enum MessageAppearance {
-	/// The app-wide default, on unless turned off in Settings.
+	/// The app-wide preference. Original colors are used until the user opts into adaptation.
 	static let adaptKey = "adaptMessageColors"
+	static let defaultAdaptation = false
 	/// Per-sender choices made with the reader's toggle: address → adapt.
 	static let overridesKey = "messageColorOverrides"
 
 	static var adaptByDefault: Bool {
-		UserDefaults.standard.object(forKey: adaptKey) as? Bool ?? true
+		UserDefaults.standard.object(forKey: adaptKey) as? Bool ?? defaultAdaptation
 	}
 
 	/// Whether `sender`'s mail should be adapted: their own choice first, then the app default.

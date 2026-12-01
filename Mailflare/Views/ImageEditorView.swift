@@ -416,7 +416,6 @@ struct ImageEditorView: View {
 			.background(AppTheme.background)
 			.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 			.overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.outline, lineWidth: 1))
-			.shadow(color: .black.opacity(0.35), radius: 24, y: 8)
 			// Clears the traffic lights.
 			.padding(.top, 44).padding(.horizontal, 20).padding(.bottom, 20)
 		}

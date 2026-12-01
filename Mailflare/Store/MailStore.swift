@@ -101,7 +101,7 @@ final class MailStore {
 	var searchText = ""
 	/// Whether the open message's colors are re-made for the dark window (see `MessageAppearance`);
 	/// the toolbar's colors button flips it for that sender.
-	var adaptColors = true
+	var adaptColors = MessageAppearance.adaptByDefault
 	var unreadOnly = false
 	var compose: ComposeDraft?
 	/// The image open in the full-window editor.
@@ -231,10 +231,13 @@ final class MailStore {
 		return []
 	}
 
-	/// The unified scope: every inbox of every account, as a view that is never saved.
+	/// The built-in view across the accounts included in Settings.
 	static let allAccountsID = "all-accounts"
+	static let allAccountsTitle = "All Accounts"
 	var allAccountsView: InboxView {
-		InboxView(id: Self.allAccountsID, name: "Unified Inbox", members: accountList.filter { unifiedIncludes($0.id) }.map { .init(accountID: $0.id, inboxID: nil) })
+		let included = accountList.filter { unifiedIncludes($0.id) }
+		let name = included.count == accountList.count ? Self.allAccountsTitle : "Selected Accounts"
+		return InboxView(id: Self.allAccountsID, name: name, members: included.map { .init(accountID: $0.id, inboxID: nil) })
 	}
 
 	// MARK: Unified settings
@@ -299,6 +302,9 @@ final class MailStore {
 	}
 
 	@ObservationIgnored private var detailTask: Task<Void, Never>?
+	@ObservationIgnored private var bodyPrefetch: (key: String, task: Task<MessageDetail?, Never>)?
+	@ObservationIgnored private var bodyLoads: [String: Task<MessageDetail, Error>] = [:]
+	@ObservationIgnored private var recentBodyPrefetches: [String: ContinuousClock.Instant] = [:]
 	@ObservationIgnored private var pollTask: Task<Void, Never>?
 	@ObservationIgnored private lazy var realtime = MailRealtime(
 		secret: { [weak self] in self?.credentials.load(accountId: $0) },
@@ -2195,6 +2201,60 @@ final class MailStore {
 
 	// MARK: Selection and body
 
+	static let bodyPrefetchLimit = 6
+
+	var bodyPrefetchContext: String? {
+		phase == .ready && settingsPage == nil && !isAwaitingMail ? listContext : nil
+	}
+
+	/// Warms the cache for a settled viewport. Leaving the list or scrolling away stops the queue.
+	func prefetchBodies(_ visibleIDs: [String], in context: String?) async {
+		guard !visibleIDs.isEmpty, let context, let core else { return }
+		do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+		for id in visibleIDs.prefix(Self.bodyPrefetchLimit) {
+			if let detailTask { await detailTask.value }
+			while let inFlight = bodyPrefetch {
+				guard !Task.isCancelled, context == bodyPrefetchContext else { return }
+				_ = await inFlight.task.value
+			}
+			guard !Task.isCancelled, context == bodyPrefetchContext else { return }
+			guard id != selectedID, let message = messages.first(where: { $0.id == id }),
+				  !["drafts", "junk", "trash"].contains(role(of: message)) else { continue }
+			let (acct, raw) = owner(of: id)
+			let key = qualifiedID(id)
+			let now = ContinuousClock.now
+			guard !removingAccounts.contains(acct), bodyLoads[key] == nil,
+				  recentBodyPrefetches[key].map({ $0.duration(to: now) >= .seconds(60) }) ?? true else { continue }
+			// Keep one speculative fetch at a time, including after the viewport changes.
+			if recentBodyPrefetches.count >= 128, let oldest = recentBodyPrefetches.min(by: { $0.value < $1.value }) {
+				recentBodyPrefetches.removeValue(forKey: oldest.key)
+			}
+			recentBodyPrefetches[key] = now
+			let task = Task(priority: .utility) { [weak self] in
+				defer { self?.bodyPrefetch = nil }
+				return try? await core.prefetchMessage(accountId: acct, messageId: raw)
+			}
+			bodyPrefetch = (key, task)
+			_ = await task.value
+		}
+	}
+
+	private func loadSelectedBody(_ id: String, account: String, core: MailCore) async throws -> MessageDetail {
+		let key = ViewMessageID.make(account: account, message: id)
+		if let prefetch = bodyPrefetch, prefetch.key == key, let body = await prefetch.task.value {
+			return body
+		}
+		try Task.checkCancellation()
+		if let load = bodyLoads[key] { return try await load.value }
+		if recentBodyPrefetches[key] != nil, let cached = try? core.cachedMessage(accountId: account, messageId: id) { return cached }
+		let load = Task { [weak self] in
+			defer { self?.bodyLoads.removeValue(forKey: key) }
+			return try await core.loadMessage(accountId: account, messageId: id)
+		}
+		bodyLoads[key] = load
+		return try await load.value
+	}
+
 	func select(_ id: String?, notification: MessageSummary? = nil) {
 		multiSelection = []
 		guard id != selectedID else { return }
@@ -2214,7 +2274,7 @@ final class MailStore {
 		if let cached = try? core.cachedMessage(accountId: acct, messageId: raw) { detail = Self.tagged(cached, id: id); return }
 		detailTask = Task { [weak self] in
 			do {
-				let d = try await core.loadMessage(accountId: acct, messageId: raw)
+				guard let d = try await self?.loadSelectedBody(raw, account: acct, core: core) else { return }
 				if !Task.isCancelled, self?.selectedID == id, self?.owner(of: id).account == acct { self?.detail = Self.tagged(d, id: id) }
 			} catch { if !Task.isCancelled { self?.banner = describe(error) } }
 		}

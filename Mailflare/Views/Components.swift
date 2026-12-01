@@ -131,7 +131,6 @@ struct BannerView: View {
 		.padding(.vertical, 12)
 		.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 		.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
-		.shadow(color: AppTheme.composerShadow, radius: 10, y: 4)
 		.frame(maxWidth: 520)
 	}
 }
@@ -160,7 +159,6 @@ struct ToastView: View {
 		.fixedSize(horizontal: true, vertical: false)
 		.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 		.overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
-		.shadow(color: AppTheme.composerShadow, radius: 12, y: 4)
 	}
 }
 
@@ -359,7 +357,6 @@ struct TitlebarTooltip: ViewModifier {
 						.padding(.vertical, 3)
 						.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
 						.overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
-						.shadow(color: AppTheme.composerShadow, radius: 4, y: 2)
 						.offset(y: above ? -(TitlebarIconButton.size + 2) : TitlebarIconButton.size + 6)
 						.allowsHitTesting(false)
 						.transition(.opacity)
@@ -462,7 +459,7 @@ struct ScrollObserver: NSViewRepresentable {
 
 // MARK: Dropdowns
 
-/// The card every dropdown opens as: the account dropdown's surface, border and shadow.
+/// The shared dropdown surface and border.
 struct DropdownCard<Content: View>: View {
 	/// A fixed width, or nil to take the width of the view it opens from.
 	var width: CGFloat? = 200
@@ -476,7 +473,6 @@ struct DropdownCard<Content: View>: View {
 			.frame(minWidth: width, maxWidth: width ?? .infinity)
 			.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 			.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
-			.shadow(color: AppTheme.composerShadow, radius: 14, y: 6)
 			.transition(.opacity.combined(with: .scale(scale: 0.98, anchor: anchor)))
 	}
 }

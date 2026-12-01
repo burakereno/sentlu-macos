@@ -56,14 +56,14 @@ struct AIChatPanel: View {
 			header
 				.zIndex(10)
 			Rectangle().fill(AppTheme.cardStroke).frame(height: 1)
-			// The message box floats over the bottom of the conversation, which fades out behind it.
+			// The conversation scrolls behind the input bar.
 			conversation
 				.safeAreaInset(edge: .bottom, spacing: 0) { composer }
 		}
 		.frame(width: panelWidth)
 		.background(AppTheme.background)
 		.clipShape(RoundedRectangle(cornerRadius: WindowChromeMetrics.cardCornerRadius, style: .continuous))
-		.overlay(RoundedRectangle(cornerRadius: WindowChromeMetrics.cardCornerRadius, style: .continuous).stroke(AppTheme.outline, lineWidth: 1))
+		.overlay(RoundedRectangle(cornerRadius: WindowChromeMetrics.cardCornerRadius, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
 		.dropDestination(for: URL.self) { urls, _ in
 			attach(urls.filter(\.isFileURL))
 			return true
@@ -379,15 +379,10 @@ struct AIChatPanel: View {
 		}
 		.padding(.trailing, 12)
 		.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-		.padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 28)
+		.padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 8)
 		.frame(maxWidth: Self.readableWidth)
 		.frame(maxWidth: .infinity)
-		.background(
-			LinearGradient(stops: [.init(color: AppTheme.background.opacity(0), location: 0),
-								   .init(color: AppTheme.background.opacity(0.85), location: 0.55),
-								   .init(color: AppTheme.background, location: 1)],
-						   startPoint: .top, endPoint: .bottom)
-		)
+		.background(.ultraThinMaterial)
 	}
 
 	private func chooseFiles() {

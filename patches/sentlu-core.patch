@@ -970,9 +970,18 @@ index 0b80b24..b931504 100644
 +	}
  }
 diff --git a/src/imap/sync.rs b/src/imap/sync.rs
-index d98fb2d..5a4b4c0 100644
+index d98fb2d..e4ae07e 100644
 --- a/src/imap/sync.rs
 +++ b/src/imap/sync.rs
+@@ -18,7 +18,7 @@ use crate::error::{CoreError, Result};
+ use crate::imap::{self, with_timeout, ImapSession};
+ use crate::sanitize;
+ use crate::store::{StoredBody, StoredMessage, Store};
+-use crate::sync::{PAGE, WINDOW};
++use crate::sync::{PAGE, PREFETCH_BODY_MAX_BYTES, WINDOW};
+ use crate::types::{Attachment, EmailAddress, Folder, Identity, Mailbox, MailServerConfig, MessageDetail, MessageSummary};
+ 
+ /// The top-level mailbox that stands for the account's address.
 @@ -51,14 +51,19 @@ pub fn mailbox_path(id: &str) -> Option<&str> {
  	id.strip_prefix("m/")
  }
@@ -1137,7 +1146,7 @@ index d98fb2d..5a4b4c0 100644
  		ctx.store.upsert_messages(&ctx.account_id, &rows)?;
  		found.extend(rows);
  	}
-@@ -605,10 +616,11 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
+@@ -605,19 +616,26 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
  
  /// The raw message for `id`, fetched with its own connection.
  pub async fn fetch_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Vec<u8>> {
@@ -1148,10 +1157,128 @@ index d98fb2d..5a4b4c0 100644
 -	with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
 +	let selected = with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
 +	if selected.uid_validity != Some(validity) { return Err(CoreError::not_found("The folder was reset. Refresh to open this message.")); }
++	let raw = fetch_selected_raw(&mut session, uid).await?;
++	let _ = session.logout().await;
++	Ok(raw)
++}
++
++async fn fetch_selected_raw(session: &mut ImapSession, uid: u32) -> Result<Vec<u8>> {
  	let fetched: Vec<_> = with_timeout(async {
  		let stream = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?;
  		stream.try_collect::<Vec<_>>().await
-@@ -734,9 +746,9 @@ mod tests {
+ 	})
+ 	.await?
+ 	.map_err(CoreError::from)?;
+-	let _ = session.logout().await;
+ 	fetched
+ 		.iter()
++		.filter(|f| f.uid == Some(uid))
+ 		.find_map(|f| f.body().map(<[u8]>::to_vec))
+ 		.ok_or_else(|| CoreError::not_found("This message no longer exists"))
+ }
+@@ -653,7 +671,46 @@ fn inline_cids(html: String, message: &mail_parser::Message<'_>) -> (String, Has
+ 
+ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDetail> {
+ 	let raw = fetch_raw(ctx, id).await?;
+-	let message = MessageParser::default().parse(&raw).ok_or_else(|| CoreError::server("Couldn't read this message"))?;
++	cache_message(ctx, id, &raw)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++}
++
++pub async fn prefetch_message(ctx: &ImapContext<'_>, id: &str) -> Result<Option<MessageDetail>> {
++	let Some(size) = ctx.store.message_size(&ctx.account_id, id)? else { return Ok(None) };
++	if size > PREFETCH_BODY_MAX_BYTES as i64 { return Ok(None); }
++	let known_size = usize::try_from(size).ok().filter(|size| *size > 0);
++	let (mailbox, validity, uid) = split_message_id(id).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
++	let path = mailbox_path(mailbox).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
++	let mut session = ctx.connect().await?;
++	let raw = fetch_prefetch_raw(&mut session, path, validity, uid, known_size).await?;
++	drop(session);
++	match raw {
++		Some(raw) => cache_message(ctx, id, &raw),
++		None => Ok(None),
++	}
++}
++
++async fn fetch_prefetch_raw(session: &mut ImapSession, path: &str, validity: u32, uid: u32, known_size: Option<usize>) -> Result<Option<Vec<u8>>> {
++	let selected = with_timeout(session.examine(path)).await?.map_err(CoreError::from)?;
++	if selected.uid_validity != Some(validity) { return Ok(None); }
++	// Whole-message PEEK includes MIME attachments. The list usually already has its exact size.
++	let size = if known_size.is_some() {
++		known_size
++	} else {
++		let sizes: Vec<_> = with_timeout(async {
++			let stream = session.uid_fetch(uid.to_string(), "(UID RFC822.SIZE)").await?;
++			stream.try_collect::<Vec<_>>().await
++		})
++		.await?
++		.map_err(CoreError::from)?;
++		sizes.iter().filter(|f| f.uid == Some(uid)).find_map(|f| f.size).map(|size| size as usize)
++	};
++	let Some(size) = size.filter(|size| *size <= PREFETCH_BODY_MAX_BYTES) else { return Ok(None) };
++	let raw = fetch_selected_raw(session, uid).await?;
++	Ok((raw.len() == size).then_some(raw))
++}
++
++fn cache_message(ctx: &ImapContext<'_>, id: &str, raw: &[u8]) -> Result<Option<MessageDetail>> {
++	let message = MessageParser::default().parse(raw).ok_or_else(|| CoreError::server("Couldn't read this message"))?;
+ 	let body = message
+ 		.body_html(0)
+ 		.map(|h| h.to_string())
+@@ -686,7 +743,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
+ 		references: message.references().as_text_list().map(|l| l.iter().map(|s| strip_brackets(s)).collect()).unwrap_or_default(),
+ 	};
+ 	ctx.store.save_body(&ctx.account_id, id, &stored)?;
+-	ctx.store.detail(&ctx.account_id, id)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++	ctx.store.detail(&ctx.account_id, id)
+ }
+ 
+ /// Bytes of an attachment named by a `<message id>#<index>` blob id.
+@@ -703,6 +760,44 @@ pub async fn download_attachment(ctx: &ImapContext<'_>, blob_id: &str) -> Result
+ mod tests {
+ 	use super::*;
+ 
++	#[tokio::test]
++	async fn prefetch_checks_generation_and_size_before_read_only_body_fetch() {
++		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++
++		for (validity, reported_size, known_size, sends_body) in
++			[(7, 6, Some(6), true), (7, 6, None, true), (7, PREFETCH_BODY_MAX_BYTES + 1, None, false), (8, 6, Some(6), false)]
++		{
++			let (client, server) = tokio::io::duplex(8192);
++			let fixture = tokio::spawn(async move {
++				let mut server = BufReader::new(server);
++				let mut commands = Vec::new();
++				loop {
++					let mut line = String::new();
++					if server.read_line(&mut line).await.unwrap() == 0 { break; }
++					let (tag, command) = line.trim_end().split_once(' ').unwrap();
++					commands.push(command.to_string());
++					let data = match command {
++						c if c.starts_with("LOGIN ") => String::new(),
++						c if c.starts_with("EXAMINE ") => "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] Generation\r\n".into(),
++						"UID FETCH 42 (UID RFC822.SIZE)" => format!("* 1 FETCH (UID 42 RFC822.SIZE {reported_size})\r\n"),
++						"UID FETCH 42 (UID BODY.PEEK[])" => "* 1 FETCH (UID 42 BODY[] {6}\r\nbody\r\n)\r\n".into(),
++						_ => panic!("unexpected command: {command}"),
++					};
++					server.write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await.unwrap();
++				}
++				commands
++			});
++			let client = async_imap::Client::new(Box::new(client) as Box<dyn imap::Stream>);
++			let mut session = client.login("fixture", "password").await.unwrap();
++			let raw = fetch_prefetch_raw(&mut session, "INBOX", validity, 42, known_size).await.unwrap();
++			assert_eq!(raw.as_deref(), sends_body.then_some(&b"body\r\n"[..]));
++			drop(session);
++			let commands = fixture.await.unwrap();
++			assert!(commands[1].starts_with("EXAMINE "));
++			assert_eq!(commands.len(), 2 + usize::from(validity == 7 && known_size.is_none()) + usize::from(sends_body));
++		}
++	}
++
+ 	#[test]
+ 	fn roles_come_from_special_use_then_names() {
+ 		assert_eq!(role_for("INBOX", &[]), Some("inbox"));
+@@ -734,9 +829,9 @@ mod tests {
  		assert!(bytes.len() > SUMMARY_BYTES);
  		let cut = &bytes[..SUMMARY_BYTES];
  		assert!(!headers_complete(cut));
@@ -1163,7 +1290,7 @@ index d98fb2d..5a4b4c0 100644
  		assert_eq!((row.from_email.as_str(), row.subject.as_str()), ("no-reply@google.com", "Review your settings"));
  		assert_eq!(row.preview, "Hello");
  	}
-@@ -744,16 +756,18 @@ mod tests {
+@@ -744,16 +839,18 @@ mod tests {
  	#[test]
  	fn ids_round_trip() {
  		let mailbox = mailbox_id("INBOX.Work: 2025");
@@ -1273,7 +1400,7 @@ index 1651822..b1bb798 100644
  
  	#[test]
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ad1678..b176560 100644
+index 5ad1678..c3ae75d 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -58,7 +58,14 @@ pub trait CoreListener: Send + Sync {
@@ -1700,7 +1827,34 @@ index 5ad1678..b176560 100644
  	}
  
  	/// The AI summary saved for a message, if one was made.
-@@ -750,6 +923,11 @@ impl MailCore {
+@@ -742,6 +915,26 @@ impl MailCore {
+ 		.await
+ 	}
+ 
++	/// Warms the cache for a listed message without changing its flags or fetching remote content.
++	/// Returns a body only when this call fetched it; the reader can check the cache on `None`.
++	pub async fn prefetch_message(&self, account_id: String, message_id: String) -> Result<Option<MessageDetail>> {
++		self.run(move |inner| async move {
++			if inner.store.has_body(&account_id, &message_id)? {
++				return Ok(None);
++			}
++			tokio::time::timeout(std::time::Duration::from_secs(6), async {
++				if inner.is_imap(&account_id)? {
++					return imap::sync::prefetch_message(&inner.imap_context(&account_id).await?, &message_id).await;
++				}
++				let ctx = inner.context(&account_id)?;
++				sync::prefetch_message(&ctx, &account_id, &message_id).await
++			})
++			.await
++			.unwrap_or(Ok(None))
++		})
++		.await
++	}
++
+ 	pub fn set_seen(&self, account_id: String, message_ids: Vec<String>, seen: bool) -> Result<()> {
+ 		self.set_keyword(account_id, message_ids, "$seen", seen)
+ 	}
+@@ -750,6 +943,11 @@ impl MailCore {
  		self.set_keyword(account_id, message_ids, "$flagged", flagged)
  	}
  
@@ -1712,7 +1866,7 @@ index 5ad1678..b176560 100644
  	pub fn pending_action_count(&self, account_id: String) -> Result<u32> {
  		Ok(self.inner.store.pending_actions(&account_id)?.len() as u32)
  	}
-@@ -761,6 +939,14 @@ impl MailCore {
+@@ -761,6 +959,14 @@ impl MailCore {
  }
  
  impl MailCore {
@@ -1727,7 +1881,7 @@ index 5ad1678..b176560 100644
  	fn set_keyword(&self, account_id: String, message_ids: Vec<String>, keyword: &str, value: bool) -> Result<()> {
  		let client_id = uuid::Uuid::new_v4().to_string();
  		let payload = serde_json::to_string(&actions::KeywordAction { ids: message_ids.clone(), keyword: keyword.into(), value })?;
-@@ -799,6 +985,8 @@ impl MailCore {
+@@ -799,6 +1005,8 @@ impl MailCore {
  			send,
  			uploaded: vec![],
  			draft_id: None,
@@ -1736,7 +1890,7 @@ index 5ad1678..b176560 100644
  			submit_attempted: false,
  		})?;
  		self.inner.store.enqueue(&account_id, &client_id, if send { "send" } else { "draft" }, &payload, &summary)?;
-@@ -987,3 +1175,194 @@ impl MailCore {
+@@ -987,3 +1195,228 @@ impl MailCore {
  		.await
  	}
  }
@@ -1796,6 +1950,40 @@ index 5ad1678..b176560 100644
 +			session_url: &url, api_url: &url, download_url: "", upload_url: "", jmap_account_id: "local",
 +		}, "app_password", None).unwrap();
 +		core.inner.credentials.save("fixture".into(), "local-test".into());
++	}
++
++	#[test]
++	fn prefetch_only_caches_complete_jmap_bodies_and_keeps_local_flags() {
++		for truncated in [false, true] {
++			let reply = serde_json::json!({"methodResponses":[["Email/get", {"list":[{
++				"id":"msg", "keywords":{"$seen":true}, "htmlBody":[{"partId":"1","type":"text/html"}], "textBody":[],
++				"bodyValues":{"1":{"value":"<p>Message <img src='https://tracker.invalid/pixel'></p>","isTruncated":truncated}}
++			}]},"b"]]});
++			let (origin, transaction) = local_response("200 OK", &reply.to_string());
++			let dir = tempfile::tempdir().unwrap();
++			let core = MailCore::new(dir.path().to_string_lossy().into(), Arc::new(TestKeys::default())).unwrap();
++			seed_account(&core, &origin);
++			let listed = serde_json::json!({"id":"msg","threadId":"thread","mailboxIds":{"inbox":true},"keywords":{"$flagged":true}});
++			let summary = sync::parse_summary(&listed, None).unwrap();
++			core.inner.store.upsert_messages("fixture", &[summary]).unwrap();
++			let prefetch = || core.runtime.block_on(core.prefetch_message("fixture".into(), "msg".into())).unwrap();
++			let body = prefetch();
++			let (_, request) = transaction.join().unwrap();
++			let payload: serde_json::Value = serde_json::from_slice(&request).unwrap();
++			assert_eq!(payload["methodCalls"][0][0], "Email/get");
++			assert_eq!(payload["methodCalls"][0][1]["maxBodyValueBytes"], sync::PREFETCH_BODY_MAX_BYTES);
++			let summary = core.inner.store.summary("fixture", "msg").unwrap().unwrap();
++			assert!(!summary.seen && summary.flagged);
++			if truncated {
++				assert!(body.is_none());
++				assert!(core.cached_message("fixture".into(), "msg".into()).unwrap().is_none());
++			} else {
++				let body = body.unwrap();
++				assert!(body.has_remote_content && body.html.contains("Message"));
++				assert!(prefetch().is_none());
++				assert_eq!(core.cached_message("fixture".into(), "msg".into()).unwrap().unwrap().html, body.html);
++			}
++		}
 +	}
 +
 +	const DRAFT_ACTION: &str = "fbadaefa-8a36-4aad-8d0f-f16e2cd33989";
@@ -2014,7 +2202,7 @@ index ea49067..30b81ee 100644
 +	}
 +}
 diff --git a/src/store.rs b/src/store.rs
-index 632cb8c..496eb50 100644
+index 632cb8c..4d31420 100644
 --- a/src/store.rs
 +++ b/src/store.rs
 @@ -10,7 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -2199,7 +2387,25 @@ index 632cb8c..496eb50 100644
  	pub fn fail_action(&self, seq: i64, error: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
-@@ -921,6 +1014,17 @@ impl Store {
+@@ -917,10 +1010,35 @@ impl Store {
+ 			references: body.references,
+ 		}))
+ 	}
++
++	pub fn message_size(&self, account_id: &str, message_id: &str) -> Result<Option<i64>> {
++		self.read(|conn| {
++			Ok(conn.query_row("SELECT size FROM messages WHERE account_id = ?1 AND id = ?2",
++				params![account_id, message_id], |row| row.get(0)).optional()?)
++		})
++	}
++
++	pub fn has_body(&self, account_id: &str, message_id: &str) -> Result<bool> {
++		self.read(|conn| {
++			Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bodies WHERE account_id = ?1 AND id = ?2)",
++				params![account_id, message_id], |row| row.get(0))?)
++		})
++	}
+ }
  
  /// Milestone 2: identities, moves, deletes and the send/draft outbox.
  impl Store {
@@ -2217,7 +2423,7 @@ index 632cb8c..496eb50 100644
  	pub fn email_state(&self, account_id: &str) -> Result<Option<String>> {
  		self.read(|conn| {
  			Ok(conn
-@@ -946,6 +1050,7 @@ impl Store {
+@@ -946,6 +1064,7 @@ impl Store {
  		})
  	}
  
@@ -2225,7 +2431,7 @@ index 632cb8c..496eb50 100644
  	pub fn set_auth_kind(&self, account_id: &str, kind: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute("UPDATE accounts SET auth_kind = ?2 WHERE id = ?1", params![account_id, kind])?;
-@@ -1086,8 +1191,12 @@ impl Store {
+@@ -1086,8 +1205,12 @@ impl Store {
  	pub fn reset_action(&self, account_id: &str, client_id: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
@@ -2240,7 +2446,7 @@ index 632cb8c..496eb50 100644
  			)?;
  			Ok(())
  		})
-@@ -1186,7 +1295,30 @@ fn migrate(conn: &Connection) -> Result<()> {
+@@ -1186,7 +1309,30 @@ fn migrate(conn: &Connection) -> Result<()> {
  		conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
  	}
  	if version < 7 {
@@ -2272,7 +2478,7 @@ index 632cb8c..496eb50 100644
  	}
  	Ok(())
  }
-@@ -1227,7 +1359,7 @@ mod tests {
+@@ -1227,7 +1373,7 @@ mod tests {
  				download_url: "",
  				upload_url: "",
  				jmap_account_id: "u1",
@@ -2281,7 +2487,7 @@ index 632cb8c..496eb50 100644
  			.unwrap();
  		let mailbox = |id: &str, role: Option<&str>| Mailbox {
  			id: id.into(),
-@@ -1243,6 +1375,83 @@ mod tests {
+@@ -1243,6 +1389,83 @@ mod tests {
  		(dir, store)
  	}
  
@@ -2366,10 +2572,19 @@ index 632cb8c..496eb50 100644
  	fn pages_newest_first_and_prunes_window() {
  		let (_dir, store) = store();
 diff --git a/src/sync.rs b/src/sync.rs
-index fe155d8..7cb0070 100644
+index fe155d8..6316676 100644
 --- a/src/sync.rs
 +++ b/src/sync.rs
-@@ -185,6 +185,21 @@ fn read_page(responses: &[jmap::Invocation], tag: &str, mailbox: Option<&str>) -
+@@ -18,6 +18,8 @@ use crate::types::{Attachment, EmailAddress, Folder, Identity, Mailbox, MessageD
+ pub const WINDOW: u32 = 50;
+ /// Messages per `fetch_older` page.
+ pub const PAGE: u32 = 100;
++/// Maximum size of a body fetched speculatively, before decoding or sanitizing it.
++pub const PREFETCH_BODY_MAX_BYTES: usize = 256 * 1024;
+ /// Two calls per mailbox; Mailflare allows 32 calls per request.
+ const MAILBOXES_PER_REQUEST: usize = 15;
+ 
+@@ -185,6 +187,21 @@ fn read_page(responses: &[jmap::Invocation], tag: &str, mailbox: Option<&str>) -
  	Ok(Page { ids, total: query["total"].as_u64(), rows })
  }
  
@@ -2391,7 +2606,7 @@ index fe155d8..7cb0070 100644
  pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<Mailbox>> {
  	let responses = ctx
  		.call(vec![
-@@ -215,6 +230,7 @@ pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<M
+@@ -215,6 +232,7 @@ pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<M
  	let mailboxes: Vec<Mailbox> =
  		list["list"].as_array().map(|items| items.iter().filter_map(|item| parse_mailbox(account_id, item)).collect()).unwrap_or_default();
  	ctx.store.replace_mailboxes(account_id, &mailboxes)?;
@@ -2399,6 +2614,85 @@ index fe155d8..7cb0070 100644
  	Ok(mailboxes)
  }
  
+@@ -299,26 +317,51 @@ fn body_html(email: &Value, parts_key: &str) -> Option<String> {
+ }
+ 
+ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<MessageDetail> {
+-	let mut properties: Vec<&str> = SUMMARY_PROPERTIES.to_vec();
++	load_body(ctx, account_id, message_id, false).await?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++}
++
++pub async fn prefetch_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<Option<MessageDetail>> {
++	load_body(ctx, account_id, message_id, true).await
++}
++
++async fn load_body(ctx: &Context<'_>, account_id: &str, message_id: &str, prefetch: bool) -> Result<Option<MessageDetail>> {
++	let mut properties = if prefetch { vec!["id"] } else { SUMMARY_PROPERTIES.to_vec() };
+ 	properties.extend(["to", "cc", "replyTo", "htmlBody", "textBody", "attachments", "bodyValues", "messageId", "references"]);
+-	let responses = ctx
+-		.call(vec![(
+-			"Email/get".into(),
+-			json!({
+-				"accountId": ctx.account(),
+-				"ids": [message_id],
+-				"properties": properties,
+-				"fetchHTMLBodyValues": true,
+-				"fetchTextBodyValues": true,
+-			}),
+-			"b".into(),
+-		)])
+-		.await?;
++	let mut args = json!({
++		"accountId": ctx.account(),
++		"ids": [message_id],
++		"properties": properties,
++		"fetchHTMLBodyValues": true,
++		"fetchTextBodyValues": true,
++	});
++	if prefetch {
++		args["maxBodyValueBytes"] = json!(PREFETCH_BODY_MAX_BYTES);
++	}
++	let responses = ctx.call(vec![("Email/get".into(), args, "b".into())]).await?;
+ 	let get = jmap::response(&responses, "b", "Email/get")?;
+-	let email = get["list"].as_array().and_then(|list| list.first()).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
+-	let current = ctx.store.summary(account_id, message_id)?;
+-	let summary = parse_summary(email, current.as_ref().map(|s| s.mailbox_id.as_str())).ok_or_else(|| CoreError::server("Malformed message"))?;
+-	ctx.store.upsert_messages(account_id, &[summary])?;
++	let email = get["list"]
++		.as_array()
++		.and_then(|list| list.iter().find(|email| email["id"].as_str() == Some(message_id)))
++		.ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
++	if prefetch {
++		let (Some(html_parts), Some(text_parts)) = (email["htmlBody"].as_array(), email["textBody"].as_array()) else {
++			return Ok(None);
++		};
++		let mut bytes = 0;
++		for part in html_parts.iter().chain(text_parts) {
++			let Some(id) = part["partId"].as_str() else { return Ok(None) };
++			let body = &email["bodyValues"][id];
++			let Some(value) = body["value"].as_str() else { return Ok(None) };
++			bytes += value.len();
++			if body["isTruncated"].as_bool() == Some(true) || bytes > PREFETCH_BODY_MAX_BYTES {
++				return Ok(None);
++			}
++		}
++	} else {
++		let current = ctx.store.summary(account_id, message_id)?;
++		let summary = parse_summary(email, current.as_ref().map(|s| s.mailbox_id.as_str())).ok_or_else(|| CoreError::server("Malformed message"))?;
++		ctx.store.upsert_messages(account_id, &[summary])?;
++	}
+ 
+ 	let raw = body_html(email, "htmlBody").or_else(|| body_html(email, "textBody")).unwrap_or_default();
+ 	let html = sanitize::sanitize_html(&raw);
+@@ -352,7 +395,7 @@ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str)
+ 			.unwrap_or_default(),
+ 	};
+ 	ctx.store.save_body(account_id, message_id, &body)?;
+-	ctx.store.detail(account_id, message_id)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++	ctx.store.detail(account_id, message_id)
+ }
+ 
+ /// The account's current Email state (an `Email/get` for no ids).
 diff --git a/src/types.rs b/src/types.rs
 index 396dcf4..6cb2821 100644
 --- a/src/types.rs

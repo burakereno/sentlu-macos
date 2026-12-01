@@ -118,6 +118,7 @@ struct SettingsPicker<Value: Hashable>: View {
 	var maxHeight: CGFloat = 280
 	/// The label when `selection` is not among the options (yet).
 	var fallbackLabel: String?
+	var dropdownWidth: CGFloat = 190
 	@State private var isOpen = false
 	@State private var isHovering = false
 	@State private var query = ""
@@ -142,7 +143,7 @@ struct SettingsPicker<Value: Hashable>: View {
 				if isOpen { onOpen?() }
 			} label: {
 				HStack(spacing: 6) {
-					Text(currentLabel).font(Typography.body)
+					Text(currentLabel).font(Typography.body).lineLimit(1).truncationMode(.middle)
 					HIcon(.chevronDown, size: 12).foregroundStyle(.secondary)
 						.rotationEffect(.degrees(isOpen ? 180 : 0))
 				}
@@ -164,7 +165,7 @@ struct SettingsPicker<Value: Hashable>: View {
 	}
 
 	private var dropdown: some View {
-		DropdownCard(width: 190) {
+		DropdownCard(width: dropdownWidth) {
 			if isLoading {
 				DropdownScroll(maxHeight: maxHeight) {
 					ForEach(0..<5, id: \.self) { _ in
@@ -313,7 +314,7 @@ struct WideButton: View {
 private struct GeneralSettings: View {
 	@AppStorage(ReadingSettings.autoCheckUpdatesKey) private var autoCheck = true
 	@AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
-	@AppStorage(MessageAppearance.adaptKey) private var adaptColors = true
+	@AppStorage(MessageAppearance.adaptKey) private var adaptColors = MessageAppearance.defaultAdaptation
 	@AppStorage(LeftSwipeAction.key) private var leftSwipe = LeftSwipeAction.trash
 	@AppStorage(ReadingSettings.markReadDelayKey) private var markReadDelay = 0
 	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemote = false
@@ -531,7 +532,7 @@ private struct InboxViewsTab: View {
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 22) {
-			SettingsGroup(title: "Unified Inbox") {
+			SettingsGroup(title: MailStore.allAccountsTitle) {
 				ForEach(Array(store.accountList.enumerated()), id: \.element.id) { index, account in
 					let isOn = store.unifiedIncludes(account.id)
 					if index > 0 { SettingsDivider() }
@@ -721,25 +722,45 @@ private struct AccountDetail: View {
 					set: { store.notifier.setNotifies($0, accountID: account.id) }))
 			}
 
-			SettingsGroup(title: sender == nil ? "Signature" : "Signatures", footer: sender == nil ? signatureFooter : "") {
+			SettingsGroup(title: sender == nil ? "Signature" : "Signatures", footer: sender == nil ? signatureFooter : nil) {
 				if let sender {
-					Picker("Sender", selection: Binding(get: { sender.id }, set: { id in senderID = id; fillSignature() })) {
-						ForEach(senders) { Text($0.email).tag($0.id) }
-					}.disabled(saving)
-					Picker("Signature", selection: $signatureMode) {
-						Text("Use mailbox signature").tag("inherit")
-						Text("Custom signature").tag("custom")
-						Text("No signature").tag("none")
-					}.disabled(!sender.editable || saving)
-					if signatureMode == "inherit" && !sender.inherited.isEmpty { Text(sender.inherited).font(Typography.body) }
+					SettingsPicker(
+						title: "Sender",
+						options: senders.map { ($0.email, $0.id) },
+						selection: Binding(get: { sender.id }, set: { id in senderID = id; fillSignature() }),
+						dropdownWidth: 300)
+						.disabled(saving)
+					SettingsDivider()
+					SettingsPicker(
+						title: "Signature",
+						options: [("Use mailbox signature", "inherit"), ("Custom signature", "custom"), ("No signature", "none")],
+						selection: $signatureMode,
+						dropdownWidth: 220)
+						.disabled(!sender.editable || saving)
+					if signatureMode == "inherit" {
+						let preview = PreviewText.plain(sender.inherited).trimmingCharacters(in: .whitespacesAndNewlines)
+						if !preview.isEmpty {
+							SettingsDivider()
+							SettingsRow {
+								Text(preview).font(Typography.body).foregroundStyle(.secondary)
+									.textSelection(.enabled)
+									.fixedSize(horizontal: false, vertical: true)
+							}
+						}
+					}
 				}
 				if sender == nil || signatureMode == "custom" {
-				TextEditor(text: $signature)
-					.font(Typography.body)
-					.scrollContentBackground(.hidden)
-					.frame(minHeight: 96)
-					.padding(.vertical, 8)
-					.disabled(sender?.editable == false || saving)
+					if sender != nil { SettingsDivider() }
+					TextEditor(text: $signature)
+						.font(Typography.body)
+						.scrollContentBackground(.hidden)
+						.frame(height: 96)
+						.padding(8)
+						.background(AppTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+						.overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1).allowsHitTesting(false))
+						.accessibilityLabel("Signature text")
+						.padding(.vertical, 12)
+						.disabled(sender?.editable == false || saving)
 				}
 			}
 
@@ -935,7 +956,7 @@ private struct ProviderEditor: View {
 					}
 				}
 				// Room for the dropdowns to open downward inside the sheet. The Model dropdown opens from
-				// the form's last row, so it needs its list, search field, padding and shadow below the
+				// the form's last row, so it needs its list, search field and padding below the
 				// form, however many rows the service adds above it. That also covers the Service list.
 				.frame(maxWidth: .infinity, minHeight: Self.modelListHeight + 50, alignment: .topLeading)
 			}

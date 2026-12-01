@@ -15,9 +15,6 @@ enum AppTheme {
 	static let composerStroke = Color(nsColor: NSColor(name: nil) { appearance in
 		appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.04) : NSColor(white: 0, alpha: 0.10)
 	})
-	static let composerShadow = Color(nsColor: NSColor(name: nil) { appearance in
-		appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 0, alpha: 0.25) : NSColor(white: 0, alpha: 0.07)
-	})
 	/// The emphasised pill button: white on dark, near-black on light.
 	static let prominentPillFill = adaptive(dark: 0xFFFFFF, light: NSColor(white: 0.1, alpha: 1))
 	static let prominentPillText = adaptive(dark: 0x111111, light: NSColor(white: 1, alpha: 1))

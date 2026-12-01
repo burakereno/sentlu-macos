@@ -90,6 +90,11 @@ struct MessageListView: View {
 		var point: CGPoint
 	}
 
+	private struct PrefetchWindow: Equatable {
+		let context: String?
+		let ids: [String]
+	}
+
 	private final class ScrollPosition { var offset: CGFloat = 0 }
 
 	/// One point under the body text.
@@ -226,6 +231,9 @@ struct MessageListView: View {
 		let first = min(metrics.row(at: scrollPosition.offset), max(count - 1, 0))
 		let start = max(0, first - Self.bufferPages * pageRows)
 		let end = min(count, first + (Self.bufferPages + 1) * pageRows)
+		let lastVisible = metrics.row(at: scrollPosition.offset + viewportHeight)
+		let prefetchEnd = min(count, first + MailStore.bodyPrefetchLimit, lastVisible + 1)
+		let prefetch = PrefetchWindow(context: store.bodyPrefetchContext, ids: messages[first..<prefetchEnd].map(\.id))
 		return VStack(spacing: 0) {
 			Color.clear.frame(height: metrics.offset(of: start))
 			if start < end {
@@ -243,6 +251,7 @@ struct MessageListView: View {
 		.background(ScrollObserver { offset, viewport in scrolled(offset: offset, viewport: viewport) })
 		.background(MessageSwipeReader(target: swipeTarget, update: updateSwipe, finish: finishSwipe))
 		.padding(.vertical, Self.listInset)
+		.task(id: prefetch, priority: .utility) { await store.prefetchBodies(prefetch.ids, in: prefetch.context) }
 	}
 
 	private func row(_ message: MessageSummary, selected: Bool, showsDivider: Bool, height: CGFloat) -> some View {
@@ -518,30 +527,18 @@ struct MessageRow: View {
 		Text("(No Subject)").font(Typography.body.italic()).foregroundStyle(.tertiary).lineLimit(1)
 	}
 
-	/// Unread mail is bold and at full strength; read mail is lighter and a little dimmed.
+	/// Unread mail uses a heavier weight for the sender and subject.
 	private var titleFont: Font { message.seen ? Typography.body.weight(.medium) : Typography.body.weight(.bold) }
 	private var subjectFont: Font { message.seen ? Typography.body : Typography.body.weight(.semibold) }
-	private var dim: Double { message.seen ? 0.68 : 1 }
-
-	/// The blue dot for unread mail, on the row's last line of text and at the avatar's x (the left
-	/// margin when avatars are off). `lineHeight` is that line's height, which it is centered on.
-	@ViewBuilder
-	private func unreadDot(isLast: Bool, lineHeight: CGFloat) -> some View {
-		if isLast && !message.seen {
-			let dotX = showAvatars ? MessageRow.avatarInset + (MessageRow.avatarSize - 7) / 2 : 15
-			Circle().fill(Color.accentColor).frame(width: 7, height: 7)
-				.offset(x: dotX - MessageRow.textInset, y: 3.5 - lineHeight / 2)
-		}
-	}
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 2) {
 			HStack {
 				// With no sender, the subject (or its placeholder) takes the title's place.
 				if title.isEmpty && !isDraft {
-					if subject.isEmpty { noSubject } else { Text(subject).font(titleFont).opacity(dim).lineLimit(1) }
+					if subject.isEmpty { noSubject } else { Text(subject).font(titleFont).foregroundStyle(.primary).lineLimit(1) }
 				} else {
-					Text(title.isEmpty ? "Draft" : title).font(titleFont).opacity(dim).lineLimit(1)
+					Text(title.isEmpty ? "Draft" : title).font(titleFont).foregroundStyle(.primary).lineLimit(1)
 				}
 				Spacer(minLength: 4)
 				if title.isEmpty && !isDraft {
@@ -555,21 +552,16 @@ struct MessageRow: View {
 					ProfileAvatar(key: AvatarCache.key(account: sourceAccount), name: store.accountList.first { $0.id == sourceAccount }.map(store.accountName) ?? "?", size: 15)
 				}
 			}
-			.overlay(alignment: .bottomLeading) {
-				unreadDot(isLast: preview.isEmpty && title.isEmpty && !isDraft, lineHeight: RowMetrics.bodyLine)
-			}
 			if !(title.isEmpty && !isDraft) {
 				HStack(spacing: 4) {
-					if subject.isEmpty { noSubject } else { Text(subject).font(subjectFont).opacity(dim).lineLimit(1) }
+					if subject.isEmpty { noSubject } else { Text(subject).font(subjectFont).foregroundStyle(.primary).lineLimit(1) }
 					Spacer(minLength: 4)
 					if message.hasAttachment { HIcon(.attachment, size: 13).foregroundStyle(.secondary) }
 					if message.flagged { HIcon(.flag, size: 13).foregroundStyle(.orange) }
 				}
-				.overlay(alignment: .bottomLeading) { unreadDot(isLast: preview.isEmpty, lineHeight: RowMetrics.bodyLine) }
 			}
 			if !preview.isEmpty {
 				Text(preview).font(Typography.notice).foregroundStyle(.secondary).opacity(message.seen ? 0.8 : 1).lineLimit(2)
-					.overlay(alignment: .bottomLeading) { unreadDot(isLast: true, lineHeight: RowMetrics.noticeLine) }
 			}
 		}
 		.padding(.leading, MessageRow.textInset)
@@ -585,6 +577,14 @@ struct MessageRow: View {
 			if showAvatars {
 				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize)
 					.padding(.leading, MessageRow.avatarInset).padding(.top, MessageRow.avatarTop)
+			}
+		}
+		.overlay(alignment: .topLeading) {
+			if !message.seen {
+				Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+					.padding(.leading, 8).padding(.top, 9 + (RowMetrics.bodyLine - 6) / 2)
+					.allowsHitTesting(false)
+					.accessibilityHidden(true)
 			}
 		}
 		.overlay(alignment: .bottom) {

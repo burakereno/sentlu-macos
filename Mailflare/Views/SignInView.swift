@@ -31,7 +31,7 @@ struct SignInView: View {
 			}
 			ScrollView { form }
 				.safeAreaInset(edge: .bottom, spacing: 0) {
-					bottomBar.background(alignment: .top) { ModalFade().frame(height: 24).offset(y: -24) }
+					bottomBar
 				}
 		}
 		.frame(width: 420)

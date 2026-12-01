@@ -9,16 +9,8 @@ enum ModalMetrics {
 	}
 }
 
-/// The fade that lets scrolled content slide under a footer: the modal's background, clear at the top.
-struct ModalFade: View {
-	var body: some View {
-		LinearGradient(colors: [AppTheme.background.opacity(0), AppTheme.background], startPoint: .top, endPoint: .bottom)
-			.allowsHitTesting(false)
-	}
-}
-
-/// A sheet frame: a title bar, content, and a footer. It is as tall as its content, up to 90% of the
-/// app window; taller content scrolls under a footer pinned to the bottom over a fade.
+/// A sheet frame: a title bar, content, and a footer. It is as tall as its content, up to 90% of
+/// the app window. Taller content scrolls under the pinned footer.
 struct ModalScaffold<Content: View, Footer: View>: View {
 	var title: String
 	var width: CGFloat = 420
@@ -55,7 +47,6 @@ struct ModalScaffold<Content: View, Footer: View>: View {
 						.padding(.horizontal, 16).padding(.bottom, 16).padding(.top, 8)
 						.frame(maxWidth: .infinity)
 						.background(AppTheme.background)
-						.overlay(alignment: .top) { ModalFade().frame(height: 24).offset(y: -24) }
 				}
 			}
 		}

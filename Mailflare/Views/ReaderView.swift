@@ -31,7 +31,7 @@ private struct MessageDetail: View {
 	/// Whether this sender's mail is re-colored for the dark window; the toolbar's colors button sets it.
 	private var adapts: Bool { store.adaptColors }
 	/// The Settings default; changing it re-derives `adapts` for the open message.
-	@AppStorage(MessageAppearance.adaptKey) private var adaptByDefault = true
+	@AppStorage(MessageAppearance.adaptKey) private var adaptByDefault = MessageAppearance.defaultAdaptation
 
 	/// The message body's height once laid out; the web view is sized to it so the header, the body
 	/// and the attachments scroll together as one page.
@@ -65,20 +65,12 @@ private struct MessageDetail: View {
 	private var allowsRemote: Bool { (loadRemoteContent && !isJunk) || loadRemoteOnce }
 
 	var body: some View {
-		// The reply box sticks to the bottom and the message scrolls under it; a draft is edited, not
-		// replied to. The fade lets the text go out behind the box instead of being cut off by it.
+		// The message scrolls under the reply bar. Drafts open in the composer instead.
 		content
 			.safeAreaInset(edge: .bottom, spacing: 0) {
 				if store.role(of: message) != "drafts" {
 					QuickReplyBox(message: message, source: source, attachments: $replyAttachments, error: $dropError)
-						.background {
-							LinearGradient(stops: [
-								.init(color: AppTheme.mailBackground.opacity(0), location: 0),
-								.init(color: AppTheme.mailBackground, location: 0.45),
-								.init(color: AppTheme.mailBackground, location: 1),
-							], startPoint: .top, endPoint: .bottom)
-							.padding(.top, -32)
-						}
+						.background(AppTheme.mailBackground)
 				}
 			}
 		.background(AppTheme.mailBackground)
@@ -322,10 +314,17 @@ struct MessageWebView: NSViewRepresentable {
 	var allowsRemote = false
 	@Binding var contentHeight: CGFloat
 
+	// Measure the initial text layout before the navigation finishes loading remote images.
+	private static let bodyReadyScript = WKUserScript(
+		source: "window.webkit.messageHandlers.bodyReady.postMessage(null);",
+		injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient)
+
 	func makeNSView(context: Context) -> WKWebView {
 		let config = WKWebViewConfiguration()
 		config.defaultWebpagePreferences.allowsContentJavaScript = false
 		config.userContentController.addUserScript(MessageAppearance.userScript)
+		config.userContentController.addUserScript(Self.bodyReadyScript)
+		config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "bodyReady")
 		let view = PassthroughWebView(frame: .zero, configuration: config)
 		view.navigationDelegate = context.coordinator
 		view.unregisterDraggedTypes()
@@ -361,7 +360,7 @@ struct MessageWebView: NSViewRepresentable {
 
 	func makeCoordinator() -> Coordinator { Coordinator() }
 
-	final class Coordinator: NSObject, WKNavigationDelegate {
+	final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
 		var loaded = ""
 		var onHeight: (CGFloat) -> Void = { _ in }
 		private var lastWidth: CGFloat = 0
@@ -377,6 +376,11 @@ struct MessageWebView: NSViewRepresentable {
 		}
 
 		deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+		func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+			guard message.frameInfo.isMainFrame, let view = message.webView else { return }
+			measure(view)
+		}
 
 		/// Re-coloring has run by now; the page is shown even if it failed, then measured.
 		func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

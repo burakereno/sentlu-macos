@@ -10,10 +10,11 @@ struct SidebarView: View {
 	#endif
 
 	var body: some View {
-		ZStack(alignment: .top) {
-			content
+		content.overlay(alignment: .top) {
 			// The dropdown covers the header's place, its top edge level with the main body's.
-			if switcherOpen { dropdown.transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top))) }
+			if switcherOpen, store.settingsPage == nil {
+				dropdown.transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+			}
 		}
 	}
 
@@ -138,19 +139,31 @@ struct SidebarView: View {
 
 	/// The open dropdown: the header card extended with the accounts, inboxes and account actions.
 	private var dropdown: some View {
-		VStack(spacing: 0) {
+		let rows = switcher
+		return VStack(spacing: 0) {
 			headerButton
+				.fixedSize(horizontal: false, vertical: true)
 			Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.horizontal, 10)
-			switcher
+			ViewThatFits(in: .vertical) {
+				rows.frame(minHeight: 280, alignment: .top)
+				rows
+				ScrollView { rows }.scrollBounceBehavior(.basedOnSize)
+			}
+			actionRow(.settings, "Manage Account") { closeSwitcher(); store.settingsPage = .accounts }
+				.padding(.vertical, 6)
+				.fixedSize(horizontal: false, vertical: true)
 		}
 		.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.outline, lineWidth: 1))
-		.shadow(color: AppTheme.composerShadow, radius: 14, y: 6)
+		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
 		.padding(.horizontal, Self.gutter)
 	}
 
 	private func inboxCountText(_ count: Int) -> String {
 		count == 1 ? "1 inbox" : "\(count) inboxes"
+	}
+
+	private func accountCountText(_ count: Int) -> String {
+		count == 1 ? "1 account" : "\(count) accounts"
 	}
 
 	/// Up to three account pictures, overlapped.
@@ -170,8 +183,9 @@ struct SidebarView: View {
 
 	/// "2 inboxes · 2 accounts" under a view's name.
 	private func viewSummary(_ view: InboxView) -> String {
-		let inboxes = view.members.count, accounts = view.accountIDs.count
-		return "\(inboxCountText(inboxes)) · \(accounts) account\(accounts == 1 ? "" : "s")"
+		let accounts = accountCountText(view.accountIDs.count)
+		if view.id == MailStore.allAccountsID { return accounts }
+		return "\(inboxCountText(view.members.count)) · \(accounts)"
 	}
 
 	/// Up to three pictures, overlapped.
@@ -188,14 +202,9 @@ struct SidebarView: View {
 		.frame(width: size + step * CGFloat(max(shown.count - 1, 0)), height: size + 6, alignment: .leading)
 	}
 
-	/// Each saved account: all of its inboxes, then each inbox on its own. Scrolls only when it is
-	/// taller than the room it gets (a `ScrollView` has no height of its own, so it is sized here).
+	/// Each saved account: all of its inboxes, then each inbox on its own.
 	private var switcher: some View {
-		let rows = store.accountList.reduce(0) { total, account in
-			let inboxes = store.inboxAddresses(of: account.id).count
-			return total + 1 + (inboxes > 1 ? inboxes : 0)
-		} + store.inboxViews.count + (store.accountList.count > 1 ? 1 : 0)
-		let content = VStack(alignment: .leading, spacing: 2) {
+		VStack(alignment: .leading, spacing: 2) {
 			if store.accountList.count > 1 {
 				allAccountsRow
 				Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 6)
@@ -210,37 +219,20 @@ struct SidebarView: View {
 			}
 		}
 		.padding(.vertical, 6)
-		let natural = CGFloat(rows) * 48 + CGFloat(max(store.accountList.count - 1, 0)) * 14 + 12 + (store.inboxViews.isEmpty ? 0 : 14)
-		return VStack(spacing: 0) {
-			Group {
-				if natural > 280 {
-					// No rule above the footer: scrolled rows fade into the card instead.
-					ScrollView { content }.frame(height: 280)
-						.overlay(alignment: .bottom) {
-							LinearGradient(colors: [AppTheme.elevated.opacity(0), AppTheme.elevated], startPoint: .top, endPoint: .bottom)
-								.frame(height: 28)
-								.allowsHitTesting(false)
-						}
-				} else { content }
-			}
-			VStack(alignment: .leading, spacing: 2) {
-				actionRow(.settings, "Manage Account") { closeSwitcher(); store.settingsPage = .accounts }
-			}
-			.padding(.vertical, 6)
-		}
 	}
 
-	/// Every inbox of every account in one list.
+	/// The combined inbox for the accounts included in Settings.
 	private var allAccountsRow: some View {
-		SwitcherRow(
+		let view = store.allAccountsView
+		return SwitcherRow(
 			isSelected: store.isAllAccounts,
 			unread: store.unreadAllAccounts,
 			action: { store.selectAllAccounts(); closeSwitcher() }
 		) {
-			accountStack(store.accountList.map(\.id), size: 24, step: 13)
+			accountStack(view.accountIDs, size: 24, step: 13)
 		} text: {
-			Text("Unified Inbox").font(.system(size: 14, weight: .semibold)).lineLimit(1)
-			Text("\(store.accountList.count) accounts").font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
+			Text(view.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+			Text(accountCountText(view.accountIDs.count)).font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 		}
 	}
 

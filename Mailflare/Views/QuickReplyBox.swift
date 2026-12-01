@@ -29,6 +29,7 @@ struct QuickReplyBox: View {
 
 	/// One line of the editor's 14 px text at its 1.45 line height.
 	static let lineHeight: CGFloat = 21
+	private static let minLines: CGFloat = 2
 	private static let maxLines: CGFloat = 4
 	private static let animation = Animation.snappy(duration: 0.22)
 	private static let sendSize: CGFloat = 28
@@ -40,7 +41,9 @@ struct QuickReplyBox: View {
 	/// A reply needs words or a file to go.
 	private var canSend: Bool { !isBlank || !attachments.isEmpty }
 	private var placeholder: String { "Reply to \(message.senderDisplay)…" }
-	private var editorHeight: CGFloat { min(max(textHeight, Self.lineHeight), Self.lineHeight * Self.maxLines) }
+	private var editorHeight: CGFloat {
+		min(max(textHeight, Self.lineHeight * Self.minLines), Self.lineHeight * Self.maxLines)
+	}
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 4) {
@@ -70,7 +73,7 @@ struct QuickReplyBox: View {
 		.contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 		.onTapGesture { if isActive { controller.focus() } else { activate() } }
 		.background(OutsideClickMonitor(isActive: isActive && !aiMenuOpen && !aiRunning) { deactivate() })
-		.padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 14)
+		.padding(.horizontal, 16).padding(.vertical, 11)
 		.onAppear { html = store.quickReplies.reply(for: key) }
 		.onChange(of: attachments.count) { old, new in if new > old { activate() } }
 		.attachmentDrop { addFiles($0) }

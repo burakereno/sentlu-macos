@@ -316,7 +316,6 @@ struct ContentView: View {
 					.frame(maxHeight: .infinity)
 					.background { ZStack { Rectangle().fill(.regularMaterial); AppTheme.chrome } }
 					.overlay(alignment: .trailing) { Rectangle().fill(AppTheme.cardStroke).frame(width: 1) }
-					.shadow(color: AppTheme.composerShadow, radius: 18, x: 4)
 					.padding(.top, WindowChromeMetrics.titlebarHeight)
 					.transition(.move(edge: .leading))
 			}
@@ -329,7 +328,6 @@ struct ContentView: View {
 		if store.ai.isConfigured && store.chatVisible && !layout.chatDocked {
 			AIChatPanel(panelWidth: store.chatExpanded ? max(AIChatPanel.width, windowWidth - WindowChromeMetrics.cardInset * 2) : AIChatPanel.width)
 				.environment(\.colorScheme, columnScheme ?? colorScheme)
-				.shadow(color: AppTheme.composerShadow, radius: 18, x: -4)
 				.padding(.top, WindowChromeMetrics.titlebarHeight)
 				.padding(.trailing, WindowChromeMetrics.cardInset)
 				.padding(.bottom, WindowChromeMetrics.cardInset)
