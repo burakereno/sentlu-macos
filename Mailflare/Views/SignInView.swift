@@ -19,6 +19,9 @@ struct SignInView: View {
 	@State private var code = ""
 	@State private var busy = false
 	@State private var error: String?
+	@State private var savedIMAPConfiguration: MailServerConfig?
+	private var reconnecting: Account? { store.reauthenticationAccount }
+	private var signInEmail: String { reconnecting?.email ?? email }
 
 	var body: some View {
 		// The window fits the form: the plain layout when it fits, a scrolling one when it is taller
@@ -38,6 +41,11 @@ struct SignInView: View {
 		// Tall enough that the provider dropdown opens in full.
 		.frame(minHeight: min(500, maxHeight), maxHeight: maxHeight)
 		.background(AppTheme.background)
+		.onAppear {
+			guard let account = reconnecting else { return }
+			provider = MailProviders.provider(for: account)
+			savedIMAPConfiguration = store.reauthenticationConfiguration(for: account)
+		}
 		.overlay(alignment: .topTrailing) {
 			if isPopup {
 				TitlebarIconButton(icon: .close, help: "Close") { store.showAddAccount = false }
@@ -53,10 +61,14 @@ struct SignInView: View {
 			if challenge != nil {
 				mfaForm
 			} else {
-				providerMenu
+				if let account = reconnecting {
+					Text(MailProviders.name(for: account)).font(Typography.bodySemibold)
+				} else {
+					providerMenu
+				}
 				accountFields
 				hint
-				if case .custom = provider.kind { customFields }
+				if reconnecting == nil, case .custom = provider.kind { customFields }
 			}
 			if let message = error ?? store.banner {
 				Text(message).font(Typography.notice).foregroundStyle(.red)
@@ -73,7 +85,7 @@ struct SignInView: View {
 
 	private var heading: some View {
 		VStack(alignment: .leading, spacing: 6) {
-			Text(challenge != nil ? "Enter your code" : (isPopup ? "Add an account" : "Sign in"))
+			Text(challenge != nil ? "Enter your code" : (reconnecting != nil ? "Sign in again" : (isPopup ? "Add an account" : "Sign in")))
 				.font(.system(size: 21, weight: .medium))
 			if challenge != nil {
 				Text("The 6-digit code from your authenticator app, or a recovery code.")
@@ -132,7 +144,11 @@ struct SignInView: View {
 	private var accountFields: some View {
 		VStack(alignment: .leading, spacing: 14) {
 			labeled("Email") {
-				TextField("you@example.com", text: $email).textFieldStyle(.card).textContentType(.username).autocorrectionDisabled()
+				if reconnecting != nil {
+					Text(signInEmail).font(Typography.body).textSelection(.enabled)
+				} else {
+					TextField("you@example.com", text: $email).textFieldStyle(.card).textContentType(.username).autocorrectionDisabled()
+				}
 			}
 			if !usesOAuth {
 				labeled("Password") {
@@ -249,6 +265,10 @@ struct SignInView: View {
 			.buttonStyle(.pillProminent)
 			.keyboardShortcut(.defaultAction)
 			.disabled(busy || !canSubmit)
+			if reconnecting != nil && !isPopup && challenge == nil {
+				Button("Use Another Account") { store.reauthenticationAccount = nil }
+					.buttonStyle(.light).disabled(busy)
+			}
 		}
 		.padding(.horizontal, 28)
 		.padding(.top, 12)
@@ -263,7 +283,8 @@ struct SignInView: View {
 	private var maxHeight: CGFloat { isPopup ? min(680, ModalMetrics.maxHeight) : 680 }
 
 	private var usesIMAP: Bool {
-		switch provider.kind {
+		if let account = reconnecting { return account.serverUrl.hasPrefix("imap://") }
+		return switch provider.kind {
 		case .imap: true
 		case .custom: customProtocol == .imap
 		case .sentlu: false
@@ -278,6 +299,9 @@ struct SignInView: View {
 
 	private var canSubmit: Bool {
 		if challenge != nil { return code.trimmingCharacters(in: .whitespaces).count >= 6 }
+		if reconnecting != nil {
+			return (!usesIMAP || savedIMAPConfiguration != nil) && (usesOAuth || !password.isEmpty)
+		}
 		let blank = { (s: String) in s.trimmingCharacters(in: .whitespaces).isEmpty }
 		let needsHosts = usesIMAP && (blank(incoming.host) || blank(outgoing.host))
 		let needsServer = provider.kind == .custom && customProtocol == .jmap && blank(customServer)
@@ -285,6 +309,7 @@ struct SignInView: View {
 	}
 
 	private var mailServerConfig: MailServerConfig {
+		if let savedIMAPConfiguration { return savedIMAPConfiguration }
 		let login = username.trimmingCharacters(in: .whitespaces)
 		return MailServerConfig(
 			incoming: incoming.core, outgoing: outgoing.core,
@@ -319,7 +344,8 @@ struct SignInView: View {
 	private func submit() {
 		guard canSubmit, !busy else { return }
 		busy = true; error = nil; store.banner = nil
-		let server = provider.kind == .sentlu ? "https://\(MailProviders.workspaceHost)" : customServer
+		let server = reconnecting?.serverUrl ?? (provider.kind == .sentlu ? "https://\(MailProviders.workspaceHost)" : customServer)
+		let email = signInEmail
 		let device = "Sentlu (\(Host.current().localizedName ?? "Mac"))"
 		Task {
 			defer { busy = false }

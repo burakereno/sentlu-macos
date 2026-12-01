@@ -81,12 +81,22 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 	}
 
 	func forget(account id: String) {
-		known.removeValue(forKey: id)
 		setNotifies(true, accountID: id)
+		clearNotifications(accounts: [id])
+	}
+
+	func clearNotifications(accounts: Set<String>) {
+		guard !accounts.isEmpty else { return }
+		for id in accounts { known.removeValue(forKey: id) }
 		Task {
+			func belongsToAccount(_ request: UNNotificationRequest) -> Bool {
+				guard let id = request.content.userInfo["account"] as? String else { return false }
+				return accounts.contains(id)
+			}
 			let delivered = await center.deliveredNotifications()
-			let ids = delivered.filter { ($0.request.content.userInfo["account"] as? String) == id }.map { $0.request.identifier }
-			center.removeDeliveredNotifications(withIdentifiers: ids)
+			center.removeDeliveredNotifications(withIdentifiers: delivered.map(\.request).filter(belongsToAccount).map(\.identifier))
+			let pending = await center.pendingNotificationRequests()
+			center.removePendingNotificationRequests(withIdentifiers: pending.filter(belongsToAccount).map(\.identifier))
 		}
 	}
 

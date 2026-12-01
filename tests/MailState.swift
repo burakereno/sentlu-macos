@@ -1,13 +1,31 @@
 import AppKit
 import Foundation
 import SQLite3
+import SwiftUI
 import MailflareCore
 @testable import Sentlu
 
-private final class NoCredentials: CredentialStore, @unchecked Sendable {
-	func load(accountId: String) -> String? { nil }
-	func save(accountId: String, secret: String) -> Bool { false }
-	func delete(accountId: String) {}
+private final class TestCredentials: CredentialStore, @unchecked Sendable {
+	private let lock = NSLock()
+	private var temporarilyUnreadable: Set<String> = []
+	func setUnavailable(_ id: String, _ unavailable: Bool) {
+		lock.withLock {
+			if unavailable { temporarilyUnreadable.insert(id) } else { temporarilyUnreadable.remove(id) }
+		}
+	}
+	func read(accountId: String) throws -> String? {
+		if lock.withLock({ temporarilyUnreadable.contains(accountId) }) {
+			throw CoreError.Storage(message: "Keychain unavailable during test")
+		}
+		return load(accountId: accountId)
+	}
+	private var present: Set<String> = ["test", "second", "third"]
+	func load(accountId: String) -> String? { lock.withLock { present.contains(accountId) ? "fixture-credential" : nil } }
+	func save(accountId: String, secret: String) -> Bool {
+		lock.withLock { _ = present.insert(accountId) }
+		return true
+	}
+	func delete(accountId: String) { lock.withLock { _ = present.remove(accountId) } }
 }
 
 @main
@@ -75,13 +93,72 @@ enum MailStateTests {
 		print("Verified real Swift mailbox, local paging, account-isolated draft and reply recovery, credential origins and idle polling.")
 	}
 
+	@MainActor private static func verifyMessageAvatars(in temp: URL) throws {
+		let workspace = Account(id: "projects", email: "login@example.invalid", displayName: "Workspace", serverUrl: "https://workspace.sentlu.com")
+		let gmail = Account(id: "personal", email: "personal@example.invalid", displayName: "Personal", serverUrl: "imap://imap.gmail.com")
+		let store = MailStore(credentials: TestCredentials())
+		store.account = workspace
+		store.accountList = [workspace, gmail]
+		func box(_ id: String, _ name: String, parent: String? = nil, role: String? = nil) -> Mailbox {
+			Mailbox(id: id, accountId: workspace.id, name: name, parentId: parent, role: role, sortOrder: 0, totalEmails: 0, unreadEmails: 0)
+		}
+		store.mailboxes = [
+			box("creweld", "Creweld <sender@creweld.invalid>"), box("creweld~inbox", "Inbox", parent: "creweld", role: "inbox"),
+			box("crewdone", "Crewdone <hello@crewdone.invalid>"), box("INBOX", "Inbox", parent: "crewdone", role: "inbox"),
+			box("project-folder", "Invoices", parent: "crewdone"),
+		]
+		store.identities = [Identity(id: "creweld~support@creweld.invalid", name: "Creweld", email: "support@creweld.invalid")]
+		let avatars = store.messageAvatarDirectory
+		let redKey = AvatarCache.key(account: workspace.id, mailbox: "creweld")
+		let greenKey = AvatarCache.key(account: workspace.id, mailbox: "crewdone")
+		let blueKey = AvatarCache.key(account: gmail.id)
+		precondition(avatars.senderKey(for: " SENDER@creweld.invalid ") == redKey)
+		precondition(avatars.senderKey(for: "support@creweld.invalid") == redKey)
+		precondition(avatars.senderKey(for: "other@creweld.invalid") == nil)
+		precondition(avatars.senderKey(for: workspace.email) == nil)
+		precondition(avatars.destination(account: workspace.id, folder: "project-folder")?.key == greenKey)
+		precondition(avatars.destination(account: workspace.id, folder: "missing")?.key == AvatarCache.key(account: workspace.id))
+
+		// Render the actual row with three distinct pictures. The two accounts deliberately share the folder ID.
+		for (key, color) in [(redKey, Color.red), (greenKey, Color.green), (blueKey, Color.blue)] {
+			let image = ImageRenderer(content: color.frame(width: 12, height: 12)).cgImage!
+			let url = temp.appendingPathComponent("fixture-avatar.png")
+			try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: url)
+			precondition(store.avatars.setLocal(key: key, from: url))
+		}
+		for destination in [workspace, gmail] {
+			let id = destination.id == workspace.id ? "mail" : ViewMessageID.make(account: gmail.id, message: "mail")
+			let message = MessageSummary(id: id, threadId: "thread", mailboxId: "INBOX", fromName: "Creweld",
+				fromEmail: "support@creweld.invalid", toDisplay: "", subject: "Test", preview: "", receivedAt: 1,
+				seen: true, flagged: false, hasAttachment: false)
+			let row = MessageRow(message: message, isDraft: false, isSelected: false, showsDivider: false, height: 70)
+				.environment(store).environment(\.messageAvatars, avatars).frame(width: 320, height: 70)
+			let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
+			var redOnLeft = 0, destinationOnRight = 0
+			for y in 0..<bitmap.pixelsHigh {
+				for x in 0..<bitmap.pixelsWide {
+					guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), color.alphaComponent > 0.9 else { continue }
+					if x < 60 && color.redComponent > 0.8 && color.greenComponent < 0.4 { redOnLeft += 1 }
+					let matches = destination.id == gmail.id
+						? color.blueComponent > 0.8 && color.redComponent < 0.4
+						: color.greenComponent > 0.5 && color.redComponent < 0.4
+					if x > 260 && matches { destinationOnRight += 1 }
+				}
+			}
+			precondition(redOnLeft > 100 && destinationOnRight > 40, "Unexpected sender or receiving avatar for \(destination.id)")
+		}
+		print("Verified project addresses and aliases, folder routing and rendered Workspace/Gmail row avatars.")
+	}
+
 	@MainActor static func nativeMailbox() async throws {
 		guard Bundle.main.bundleIdentifier?.hasPrefix("com.sentlu.tests.") == true,
 			  let directory = ProcessInfo.processInfo.environment["SENTLU_DATA_DIR"] else { fatalError("Temporary test directory required") }
 		UserDefaults.standard.set(false, forKey: "notificationsEnabled")
 		precondition(!ReadingSettings.useGravatar && !UserDefaults.standard.bool(forKey: ReadingSettings.loadRemoteContentKey))
 		_ = NSApplication.shared
-		let store = MailStore(credentials: NoCredentials())
+		try verifyMessageAvatars(in: URL(fileURLWithPath: directory))
+		let credentials = TestCredentials()
+		let store = MailStore(credentials: credentials)
 		let url = URL(fileURLWithPath: directory).appendingPathComponent("mailflare.sqlite")
 		var database: OpaquePointer?
 		precondition(sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
@@ -130,6 +207,9 @@ enum MailStateTests {
 		let preview = await store.preview(of: tab)
 		precondition(preview.total == 2 && preview.unread == 2)
 		try await verifyComposeSender(store, primary: account, secondary: secondary, database: database)
+		try await verifyAccountOrder(store, primary: account, secondary: secondary, database: database)
+		try verifyAccountLock(store, primary: account, secondary: secondary, credentials: credentials)
+		try await verifyStartupCredentials(database: database)
 	}
 
 	@MainActor static func verifyComposeSender(_ store: MailStore, primary: Account, secondary: Account, database: OpaquePointer?) async throws {
@@ -139,6 +219,12 @@ enum MailStateTests {
 			INSERT INTO identities (account_id,id,name,email) VALUES
 				('test','imap','Primary','test@example.invalid'),
 				('second','imap','Secondary','other@example.invalid');
+			UPDATE messages SET from_email='fixture-primary@example.invalid' WHERE account_id='test' AND id='1';
+			INSERT INTO messages (account_id,id,thread_id,mailbox_id,from_email,received_at)
+			VALUES ('second','sender','sender','inbox','fixture-secondary@example.invalid',0),
+				('test','saved','saved','drafts','test@example.invalid',0);
+			INSERT INTO mailboxes (account_id,id,name,role) VALUES ('test','drafts','Drafts','drafts');
+			INSERT INTO bodies (account_id,id,html,fetched_at) VALUES ('test','saved','<p>Review</p>',0);
 			"""
 		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
 		store.accountList = [primary, secondary]
@@ -157,7 +243,9 @@ enum MailStateTests {
 		let choices = store.composeSenders(for: draft)
 		precondition(choices.count == 2 && Set(choices.map(\.id)).count == 2)
 		precondition(store.composeSender(for: draft)?.accountID == primary.id)
+		precondition(store.suggestions("fixture", for: draft).map(\.email) == ["fixture-primary@example.invalid"])
 		precondition(store.chooseSender(choices[1], for: &draft))
+		precondition(store.suggestions("fixture", for: draft).map(\.email) == ["fixture-secondary@example.invalid"])
 		precondition(store.composeSender(for: draft)?.identity.email == secondary.email)
 		var reply = ComposeDraft()
 		reply.accountID = primary.id
@@ -168,15 +256,89 @@ enum MailStateTests {
 		draft.subject = "Selected sending account"
 		store.minimize(draft)
 		store.newMessage()
+		let fresh = store.compose!
+		precondition(fresh.id != draft.id && store.minimizedDrafts.contains(draft))
+		store.discardComposer(fresh)
+		store.resumeDraft(draft.id)
 		precondition(store.compose == draft)
+
+		let previousPhase = store.phase
+		store.phase = .ready
+		do {
+			try await store.reviewDraft("saved", accountID: primary.id)
+			preconditionFailure("Review incorrectly succeeded while another composer was open")
+		} catch { precondition(store.compose == draft) }
+
+		var broken = draft
+		let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		broken.attachments = [OutgoingAttachment(filePath: missing.path, blobId: nil, name: "missing.txt", mimeType: "text/plain", size: 1)]
+		try store.commit(broken, send: false)
+		precondition(store.composerWrite != nil && store.compose?.id == draft.id)
+		let exit = ComposeWindow()
+		let failedExit = await exit.prepareForExit(store: store)
+		precondition(!failedExit && store.compose == broken && store.failedComposerID == broken.id)
 		try store.commit(draft, send: true)
+		let queuedExit = await exit.prepareForExit(store: store)
+		precondition(queuedExit && store.composerWrite == nil && store.compose == nil)
 		let deadline = ContinuousClock.now + .seconds(5)
 		while store.outboxes[secondary.id]?.contains(where: { $0.subject == draft.subject }) != true || store.minimizedDraft != nil {
 			precondition(ContinuousClock.now < deadline, "The send did not queue under the selected account")
 			try await Task.sleep(for: .milliseconds(20))
 		}
 		precondition(store.outboxes[primary.id]?.contains(where: { $0.subject == draft.subject }) != true)
-		print("Verified single and combined composer senders, account-qualified identity IDs, draft recovery and outbox ownership.")
+		try await store.reviewDraft("saved", accountID: primary.id)
+		let reviewed = store.compose!
+		precondition(reviewed.replacesDraftID == "saved" && reviewed.accountID == primary.id)
+		try await store.reviewDraft("saved", accountID: primary.id)
+		precondition(store.compose?.id == reviewed.id, "Repeated review replaced the user's editor")
+		store.closeComposer(reviewed.id)
+		store.phase = previousPhase
+		print("Verified scoped sender suggestions, draft recovery, assistant review, queue failures and quit while queueing.")
+	}
+
+	@MainActor static func verifyAccountOrder(_ store: MailStore, primary: Account, secondary: Account, database: OpaquePointer?) async throws {
+		let third = Account(id: "third", email: primary.email, displayName: "Another account", serverUrl: "imap://imap.example.invalid")
+		let sql = """
+			INSERT INTO accounts (id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at)
+			VALUES ('third','test@example.invalid','imap://imap.example.invalid','','','','third',2);
+			INSERT INTO identities (account_id,id,name,email) VALUES ('third','imap','Third','test@example.invalid');
+			"""
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+		let baseline = [primary, secondary, third]
+		store.accountList = baseline
+		precondition(store.displayedAccounts.map(\.id) == baseline.map(\.id))
+		store.mailboxes = ["first", "second"].enumerated().flatMap { offset, id in
+			[Mailbox(id: id, accountId: primary.id, name: id, parentId: nil,
+				role: nil, sortOrder: UInt32(offset), totalEmails: 0, unreadEmails: 0),
+			 Mailbox(id: id + "-inbox", accountId: primary.id, name: "Inbox", parentId: id,
+				role: "inbox", sortOrder: 0, totalEmails: 0, unreadEmails: 0)]
+		}
+		store.selectAllAccounts()
+		precondition(store.moveAccount(third.id, relativeTo: primary.id, before: true))
+		precondition(store.displayedAccounts.map(\.id) == [third.id, primary.id, secondary.id])
+		precondition(store.sidebarGroups.map(\.account.id) == [third.id, primary.id, primary.id, secondary.id])
+		precondition(store.sidebarGroups.compactMap(\.inbox?.id) == ["first", "second"])
+		precondition(store.accountList.map(\.id) == baseline.map(\.id) && store.account?.id == primary.id)
+		precondition(!store.moveAccount(third.id, relativeTo: primary.id, before: true))
+		precondition(!store.moveAccount(third.id, relativeTo: "removed", before: false))
+
+		store.unifiedExcluded = [primary.id]
+		store.selectAllAccounts()
+		store.newMessage()
+		let draft = store.compose!
+		let senders = store.composeSenders(for: draft)
+		precondition(store.inAccountDisplayOrder(senders, by: \.accountID).map(\.accountID) == [third.id, secondary.id])
+		precondition(store.composeSender(for: draft)?.accountID == secondary.id, "Display order changed the fallback sender")
+		store.discardComposer(draft)
+
+		let reopened = MailStore(credentials: TestCredentials())
+		let added = Account(id: "new", email: "new@example.invalid", displayName: "New", serverUrl: "imap://imap.example.invalid")
+		reopened.accountList = [added, secondary, third]
+		precondition(reopened.displayedAccounts.map(\.id) == [third.id, secondary.id, added.id])
+		precondition(reopened.moveAccount(third.id, relativeTo: added.id, before: false))
+		precondition(reopened.displayedAccounts.map(\.id) == [secondary.id, added.id, third.id])
+
+		print("Verified persisted display order, same-address accounts, grouped inboxes and fallback sender.")
 	}
 
 	@MainActor static func finish(_ store: MailStore) async throws {
@@ -185,5 +347,79 @@ enum MailStateTests {
 			precondition(ContinuousClock.now < deadline, "Timed out reading local mail")
 			try await Task.sleep(for: .milliseconds(10))
 		}
+	}
+
+	@MainActor private static func verifyStartupCredentials(database: OpaquePointer?) async throws {
+		let sql = """
+			INSERT INTO accounts (id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at)
+			VALUES ('healthy','a@example.invalid','http://127.0.0.1:1','','','','a',1),
+				('missing','b@example.invalid','http://127.0.0.1:1','','','','b',2),
+				('unavailable','c@example.invalid','http://127.0.0.1:1','','','','c',3);
+			INSERT INTO mailboxes (account_id,id,name,role,total_emails,unread_emails)
+			SELECT id, 'inbox', 'Inbox', 'inbox', 1, 1 FROM accounts WHERE id IN ('healthy', 'missing', 'unavailable');
+			"""
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+		UserDefaults.standard.set("healthy", forKey: "lastAccountID")
+		let credentials = TestCredentials()
+		_ = credentials.save(accountId: "healthy", secret: "fixture")
+		_ = credentials.save(accountId: "unavailable", secret: "fixture")
+		credentials.setUnavailable("unavailable", true)
+		let reopened = MailStore(credentials: credentials)
+		await reopened.restore()
+		guard let core = reopened.mailCore else { preconditionFailure() }
+		precondition(reopened.phase == .ready && reopened.account?.id == "healthy")
+		precondition(reopened.availableAccounts.map(\.id) == ["healthy"])
+		precondition(reopened.allAccountsView.accountIDs == ["healthy"])
+		precondition(core.accountRequiresSignIn(accountId: "missing"))
+		precondition(!core.accountRequiresSignIn(accountId: "unavailable"))
+		do {
+			_ = try core.mailboxes(accountId: "unavailable")
+			preconditionFailure("Cached mailbox was available before the keychain read succeeded")
+		} catch CoreError.Storage {}
+		precondition(reopened.unavailableKeychains == ["unavailable"])
+		credentials.setUnavailable("unavailable", false)
+		reopened.retryKeychainAccess()
+		precondition(Set(reopened.availableAccounts.map(\.id)) == ["healthy", "unavailable"])
+		precondition(reopened.unavailableKeychains.isEmpty && reopened.account?.id == "healthy")
+		let mailboxes = try core.mailboxes(accountId: "unavailable")
+		precondition(mailboxes.map(\.id) == ["inbox"])
+		print("Verified all startup credentials and recovery after temporary keychain unavailability.")
+	}
+
+	@MainActor private static func verifyAccountLock(_ store: MailStore, primary: Account, secondary: Account, credentials: TestCredentials) throws {
+		guard let core = store.mailCore else { preconditionFailure() }
+		let third = store.accountList.first { $0.id == "third" }!
+		store.phase = .ready
+		store.account = secondary
+		store.unifiedExcluded = []
+		store.selectAllAccounts()
+		let hidden = store.allAccountsView.members.first { $0.accountID == primary.id }
+		precondition(hidden != nil)
+		credentials.delete(accountId: primary.id)
+		_ = try core.checkSavedCredential(accountId: primary.id)
+		store.handle(.authenticationRequired(accountId: primary.id))
+		precondition(store.lockedAccounts == [primary.id])
+		precondition(store.phase == .ready && store.account?.id == secondary.id)
+		precondition(store.allAccountsView.accountIDs == [secondary.id, third.id])
+		precondition(store.mailboxes(of: primary.id).isEmpty && store.identities(forAccount: primary.id).isEmpty)
+		let oldID = ViewMessageID.make(account: primary.id, message: "1")
+		store.select(oldID)
+		precondition(store.selectedID == nil && store.detail == nil)
+		var draft = ComposeDraft()
+		draft.accountID = secondary.id
+		draft.senderAccountIDs = [primary.id, secondary.id, third.id]
+		precondition(store.composeSenders(for: draft).allSatisfy { $0.accountID != primary.id })
+
+		credentials.delete(accountId: secondary.id)
+		_ = try core.checkSavedCredential(accountId: secondary.id)
+		store.handle(.authenticationRequired(accountId: secondary.id))
+		precondition(store.phase == .ready && store.account?.id == third.id)
+		precondition(store.allAccountsView.accountIDs == [third.id])
+		credentials.delete(accountId: third.id)
+		_ = try core.checkSavedCredential(accountId: third.id)
+		store.handle(.authenticationRequired(accountId: third.id))
+		precondition(store.phase == .signedOut && store.reauthenticationAccount?.id == third.id)
+		precondition(store.accountList.count == 3 && store.messages.isEmpty)
+		print("Verified background and active account locks, cached reader dismissal, sender filtering, and independent account fallback.")
 	}
 }

@@ -11,6 +11,11 @@ struct ComposerFormats: Equatable {
 @MainActor
 @Observable
 final class ComposerController {
+	struct Snapshot {
+		let html: String
+		let edited: Bool
+	}
+
 	private(set) var formats = ComposerFormats()
 	/// Set when ⌘K is pressed in the editor; the toolbar opens its link field and clears it.
 	var linkRequested = false
@@ -53,6 +58,19 @@ final class ComposerController {
 			case .success(let html): completion(html as? String)
 			case .failure: completion(nil)
 			}
+		}
+	}
+
+	/// Read the editor before closing, including input that has not reached SwiftUI yet.
+	func snapshot(_ completion: @escaping (Snapshot?) -> Void) {
+		guard let webView else { completion(nil); return }
+		webView.evaluateJavaScript("__mf.snapshot()", in: nil, in: .defaultClient) { result in
+			guard case .success(let value) = result, let fields = value as? [String: Any],
+				  let html = fields["html"] as? String, let edited = fields["edited"] as? Bool else {
+				completion(nil)
+				return
+			}
+			completion(Snapshot(html: html, edited: edited))
 		}
 	}
 
@@ -226,7 +244,9 @@ struct ComposerEditor: NSViewRepresentable {
 		const ed = document.getElementById("ed");
 		if (!ed) return;
 		const post = (name, body) => window.webkit.messageHandlers.composer.postMessage({ name, body });
-		const html = () => (ed.innerText.trim() === "" && !ed.querySelector("img")) ? "" : ed.innerHTML;
+		const baseline = ed.cloneNode(true);
+		const content = node => (node.innerText.trim() === "" && !node.querySelector("img")) ? "" : node.innerHTML;
+		const html = () => content(ed);
 		const history = () => {
 			const can = c => { try { return document.queryCommandEnabled(c); } catch (e) { return false; } };
 			post("history", { undo: can("undo"), redo: can("redo") });
@@ -266,6 +286,7 @@ struct ComposerEditor: NSViewRepresentable {
 			if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); saved = getSelection().rangeCount ? getSelection().getRangeAt(0).cloneRange() : null; post("link", ""); }
 		});
 		window.__mf = {
+			snapshot() { return { html: html(), edited: html() !== content(baseline) }; },
 			run(cmd) { ed.focus(); document.execCommand(cmd, false, null); emit(); state(); },
 			quote() {
 				ed.focus();
@@ -283,9 +304,13 @@ struct ComposerEditor: NSViewRepresentable {
 				post("height", height());
 			},
 			signature(markup) {
-				const block = [...ed.children].reverse().find(e => e.hasAttribute("data-mailflare-signature") || e.classList.contains("mailflare-signature"));
-				if (block) { block.insertAdjacentHTML("afterend", markup); block.remove(); }
-				else if (markup) ed.insertAdjacentHTML("beforeend", markup);
+				const apply = container => {
+					const block = [...container.children].reverse().find(e => e.hasAttribute("data-mailflare-signature") || e.classList.contains("mailflare-signature"));
+					if (block) { block.insertAdjacentHTML("afterend", markup); block.remove(); }
+					else if (markup) container.insertAdjacentHTML("beforeend", markup);
+				};
+				apply(ed);
+				apply(baseline);
 				emit(); return html();
 			},
 			replaceAll(markup) {

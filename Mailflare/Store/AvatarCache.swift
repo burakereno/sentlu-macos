@@ -4,6 +4,64 @@ import SwiftUI
 import MailflareCore
 import Observation
 
+/// All message rows share this lookup, including rows from different accounts with the same folder IDs.
+struct MessageAvatarDirectory {
+	struct Badge {
+		let key: String
+		let name: String
+		let address: String
+	}
+
+	private var accounts: [String: Badge] = [:]
+	private var folders: [String: [String: Badge]] = [:]
+	private var senderKeys: [String: Set<String>] = [:]
+
+	@MainActor
+	mutating func add(_ account: Account, name: String, boxes: [Mailbox], identities: [Identity]) {
+		accounts[account.id] = Badge(key: AvatarCache.key(account: account.id), name: name, address: account.email)
+		guard !account.serverUrl.hasPrefix("imap://") else { return }
+		var roots: [String: Badge] = [:]
+		for inbox in MailStore.addressMailboxes(in: boxes) {
+			let badge = Badge(key: AvatarCache.key(account: account.id, mailbox: inbox.id), name: inbox.inboxLabel, address: inbox.inboxEmail)
+			roots[inbox.id] = badge
+			registerSender(inbox.inboxEmail, key: badge.key)
+		}
+		guard !roots.isEmpty else { return }
+		var badges = roots
+		for box in boxes {
+			if let parent = box.parentId, let badge = roots[parent] { badges[box.id] = badge }
+		}
+		folders[account.id] = badges
+
+		// Workspace gives each sending alias an identity of the form mailboxID~address.
+		for identity in identities {
+			guard let separator = identity.id.firstIndex(of: "~"),
+				  let root = roots[String(identity.id[..<separator])] else { continue }
+			registerSender(identity.email, key: root.key)
+		}
+	}
+
+	private mutating func registerSender(_ email: String, key: String) {
+		let address = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		guard address.contains("@") else { return }
+		senderKeys[address, default: []].insert(key)
+	}
+
+	func senderKey(for email: String) -> String? {
+		let address = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		guard let matches = senderKeys[address], matches.count == 1 else { return nil }
+		return matches.first
+	}
+
+	func destination(account: String, folder: String) -> Badge? {
+		folders[account]?[folder] ?? accounts[account]
+	}
+}
+
+extension EnvironmentValues {
+	@Entry var messageAvatars = MessageAvatarDirectory()
+}
+
 /// Profile pictures for accounts and inboxes: the Mailflare server's own picture when it has one,
 /// Gravatar for other servers. Cached on disk so they show at launch; a 404 keeps the initials.
 @MainActor

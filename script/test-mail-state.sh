@@ -6,6 +6,9 @@ trap 'rm -rf "$scratch"' EXIT
 xcrun swiftc -parse-as-library Mailflare/Support/MailOrigin.swift Mailflare/Support/MailRealtime.swift \
     script/tests/mail_realtime.swift -o "$scratch/mail-realtime"
 "$scratch/mail-realtime"
+xcrun swiftc -parse-as-library Mailflare/Support/MailOrigin.swift Mailflare/Store/MessageBrandCache.swift \
+    script/tests/message_brands.swift -o "$scratch/message-brands"
+"$scratch/message-brands"
 xcrun swiftc -parse-as-library Mailflare/Views/MessageSwipeReader.swift \
     script/tests/mail_swipe.swift -o "$scratch/mail-swipe"
 "$scratch/mail-swipe"

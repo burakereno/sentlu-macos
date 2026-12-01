@@ -198,7 +198,7 @@ struct AIMailTools {
 		case "draft_email": return try await draftEmail(args)
 		case "draft_reply": return try await draftReply(args)
 		case "edit_draft": return try await editDraft(args)
-		case "review_draft_send": return try reviewDraft(try string(args, "draftId"))
+		case "review_draft_send": return try await reviewDraft(try string(args, "draftId"))
 		case "discard_draft": return try discardDraft(try string(args, "draftId"))
 		case "mark_email_read": return try markRead(args)
 		case "read_file": return try readFile(args)
@@ -408,8 +408,8 @@ struct AIMailTools {
 		return ["draftId": id, "note": "Draft updated. It has not been sent."]
 	}
 
-	private func reviewDraft(_ id: String) throws -> [String: Any] {
-		store.editDraft(id)
+	private func reviewDraft(_ id: String) async throws -> [String: Any] {
+		try await store.reviewDraft(id, accountID: accountID)
 		return ["note": "The draft is open in the composer. The user must review it and press Send; it has not been sent."]
 	}
 

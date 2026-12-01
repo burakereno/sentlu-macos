@@ -2,13 +2,31 @@ import AppKit
 import Foundation
 import Network
 
-/// A socket carries invalidation hints only. The authenticated JMAP delta is the source of truth.
+/// Live connections carry hints. The normal account sync applies changes to the cache.
 @MainActor
 final class MailRealtime {
 	struct Account: Equatable {
+		enum Transport: Equatable { case workspace(URL), gmail }
 		let id: String
 		let email: String
-		let origin: URL
+		let transport: Transport
+
+		init?(id: String, email: String, serverURL: String) {
+			self.id = id
+			self.email = email
+			if let origin = MailOrigin.server(serverURL) {
+				transport = .workspace(origin)
+			} else if serverURL.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("imap://imap.gmail.com") == .orderedSame {
+				transport = .gmail
+			} else {
+				return nil
+			}
+		}
+
+		var loopback: Bool {
+			guard case .workspace(let origin) = transport else { return false }
+			return MailOrigin.isLoopback(origin.host)
+		}
 	}
 
 	private struct Watch {
@@ -24,10 +42,16 @@ final class MailRealtime {
 	private var lastInterface: [String]?
 	private var wakeObservers: [NSObjectProtocol] = []
 	private let secret: (String) -> String?
+	private let listenToGmail: (String, (Event) -> Void) async throws -> TimeInterval?
 	private let eventReceived: (String, Event) -> Void
 
-	init(secret: @escaping (String) -> String?, eventReceived: @escaping (String, Event) -> Void) {
+	init(
+		secret: @escaping (String) -> String?,
+		listenToGmail: @escaping (String, (Event) -> Void) async throws -> TimeInterval?,
+		eventReceived: @escaping (String, Event) -> Void
+	) {
 		self.secret = secret
+		self.listenToGmail = listenToGmail
 		self.eventReceived = eventReceived
 	}
 
@@ -49,18 +73,23 @@ final class MailRealtime {
 	}
 
 	func canReach(_ id: String) -> Bool {
-		!sleeping && (reachable || MailOrigin.isLoopback(accounts[id]?.origin.host))
+		!sleeping && (reachable || accounts[id]?.loopback == true)
+	}
+
+	func safetyInterval(for id: String) -> TimeInterval {
+		// A network can silently drop an IMAP session without closing the socket.
+		accounts[id]?.transport == .gmail ? 5 * 60 : 30 * 60
 	}
 
 	private func connectMissing() {
 		for (id, account) in accounts where watches[id] == nil && canReach(id) {
 			let token = UUID()
-			let task = Task { [weak self, secret] in
-				await Self.watch(account, secret: { secret(id) }, event: { [weak self] event in
+			let task = Task { [weak self, secret, listenToGmail] in
+				await Self.watch(account, secret: { secret(id) }, listenToGmail: listenToGmail, event: { [weak self] event in
 					guard let self, self.watches[id]?.token == token else { return }
 					switch event {
 					case .opened: self.connected.insert(id)
-					case .changed: break
+					case .changed, .authorizationRejected: break
 					case .closed: self.connected.remove(id)
 					}
 					self.eventReceived(id, event)
@@ -118,8 +147,11 @@ final class MailRealtime {
 		for watch in watches.values { watch.task.cancel() }
 	}
 
-	enum Event { case opened, changed, closed }
-	private struct Failure: Error { let retryAfter: TimeInterval? }
+	enum Event: Equatable { case opened, changed, closed, authorizationRejected }
+	private struct Failure: Error {
+		let retryAfter: TimeInterval?
+		var authorizationRejected = false
+	}
 	private struct Discovery: Decodable { let sentluRealtimeUrl: String? }
 
 	static func endpoint(_ value: String, relativeTo origin: URL) -> URL? {
@@ -153,8 +185,8 @@ final class MailRealtime {
 		return format.date(from: value).map { max(0, $0.timeIntervalSinceNow) }
 	}
 
-	static func discover(_ account: Account, authorization: String, session: URLSession = MailOrigin.session) async throws -> URL? {
-		let url = account.origin.appendingPathComponent(".well-known/jmap")
+	static func discover(_ origin: URL, authorization: String, session: URLSession = MailOrigin.session) async throws -> URL? {
+		let url = origin.appendingPathComponent(".well-known/jmap")
 		var request = URLRequest(url: url)
 		request.timeoutInterval = 20
 		request.setValue(authorization, forHTTPHeaderField: "Authorization")
@@ -162,30 +194,44 @@ final class MailRealtime {
 		let (data, response) = try await session.data(for: request)
 		let http = response as? HTTPURLResponse
 		if http?.statusCode == 404 { return nil }
+		if http?.statusCode == 401 || http?.statusCode == 403 {
+			throw Failure(retryAfter: 300, authorizationRejected: true)
+		}
 		guard http?.statusCode == 200 else { throw Failure(retryAfter: retryAfter(http)) }
 		guard let info = try? JSONDecoder().decode(Discovery.self, from: data), let value = info.sentluRealtimeUrl else { return nil }
 		return endpoint(value, relativeTo: url)
 	}
 
-	private static func watch(_ account: Account, secret: () -> String?, event: (Event) -> Void) async {
+	private static func watch(
+		_ account: Account, secret: () -> String?,
+		listenToGmail: (String, (Event) -> Void) async throws -> TimeInterval?, event: @escaping (Event) -> Void
+	) async {
 		var url: URL?
 		var delay: TimeInterval = 2
 		while !Task.isCancelled {
 			var suggested: TimeInterval?
 			do {
-				guard let key = secret() else { throw Failure(retryAfter: 300) }
-				let auth = "Basic " + Data("\(account.email):\(key)".utf8).base64EncodedString()
-				if url == nil { url = try await discover(account, authorization: auth) }
-				guard let endpoint = url else {
-					// Recheck occasionally in case an older server gains live updates.
-					try await Task.sleep(for: .seconds(6 * 60 * 60))
-					continue
+				var started: Date?
+				defer { if let started, Date().timeIntervalSince(started) > 60 { delay = 2 } }
+				switch account.transport {
+				case .gmail:
+					started = Date()
+					suggested = try await listenToGmail(account.id, event)
+				case .workspace(let origin):
+					guard let key = secret() else { throw Failure(retryAfter: 300) }
+					let auth = "Basic " + Data("\(account.email):\(key)".utf8).base64EncodedString()
+					if url == nil { url = try await discover(origin, authorization: auth) }
+					guard let endpoint = url else {
+						// Recheck occasionally in case an older server gains live updates.
+						try await Task.sleep(for: .seconds(6 * 60 * 60))
+						continue
+					}
+					started = Date()
+					try await listen(endpoint, authorization: auth, event: event)
 				}
-				let started = Date()
-				defer { if Date().timeIntervalSince(started) > 60 { delay = 2 } }
-				try await listen(endpoint, authorization: auth, event: event)
 			} catch let failure as Failure {
 				suggested = failure.retryAfter
+				if failure.authorizationRejected { event(.authorizationRejected) }
 				if suggested != nil { url = nil }
 			} catch {}
 			event(.closed)

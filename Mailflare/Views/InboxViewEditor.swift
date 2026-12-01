@@ -23,7 +23,7 @@ struct InboxViewEditor: View {
 	}
 
 	private var choices: [Choice] {
-		store.accountList.map { account in
+		store.displayedAccounts.map { account in
 			let inboxes = store.inboxAddresses(of: account.id)
 			return Choice(account: account, inboxes: inboxes.count > 1 ? inboxes : [])
 		}

@@ -3,8 +3,8 @@ import MailflareCore
 import SQLite3
 @testable import Sentlu
 
-private final class EmptyCredentials: CredentialStore, @unchecked Sendable {
-	func load(accountId: String) -> String? { nil }
+private final class FixtureCredentials: CredentialStore, @unchecked Sendable {
+	func load(accountId: String) -> String? { "local-fixture" }
 	func save(accountId: String, secret: String) -> Bool { false }
 	func delete(accountId: String) {}
 }
@@ -16,7 +16,7 @@ enum MailUndoTests {
 			  let directory = ProcessInfo.processInfo.environment["SENTLU_DATA_DIR"] else { fatalError("Expected an isolated mail store") }
 		_ = NSApplication.shared
 		UserDefaults.standard.set(-1, forKey: ReadingSettings.markReadDelayKey)
-		let store = MailStore(credentials: EmptyCredentials())
+		let store = MailStore(credentials: FixtureCredentials())
 		let manager = UndoManager()
 		manager.groupsByEvent = false
 		func action(_ work: () -> Void) {

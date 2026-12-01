@@ -2,6 +2,10 @@ import Foundation
 import MailflareCore
 import Security
 
+extension CredentialStore {
+	func read(accountId: String) throws -> String? { load(accountId: accountId) }
+}
+
 /// Account secrets (app passwords or device keys) live in the Keychain, keyed by the core's
 /// account id. The core asks for them per request and never writes them to its database.
 final class KeychainCredentialStore: CredentialStore {
@@ -18,12 +22,20 @@ final class KeychainCredentialStore: CredentialStore {
 	}
 
 	func load(accountId: String) -> String? {
+		try? read(accountId: accountId)
+	}
+
+	func read(accountId: String) throws -> String? {
 		var request = query(accountId)
 		request[kSecReturnData as String] = true
 		request[kSecMatchLimit as String] = kSecMatchLimitOne
 		var item: CFTypeRef?
-		guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-		return String(data: data, encoding: .utf8)
+		let status = SecItemCopyMatching(request as CFDictionary, &item)
+		if status == errSecItemNotFound { return nil }
+		guard status == errSecSuccess, let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+			throw CoreError.Storage(message: "Sentlu couldn’t read the saved password from your keychain.")
+		}
+		return value
 	}
 
 	func save(accountId: String, secret: String) -> Bool {

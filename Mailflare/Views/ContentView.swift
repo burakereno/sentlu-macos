@@ -13,7 +13,16 @@ struct RootView: View {
 			case .signedOut:
 				ZStack {
 					AppTheme.background
-					SignInView(isPopup: false)
+					if !store.unavailableKeychains.isEmpty && store.reauthenticationAccount == nil {
+						VStack(spacing: 14) {
+							Image(systemName: "lock").font(.title)
+							Text("Unlock your keychain to open your mail.")
+							Button("Try Again") { store.retryKeychainAccess() }
+						}
+					} else {
+						SignInView(isPopup: false)
+							.id(store.reauthenticationAccount?.id)
+					}
 				}
 				.ignoresSafeArea()
 			case .connecting: AppTheme.background
@@ -24,11 +33,16 @@ struct RootView: View {
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.willBecomeActiveNotification)) { _ in
 			store.backgroundNotificationLaunch = false
 		}
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+			store.retryKeychainAccess(onActivation: true)
+		}
 		.background(MovableByBackground(isOn: store.phase == .signedOut))
 		.onAppear {
 			store.presentNotificationWindow = { [openWindow] in
 				NSApp.activate(ignoringOtherApps: true)
-				if let window = NSApp.windows.first(where: { $0.canBecomeMain && $0.sheetParent == nil && !($0 is NSPanel) }) {
+				if let window = NSApp.windows.first(where: {
+					$0.canBecomeMain && $0.sheetParent == nil && !($0 is NSPanel) && $0.identifier != ComposeWindow.identifier
+				}) {
 					if window.isMiniaturized { window.deminiaturize(nil) }
 					window.makeKeyAndOrderFront(nil)
 				} else {
@@ -180,8 +194,9 @@ struct ContentView: View {
 		}
 		.toolbarBackground(.hidden, for: .windowToolbar)
 		.overlay { if let session = store.imageEditor { ImageEditorView(session: session) { store.imageEditor = nil }.id(session.id).transition(.opacity) } }
-		.sheet(item: $store.compose) { draft in ComposeView(draft: draft) }
-		.sheet(isPresented: $store.showAddAccount) { SignInView(isPopup: true) }
+		.sheet(isPresented: $store.showAddAccount, onDismiss: { store.reauthenticationAccount = nil }) {
+			SignInView(isPopup: true).id(store.reauthenticationAccount?.id)
+		}
 		.sheet(item: $store.original) { message in OriginalMessageView(message: message) }
 	.sheet(item: $store.inboxViewEditor) { view in
 		InboxViewEditor(view: view, isNew: !store.inboxViews.contains { $0.id == view.id })
@@ -358,6 +373,7 @@ struct ContentView: View {
 			}
 		}
 		.environment(\.colorScheme, columnScheme ?? colorScheme)
+		.environment(\.messageAvatars, store.settingsPage == nil ? store.messageAvatarDirectory : MessageAvatarDirectory())
 		.background(store.settingsPage == nil ? AppTheme.mailBackground : AppTheme.background)
 		// One loader bar along the top of the card: syncing, or a message body loading.
 		.overlay(alignment: .top) {

@@ -26,11 +26,14 @@ enum MailOrigin {
 			&& second.host != nil && second.user == nil && second.password == nil && port(first) == port(second)
 	}
 
-	static let session: URLSession = {
+	static let session = makeSession()
+
+	static func makeSession(resourceTimeout: TimeInterval? = nil) -> URLSession {
 		let configuration = URLSessionConfiguration.ephemeral
 		configuration.httpShouldSetCookies = false
+		if let resourceTimeout { configuration.timeoutIntervalForResource = resourceTimeout }
 		return URLSession(configuration: configuration, delegate: Redirects(), delegateQueue: nil)
-	}()
+	}
 
 	private final class Redirects: NSObject, URLSessionTaskDelegate {
 		func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

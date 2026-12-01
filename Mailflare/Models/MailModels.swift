@@ -89,6 +89,12 @@ struct ComposeDraft: Identifiable, Codable, Equatable {
 	var senderAccountIDs: [String]?
 	/// The delivery account, when a sender has been picked. The local draft stays on its original shelf.
 	var senderAccountID: String?
+
+	func hasEditedHeaders(since original: Self) -> Bool {
+		to != original.to || cc != original.cc || bcc != original.bcc || subject != original.subject
+			|| identityID != original.identityID || senderAccountID != original.senderAccountID
+			|| attachments != original.attachments
+	}
 }
 
 extension OutgoingAttachment: @retroactive Codable {

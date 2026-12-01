@@ -177,7 +177,8 @@ private struct MessageDetail: View {
 		return HStack(alignment: .top, spacing: 10) {
 			// Opens the sender's profile: picture, name and description.
 			Button { editingContact = true } label: {
-				SenderAvatar(email: message.fromEmail, name: message.senderDisplay, size: 36)
+				SenderAvatar(email: message.fromEmail, name: message.senderDisplay, size: 36, usesProjectLogo: true,
+							 brandLookup: store.messageBrandLookup(for: message, role: store.role(of: message)))
 			}
 			.buttonStyle(.plain).help("Edit contact")
 			.popover(isPresented: $editingContact, arrowEdge: .bottom) { ContactEditor(contact: message.sender) }

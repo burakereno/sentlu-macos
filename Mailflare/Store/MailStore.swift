@@ -21,6 +21,51 @@ final class MailStore {
 	/// main window nor the sign-in window flashes up first.
 	var phase: Phase = .connecting
 	var accountList: [Account] = []
+	private(set) var lockedAccounts: Set<String> = []
+	private(set) var unavailableKeychains: Set<String> = []
+	@ObservationIgnored private var lastKeychainFailure: ContinuousClock.Instant?
+	var reauthenticationAccount: Account?
+	var availableAccounts: [Account] { accountList.filter { !lockedAccounts.contains($0.id) } }
+
+	func requestSignIn(for account: Account) {
+		if unavailableKeychains.contains(account.id) {
+			retryKeychainAccess()
+			return
+		}
+		reauthenticationAccount = account
+		banner = nil
+		showAddAccount = phase == .ready
+	}
+
+	func reauthenticationConfiguration(for account: Account) -> MailServerConfig? {
+		try? core?.storedImapConfiguration(accountId: account.id)
+	}
+	private static let accountOrderKey = "accountDisplayOrder"
+	private var accountDisplayOrder = UserDefaults.standard.stringArray(forKey: MailStore.accountOrderKey) ?? [] {
+		didSet { UserDefaults.standard.set(accountDisplayOrder, forKey: Self.accountOrderKey) }
+	}
+	var displayedAccounts: [Account] { inAccountDisplayOrder(accountList, by: \.id) }
+
+	/// Keep the order used for sending and account restoration independent of the lists on screen.
+	func inAccountDisplayOrder<Item>(_ items: [Item], by accountID: KeyPath<Item, String>) -> [Item] {
+		guard !accountDisplayOrder.isEmpty else { return items }
+		let rank = Dictionary(accountDisplayOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+		return items.sorted { (rank[$0[keyPath: accountID]] ?? Int.max) < (rank[$1[keyPath: accountID]] ?? Int.max) }
+	}
+
+	@discardableResult
+	func moveAccount(_ id: String, relativeTo target: String, before: Bool) -> Bool {
+		guard id != target else { return false }
+		let current = displayedAccounts.map(\.id)
+		guard current.contains(id) else { return false }
+		var order = current.filter { $0 != id }
+		guard let destination = order.firstIndex(of: target) else { return false }
+		order.insert(id, at: before ? destination : destination + 1)
+		guard order != current else { return false }
+		accountDisplayOrder = order
+		return true
+	}
+
 	/// Set while the sign-in popup is up over the main window (adding another account).
 	var showAddAccount = false
 	/// The Settings page in view; nil shows the mailbox. Settings replace the list and reader.
@@ -88,6 +133,7 @@ final class MailStore {
 	let contacts = ContactProfiles()
 	/// The rewrite prompts offered in the reply box: built in, and the user's own.
 	let aiPrompts = AIPromptLibrary()
+	@ObservationIgnored private let messageBrands = MessageBrandCache()
 	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-avatars", isDirectory: true))
 
 	var sidebar: SidebarItem = .allInboxes
@@ -103,7 +149,19 @@ final class MailStore {
 	/// the toolbar's colors button flips it for that sender.
 	var adaptColors = MessageAppearance.adaptByDefault
 	var unreadOnly = false
-	var compose: ComposeDraft?
+	var compose: ComposeDraft? {
+		didSet {
+			if oldValue?.id != compose?.id {
+				failedComposerID = nil
+				updateComposeWindow(compose)
+			}
+		}
+	}
+	@ObservationIgnored var updateComposeWindow: (ComposeDraft?) -> Void = { _ in }
+	@ObservationIgnored var focusComposeWindow: () -> Void = {}
+	private var heldDrafts: [ComposeDraft] = []
+	private(set) var composerWrite: Task<Bool, Never>?
+	private(set) var failedComposerID: UUID?
 	/// The image open in the full-window editor.
 	var imageEditor: ImageEditSession?
 
@@ -138,7 +196,10 @@ final class MailStore {
 	@ObservationIgnored private var folderSupportCache: [String: FolderSupport] = [:]
 	var activeView: InboxView? {
 		guard let id = activeViewID else { return nil }
-		return id == Self.allAccountsID ? allAccountsView : inboxViews.first { $0.id == id }
+		if id == Self.allAccountsID { return allAccountsView }
+		guard var view = inboxViews.first(where: { $0.id == id }) else { return nil }
+		view.members.removeAll { lockedAccounts.contains($0.accountID) }
+		return view
 	}
 
 	/// A sidebar group's inbox kept apart from the dropdown's scope: the list narrows to it while the
@@ -174,7 +235,8 @@ final class MailStore {
 			}
 		}
 		if let view = activeView {
-			return view.accountIDs.compactMap { id in accountList.first { $0.id == id } }.flatMap { account -> [SidebarGroup] in
+			let accounts = inAccountDisplayOrder(view.accountIDs, by: \.self)
+			return accounts.compactMap { id in accountList.first { $0.id == id } }.flatMap { account -> [SidebarGroup] in
 				let members = view.members.filter { $0.accountID == account.id }
 				return groups(of: account, wanted: members.contains { $0.inboxID == nil } ? nil : Set(members.compactMap(\.inboxID)))
 			}
@@ -235,8 +297,9 @@ final class MailStore {
 	static let allAccountsID = "all-accounts"
 	static let allAccountsTitle = "All Accounts"
 	var allAccountsView: InboxView {
-		let included = accountList.filter { unifiedIncludes($0.id) }
-		let name = included.count == accountList.count ? Self.allAccountsTitle : "Selected Accounts"
+		let available = availableAccounts
+		let included = available.filter { unifiedIncludes($0.id) }
+		let name = included.count == available.count ? Self.allAccountsTitle : "Selected Accounts"
 		return InboxView(id: Self.allAccountsID, name: name, members: included.map { .init(accountID: $0.id, inboxID: nil) })
 	}
 
@@ -308,6 +371,10 @@ final class MailStore {
 	@ObservationIgnored private var pollTask: Task<Void, Never>?
 	@ObservationIgnored private lazy var realtime = MailRealtime(
 		secret: { [weak self] in self?.credentials.load(accountId: $0) },
+		listenToGmail: { [weak self] id, event in
+			guard let core = self?.core else { return 300 }
+			return try await GmailInboxListener.listen(core, accountID: id, event: event)
+		},
 		eventReceived: { [weak self] id, event in
 			guard let self else { return }
 			switch event {
@@ -315,6 +382,9 @@ final class MailStore {
 				self.retryDate.removeValue(forKey: id)
 				self.requestLiveSync(id)
 			case .changed: self.requestLiveSync(id)
+			case .authorizationRejected:
+				self.retryDate.removeValue(forKey: id)
+				self.requestLiveSync(id)
 			case .closed: break
 			}
 		}
@@ -364,27 +434,65 @@ final class MailStore {
 
 	private func restoreAccounts() async {
 		guard let core else { phase = .signedOut; return }
+		accountList = (try? core.accounts()) ?? []
+		for account in accountList {
+			checkCredential(account.id, core: core)
+		}
+		notifier.clearNotifications(accounts: lockedAccounts)
 		#if DEBUG
 		// Debug builds only: sign in from launch variables so screenshots need no typing.
 		let env = ProcessInfo.processInfo.environment
 		if let key = env["SENTLU_DEV_KEY"], let email = env["SENTLU_DEV_EMAIL"] {
 			phase = .connecting
-			do { activate(try await core.signIn(email: email, appPassword: key, serverUrl: env["SENTLU_DEV_SERVER"])) }
+			do { finishSignIn(try await core.signIn(email: email, appPassword: key, serverUrl: env["SENTLU_DEV_SERVER"])) }
 			catch { phase = .signedOut; banner = describe(error) }
 			return
 		}
 		#endif
-		let saved = (try? core.accounts()) ?? []
-		if let first = saved.first(where: { $0.id == UserDefaults.standard.string(forKey: Self.lastAccountKey) }) ?? saved.first {
-			if self.credentials.load(accountId: first.id) == nil {
-				// Cached mail stays on disk; signing in again replaces the key for the same account.
-				endSession("Your saved sign-in could not be read from the Keychain. Sign in again.")
-				return
-			}
-			activate(first)
-			return
+		restoreAvailableAccount()
+	}
+
+	private func checkCredential(_ id: String, core: MailCore) {
+		do {
+			let available = try core.checkSavedCredential(accountId: id)
+			unavailableKeychains.remove(id)
+			if available { lockedAccounts.remove(id) }
+			else { lockedAccounts.insert(id) }
+		} catch {
+			lastKeychainFailure = .now
+			unavailableKeychains.insert(id)
+			lockedAccounts.insert(id)
 		}
-		phase = .signedOut
+	}
+
+	private func restoreAvailableAccount() {
+		let lastID = UserDefaults.standard.string(forKey: Self.lastAccountKey)
+		if let next = availableAccounts.first(where: { $0.id == lastID }) ?? availableAccounts.first {
+			activate(next)
+		} else {
+			phase = .signedOut
+			reauthenticationAccount = accountList.first { !unavailableKeychains.contains($0.id) }
+		}
+	}
+
+	func retryKeychainAccess(onActivation: Bool = false) {
+		guard !unavailableKeychains.isEmpty, let core else { return }
+		// Dismissing a Keychain prompt itself reactivates Sentlu.
+		if onActivation, let lastKeychainFailure, lastKeychainFailure.duration(to: .now) < .seconds(5) { return }
+		let pending = unavailableKeychains
+		for id in pending { checkCredential(id, core: core) }
+		let recovered = pending.subtracting(lockedAccounts)
+		if phase == .signedOut {
+			restoreAvailableAccount()
+		} else if phase == .ready, !recovered.isEmpty {
+			for id in recovered {
+				checkNewMail(accountID: id)
+				refreshOutbox(account: id)
+				requestLiveSync(id)
+			}
+			configureRealtime()
+			reload()
+		}
 	}
 
 	/// Tries the account password first (device key + MFA), then falls back to an app password.
@@ -397,7 +505,7 @@ final class MailStore {
 		do {
 			switch try await core.signInWithPassword(email: email, password: password, serverUrl: url, deviceName: deviceName) {
 			case .signedIn(let account):
-				activate(account)
+				finishSignIn(account)
 				return .signedIn
 			case .mfaRequired(let challenge, let serverURL):
 				return .needsCode(challenge: challenge, serverURL: serverURL)
@@ -413,7 +521,7 @@ final class MailStore {
 				throw CoreError.Network(message: "Could not connect to \(server.trimmingCharacters(in: .whitespaces)). Check the address and your connection.")
 			case .Auth, .Discovery:
 				do {
-					activate(try await core.signIn(email: email, appPassword: password, serverUrl: url))
+					finishSignIn(try await core.signIn(email: email, appPassword: password, serverUrl: url))
 					return .signedIn
 				} catch let second as CoreError {
 					if case .Auth = second { throw CoreError.Auth(message: "Invalid credentials. Use your account password or an app password.") }
@@ -427,7 +535,7 @@ final class MailStore {
 	/// IMAP accounts: the core checks the login on the incoming and outgoing servers, then stores it.
 	func signInIMAP(email: String, password: String, config: MailServerConfig) async throws {
 		guard let core else { throw CoreError.Storage(message: "The mail database is not available.") }
-		activate(try await core.signInImap(email: email.trimmingCharacters(in: .whitespaces), password: password, config: config))
+		finishSignIn(try await core.signInImap(email: email.trimmingCharacters(in: .whitespaces), password: password, config: config))
 	}
 
 	/// Browser sign-in (OAuth2 + PKCE). Returns false when the person closed the sign-in window.
@@ -443,14 +551,40 @@ final class MailStore {
 		} catch is WebAuthenticator.Cancelled {
 			return false
 		}
-		activate(try await core.signInOauth(
+		finishSignIn(try await core.signInOauth(
 			email: email, client: client, authorization: authorization, redirectUrl: callback.absoluteString, config: config))
 		return true
 	}
 
 	func completeMFA(email: String, challenge: String, code: String, serverURL: String, deviceName: String) async throws {
 		guard let core else { return }
-		activate(try await core.completeMfa(email: email, challengeToken: challenge, code: code, serverUrl: serverURL, deviceName: deviceName))
+		finishSignIn(try await core.completeMfa(email: email, challengeToken: challenge, code: code, serverUrl: serverURL, deviceName: deviceName))
+	}
+
+	private func finishSignIn(_ signedIn: Account) {
+		messageBrands.forget(account: signedIn.id)
+		unavailableKeychains.remove(signedIn.id)
+		let wasLocked = lockedAccounts.remove(signedIn.id) != nil
+		pollBackoff.removeValue(forKey: signedIn.id)
+		retryDate.removeValue(forKey: signedIn.id)
+		reauthenticationAccount = nil
+		if wasLocked, phase == .ready, let core, account?.id != signedIn.id {
+			let saved = (try? core.accounts()) ?? accountList
+			accountList = saved
+			showAddAccount = false
+			mailboxCache.removeValue(forKey: signedIn.id)
+			identityCache.removeValue(forKey: signedIn.id)
+			checkNewMail(accountID: signedIn.id)
+			refreshOutbox(account: signedIn.id)
+			if signedIn.serverUrl.hasPrefix("imap://"), (try? core.hasReplayableActions(accountId: signedIn.id)) == true {
+				core.flushActions(accountId: signedIn.id)
+			}
+			configureRealtime()
+			reload()
+			requestLiveSync(signedIn.id)
+		} else {
+			activate(signedIn)
+		}
 	}
 
 	// MARK: Folders and labels
@@ -593,9 +727,9 @@ final class MailStore {
 	}
 
 	private func activate(_ account: Account) {
+		guard !lockedAccounts.contains(account.id) else { requestSignIn(for: account); return }
 		if let previous = self.account, previous.id != account.id {
-			guard rememberDraft(for: previous.id) else { return }
-			reloadScratch()
+			reloadScratch(keepComposer: true)
 		}
 		self.account = account
 		accountList = (try? core?.accounts()) ?? [account]
@@ -618,7 +752,7 @@ final class MailStore {
 		refreshMailboxes()
 		reload()
 		// Record what each inbox holds now, so only mail arriving after this is announced.
-		for a in accountList { checkNewMail(accountID: a.id); refreshOutbox(account: a.id) }
+		for a in availableAccounts { checkNewMail(accountID: a.id); refreshOutbox(account: a.id) }
 		sync()
 		startPolling()
 		// Nothing below is needed to show the inbox, so it waits for the first frame.
@@ -627,7 +761,7 @@ final class MailStore {
 			guard let self, self.phase == .ready else { return }
 			WebViewWarmup.run()
 			self.refreshLicenses()
-			for a in self.accountList { self.loadAvatars(for: a); self.loadNames(for: a) }
+			for a in self.availableAccounts { self.loadAvatars(for: a); self.loadNames(for: a) }
 			await self.notifier.prepare()
 		}
 	}
@@ -638,28 +772,36 @@ final class MailStore {
 	}
 
 	@discardableResult
-	private func rememberDraft(for id: String) -> Bool {
-		guard let draft = compose else { return true }
-		return keepDraft(draft, owner: draft.accountID ?? id)
-	}
-
-	@discardableResult
 	private func keepDraft(_ draft: ComposeDraft, owner: String) -> Bool {
 		do {
 			guard let draftShelf else { throw CocoaError(.fileNoSuchFile) }
 			try draftShelf.save(draft, owner: owner)
+			heldDrafts.removeAll { $0.id == draft.id }
 			return true
 		} catch { banner = "Could not keep this draft: \(error.localizedDescription)"; return false }
+	}
+
+	/// A draft held after a failed disk write must reach storage before quitting.
+	func persistHeldDrafts() -> Bool {
+		for draft in heldDrafts {
+			guard let owner = draft.accountID, keepDraft(draft, owner: owner) else { return false }
+		}
+		return true
 	}
 
 	func discardComposer(_ draft: ComposeDraft) {
 		do {
 			try draftShelf?.remove(draft.id, owner: draft.accountID ?? accountID)
-			compose = nil
+			heldDrafts.removeAll { $0.id == draft.id }
+			closeComposer(draft.id)
 		} catch { banner = "Could not remove this draft: \(error.localizedDescription)" }
 	}
 
-	private func reloadScratch() {
+	func closeComposer(_ id: UUID) {
+		if compose?.id == id { compose = nil }
+	}
+
+	private func reloadScratch(keepComposer: Bool = false) {
 		notificationSelection = nil
 		markReadTask?.cancel(); detailTask?.cancel(); summaryTask?.cancel()
 		searchTask?.cancel(); serverSearchTask?.cancel(); olderTask?.cancel()
@@ -669,7 +811,8 @@ final class MailStore {
 		pendingRefresh = nil; isSearchingServer = false
 		dropCaches()
 		messages = []; mailboxes = []; identities = []; detail = nil; selectedID = nil
-		compose = nil; searchText = ""; scopeID = nil
+		if !keepComposer { compose = nil }
+		searchText = ""; scopeID = nil
 		chat.reset()
 		UserDefaults.standard.removeObject(forKey: "scopeInbox")
 	}
@@ -678,10 +821,16 @@ final class MailStore {
 	func signOut(_ target: Account) async {
 		guard let core, removingAccounts.insert(target.id).inserted else { return }
 		defer { removingAccounts.remove(target.id) }
+		let watchesGmail = MailRealtime.Account(id: target.id, email: target.email, serverURL: target.serverUrl)?.transport == .gmail
+		if watchesGmail { configureRealtime() }
 		if account?.id == target.id { chat.stop() }
 		do {
 			try await core.signOut(accountId: target.id)
 		} catch {
+			if watchesGmail {
+				removingAccounts.remove(target.id)
+				configureRealtime()
+			}
 			banner = "Could not remove \(target.email): \(describe(error))"
 			return
 		}
@@ -709,28 +858,36 @@ final class MailStore {
 		profiles.forget(target.id)
 		quickReplies.forget(account: target.id)
 		avatars.forget(account: target.id)
+		messageBrands.forget(account: target.id)
 		do { try draftShelf?.forget(target.id) } catch { cleanupNotice = "Could not remove the saved drafts for \(target.email): \(error.localizedDescription)" }
 		outboxes[target.id] = nil
+		heldDrafts.removeAll { $0.accountID == target.id || $0.senderAccountID == target.id }
 		pendingReplies = pendingReplies.filter { $0.value.reply.accountID != target.id }
 		sentReplies = sentReplies.filter { !$0.key.hasPrefix(target.id + "\n") }
 		for key in ["vips", "reminders", "brand"] { UserDefaults.standard.removeObject(forKey: "\(key).\(target.id)") }
 		accountList = (try? core.accounts()) ?? accountList.filter { $0.id != target.id }
+		unavailableKeychains.remove(target.id)
+		lockedAccounts.remove(target.id)
+		if accountDisplayOrder.contains(target.id) { accountDisplayOrder.removeAll { $0 == target.id } }
 		configureRealtime()
 		license.retain(accountIDs: accountList.map(\.id))
+		if let draft = compose, draft.accountID == target.id || composeAccount(for: draft) == target.id {
+			compose = nil
+		}
 		if account?.id == target.id {
 			account = nil
-			reloadScratch()
-			compose = nil; settingsPage = nil
+			reloadScratch(keepComposer: true)
+			settingsPage = nil
 			vips = []; reminders = [:]; brandName = "Sentlu"
-			if let next = accountList.first(where: { self.credentials.load(accountId: $0.id) != nil }) {
+			if let next = availableAccounts.first {
 				activate(next)
 			} else {
 				phase = .signedOut
+				reauthenticationAccount = accountList.first { lockedAccounts.contains($0.id) && !unavailableKeychains.contains($0.id) }
 				stopPolling()
 				notifier.setBadge(0)
 			}
 		}
-		if compose?.accountID == target.id { compose = nil }
 		if let selectedID, owner(of: selectedID).account == target.id { select(nil) }
 		if account != nil { refreshMailboxes(); reload() }
 		if let cleanupNotice { banner = cleanupNotice }
@@ -746,6 +903,23 @@ final class MailStore {
 	/// The account a listed message belongs to; nil for the account in view outside a view.
 	func accountID(of message: MessageSummary) -> String? { ViewMessageID.split(message.id).account }
 
+	func messageBrandLookup(for message: MessageSummary, role: String?) -> MessageBrandCache.Lookup? {
+		guard role != "drafts", role != "sent", role != "junk", role != "trash",
+			  !message.fromEmail.isEmpty else { return nil }
+		let source = owner(of: message.id)
+		guard !lockedAccounts.contains(source.account), !removingAccounts.contains(source.account),
+			  let account = accountList.first(where: { $0.id == source.account }) else { return nil }
+		return MessageBrandCache.Lookup(accountID: account.id, server: account.serverUrl, messageID: source.message)
+	}
+
+	func messageBrand(_ lookup: MessageBrandCache.Lookup) async -> NSImage? {
+		await messageBrands.load(lookup) {
+			guard !lockedAccounts.contains(lookup.accountID), !removingAccounts.contains(lookup.accountID),
+				  accountList.contains(where: { $0.id == lookup.accountID }) else { return nil }
+			return credentials.load(accountId: lookup.accountID)
+		}
+	}
+
 	private static func tagged(_ detail: MessageDetail, id: String) -> MessageDetail {
 		var copy = detail
 		copy.summary.id = id
@@ -755,6 +929,7 @@ final class MailStore {
 	@ObservationIgnored private var identityCache: [String: [Identity]] = [:]
 
 	func identities(forAccount id: String) -> [Identity] {
+		guard !lockedAccounts.contains(id) else { return [] }
 		if id == account?.id { return identities }
 		if let cached = identityCache[id] { return cached }
 		let loaded = (try? core?.identities(accountId: id)) ?? []
@@ -906,6 +1081,10 @@ final class MailStore {
 
 	/// Opens `item` in one account (all of its inboxes), switching to the account first when needed.
 	func openAccountItem(_ item: SidebarItem, accountID: String, inbox: Mailbox? = nil) {
+		guard !lockedAccounts.contains(accountID) else {
+			if let saved = accountList.first(where: { $0.id == accountID }) { requestSignIn(for: saved) }
+			return
+		}
 		settingsPage = nil
 		if accountID != account?.id, let target = accountList.first(where: { $0.id == accountID }) { switchAccount(target) }
 		setScope(inbox?.id)
@@ -934,7 +1113,7 @@ final class MailStore {
 	}
 
 	/// Unread inbox mail in every account.
-	var unreadAllAccounts: Int { accountList.filter { unifiedIncludes($0.id) }.reduce(0) { $0 + unreadCount(accountID: $1.id, inbox: nil) } }
+	var unreadAllAccounts: Int { availableAccounts.filter { unifiedIncludes($0.id) }.reduce(0) { $0 + unreadCount(accountID: $1.id, inbox: nil) } }
 
 	/// Unread inbox mail across the view's inboxes.
 	func unreadCount(of view: InboxView) -> Int {
@@ -957,7 +1136,7 @@ final class MailStore {
 	@ObservationIgnored private var mailChanges: [String: Int] = [:]
 
 	private func sync(accountID id: String, core: MailCore, quick: Bool) {
-		guard syncingAccounts.insert(id).inserted else { return }
+		guard !lockedAccounts.contains(id), syncingAccounts.insert(id).inserted else { return }
 		if quick { quietSyncs.insert(id) }
 		let before = mailChanges[id, default: 0]
 		Task {
@@ -974,20 +1153,21 @@ final class MailStore {
 				let unchanged = mailChanges[id, default: 0] == before
 				let delay = MailPoll.delay(previous: quick && unchanged ? pollBackoff[id]?.delay : nil, active: active, failed: false)
 				pollBackoff[id] = (delay, Date().addingTimeInterval(delay))
-				safetyCheck[id] = Date().addingTimeInterval(30 * 60)
+				safetyCheck[id] = Date().addingTimeInterval(realtime.safetyInterval(for: id))
 				retryDate.removeValue(forKey: id)
 				if account?.id == id { connectionNote = nil }
 			} catch {
 				guard !removingAccounts.contains(id), accountList.contains(where: { $0.id == id }) else { return }
+				if case CoreError.Auth = error {
+					lockAccount(id)
+					return
+				}
 				let delay = MailPoll.delay(previous: pollBackoff[id]?.delay, active: id == accountID && NSApp.isActive, failed: true)
 				let retry = Date().addingTimeInterval(delay)
 				pollBackoff[id] = (delay, retry)
 				retryDate[id] = retry
 				guard account?.id == id else { return }
 				switch error {
-				case CoreError.Auth:
-					// The server no longer accepts this device's key (revoked, or the password changed).
-					endSession("Your session has ended. Sign in again.")
 				case CoreError.Network:
 					connectionNote = "Can’t reach the server. Showing saved mail."
 				default:
@@ -997,29 +1177,81 @@ final class MailStore {
 		}
 	}
 
-	/// Back to the sign-in screen without discarding anything cached: signing in again to the
-	/// same account replaces its key and the saved mail is still there.
-	private func endSession(_ notice: String) {
-		stopPolling()
-		if let id = account?.id { rememberDraft(for: id) }
-		reloadScratch()
-		account = nil; vips = []; reminders = [:]
-		connectionNote = nil; isSyncing = false
-		phase = .signedOut
-		banner = notice
+	private func lockAccount(_ id: String) {
+		guard let saved = accountList.first(where: { $0.id == id }),
+			  !removingAccounts.contains(id), core?.accountRequiresSignIn(accountId: id) == true,
+			  lockedAccounts.insert(id).inserted else { return }
+		messageBrands.forget(account: id)
+		liveTimers.removeValue(forKey: id)?.cancel()
+		trailingLiveSync.remove(id)
+		outboxes[id] = nil
+		hideLockedContent(id)
+		notifier.clearNotifications(accounts: [id])
+		if account?.id == id {
+			isSyncing = false
+			if let next = availableAccounts.first {
+				let view = activeViewID
+				activate(next)
+				if let view {
+					activeViewID = view
+					reload()
+				}
+			} else {
+				stopPolling()
+				reloadScratch()
+				account = nil
+				connectionNote = nil
+				phase = .signedOut
+				reauthenticationAccount = saved
+			}
+		} else {
+			if focus?.accountID == id { focus = nil }
+			configureRealtime()
+			reload()
+		}
+		updateBadge()
+	}
+
+	private func hideLockedContent(_ id: String) {
+		let affectedSelection = selectedID.map { owner(of: $0).account == id } == true
+		if affectedSelection { select(nil) }
+		if let shown = original, owner(of: shown.id).account == id { original = nil }
+		if affectedSelection || account?.id == id { imageEditor = nil }
+		if let draft = compose, draft.accountID == id || composeAccount(for: draft) == id {
+			if !keepDraft(draft, owner: draft.accountID ?? id) {
+				var copy = draft
+				copy.accountID = draft.accountID ?? id
+				heldDrafts.removeAll { $0.id == draft.id }
+				heldDrafts.insert(copy, at: 0)
+			}
+			compose = nil
+		}
+		messages.removeAll { owner(of: $0.id).account == id }
+		multiSelection = multiSelection.filter { owner(of: $0).account != id }
+		serverSearchTask?.cancel()
+		isSearchingServer = false
+		serverHits = nil
+		toastTask?.cancel()
+		toast = nil
+		bodyPrefetch?.task.cancel()
+		bodyPrefetch = nil
+		chat.reset()
+		invalidateCaches()
 	}
 
 	private func configureRealtime() {
 		realtime.setAccounts(accountList.compactMap { account in
-			guard let origin = MailOrigin.server(account.serverUrl) else { return nil }
-			return MailRealtime.Account(id: account.id, email: account.email, origin: origin)
+			guard !lockedAccounts.contains(account.id),
+				  let live = MailRealtime.Account(id: account.id, email: account.email, serverURL: account.serverUrl),
+				  live.transport != .gmail || !removingAccounts.contains(account.id) else { return nil }
+			return live
 		})
 	}
 
 	/// A burst costs one delta lookup. A hint received during the lookup needs one more pass,
 	/// because the server may already have sampled its state before that hint was published.
 	private func requestLiveSync(_ id: String) {
-		guard phase == .ready, !removingAccounts.contains(id), accountList.contains(where: { $0.id == id }),
+		guard phase == .ready, !lockedAccounts.contains(id), !removingAccounts.contains(id), accountList.contains(where: { $0.id == id }),
 			  (retryDate[id] ?? .distantPast) <= Date() else { return }
 		if syncingAccounts.contains(id) { trailingLiveSync.insert(id); return }
 		guard liveTimers[id] == nil else { return }
@@ -1027,7 +1259,7 @@ final class MailStore {
 			do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
 			guard let self else { return }
 			self.liveTimers.removeValue(forKey: id)
-			guard self.phase == .ready, let core = self.core, !self.removingAccounts.contains(id),
+			guard self.phase == .ready, let core = self.core, !self.lockedAccounts.contains(id), !self.removingAccounts.contains(id),
 				  self.accountList.contains(where: { $0.id == id }) else { return }
 			if self.syncingAccounts.contains(id) { self.trailingLiveSync.insert(id); return }
 			self.sync(accountID: id, core: core, quick: true)
@@ -1059,9 +1291,9 @@ final class MailStore {
 	/// Refresh saved accounts in the background. A slow connection gets one request per account,
 	/// and a failed connection gets progressively more time before the next scheduled attempt.
 	private func pollAll() {
-		guard let core, let current = account?.id else { return }
+		guard let core, account != nil else { return }
 		let now = Date()
-		for saved in accountList {
+		for saved in availableAccounts {
 			let id = saved.id
 			// While subscribed, repair unannounced changes (e.g. a read flag on another device)
 			// occasionally. During disconnection use the normal adaptive polling schedule.
@@ -1069,13 +1301,12 @@ final class MailStore {
 				  (retryDate[id] ?? pollBackoff[id]?.until ?? .distantPast) <= now else { continue }
 			if realtime.connected.contains(id), retryDate[id] == nil, (safetyCheck[id] ?? .distantPast) > now,
 			   (try? core.hasReplayableActions(accountId: id)) == false { continue }
-			guard id == current || self.credentials.load(accountId: id) != nil else { continue }
 			sync(accountID: id, core: core, quick: true)
 		}
 	}
 
 	private func mailChanged(_ id: String, folders: Bool) {
-		guard accountList.contains(where: { $0.id == id }), !removingAccounts.contains(id) else { return }
+		guard !lockedAccounts.contains(id), accountList.contains(where: { $0.id == id }), !removingAccounts.contains(id) else { return }
 		if folders { identityCache.removeValue(forKey: id) }
 		mailChanges[id, default: 0] += 1
 		let delay = MailPoll.delay(previous: nil, active: id == accountID && NSApp.isActive, failed: false)
@@ -1083,11 +1314,14 @@ final class MailStore {
 		let current = id == accountID
 		scheduleRefresh(mailboxes: current, list: current || activeView?.accountIDs.contains(id) == true,
 						names: current && !folders, newMailOf: folders ? nil : id)
+		if folders, !current, let account = availableAccounts.first(where: { $0.id == id }) {
+			loadAvatars(for: account)
+		}
 	}
 
 	/// Hands an account's inbox, across all of its addresses, to the notifier and refreshes the Dock badge.
 	private func checkNewMail(accountID id: String) {
-		guard let core, let account = accountList.first(where: { $0.id == id }) else { return }
+		guard let core, let account = availableAccounts.first(where: { $0.id == id }) else { return }
 		// Never synced yet: its first look must come after the first sync, or that sync's mail is announced.
 		guard mailboxes(of: id).contains(where: { $0.role == "inbox" }) else { updateBadge(); return }
 		let inbox = (try? core.messages(accountId: id, folder: .role(role: "inbox"), offset: 0, limit: 50)) ?? []
@@ -1097,7 +1331,7 @@ final class MailStore {
 
 	/// The Dock badge counts unread inbox mail across every account.
 	func updateBadge() {
-		notifier.setBadge(accountList.reduce(0) { $0 + unreadCount(accountID: $1.id, inbox: nil) })
+		notifier.setBadge(availableAccounts.reduce(0) { $0 + unreadCount(accountID: $1.id, inbox: nil) })
 	}
 
 	/// The response may launch the app before its first mail window has restored the saved accounts.
@@ -1107,7 +1341,7 @@ final class MailStore {
 		}
 		await restore()
 		guard phase == .ready, let core, !removingAccounts.contains(action.accountID),
-			  let target = accountList.first(where: { $0.id == action.accountID }) else { return }
+			  let target = availableAccounts.first(where: { $0.id == action.accountID }) else { return }
 
 		let summary = action.messageID.flatMap { try? core.messageSummary(accountId: target.id, messageId: $0) }
 		if action.kind == .markRead {
@@ -1152,6 +1386,7 @@ final class MailStore {
 
 	func handle(_ event: CoreEvent) {
 		switch event {
+		case .authenticationRequired(let id): lockAccount(id)
 		case .syncStarted(let id): if id == account?.id, !quietSyncs.contains(id) { isSyncing = true }
 		case .syncFinished(let id, let error):
 			quietSyncs.remove(id)
@@ -1174,7 +1409,7 @@ final class MailStore {
 	private(set) var outboxes: [String: [OutboxItem]] = [:]
 
 	func refreshOutbox(account id: String) {
-		guard accountList.contains(where: { $0.id == id }), let core else { return }
+		guard availableAccounts.contains(where: { $0.id == id }), let core else { return }
 		do {
 			let items = try core.outbox(accountId: id)
 			if let previous = outboxes[id], let stalled = items.first(where: { item in
@@ -1186,11 +1421,13 @@ final class MailStore {
 	}
 
 	func retryOutbox(account: String, item: OutboxItem) {
+		guard availableAccounts.contains(where: { $0.id == account }), !removingAccounts.contains(account) else { return }
 		do { try core?.retryOutboxItem(accountId: account, clientId: item.clientId); refreshOutbox(account: account) }
 		catch { banner = describe(error) }
 	}
 
 	func discardOutbox(account: String, item: OutboxItem) {
+		guard availableAccounts.contains(where: { $0.id == account }), !removingAccounts.contains(account) else { return }
 		do {
 			try core?.discardOutboxItem(accountId: account, clientId: item.clientId)
 			pendingReplies[QuickReplies.key(account: account, message: item.clientId)] = nil
@@ -1358,9 +1595,9 @@ final class MailStore {
 	var showsAllInboxes: Bool { activeViewID != nil || (currentInbox == nil && inboxAddresses.count > 1) }
 	var currentInbox: Mailbox? { scopeID.flatMap { id in inboxAddresses.first { $0.id == id } } }
 
-	static let allInboxesTitle = "All Inboxes"
+	static let allInboxesTitle = "Sentlu Inboxes"
 
-	/// What the sidebar header shows: the chosen inbox, "All Inboxes", or the only inbox there is.
+	/// What the sidebar header shows: the chosen inbox, "Sentlu Inboxes", or the only inbox there is.
 	var scopeTitle: String {
 		if let view = activeView { return view.name }
 		if let inbox = currentInbox { return label(inbox) }
@@ -1411,6 +1648,10 @@ final class MailStore {
 
 	/// Switches to `inbox` (or all of the account's inboxes), changing account first when needed.
 	func selectInbox(_ inbox: Mailbox?, accountID: String) {
+		guard !lockedAccounts.contains(accountID) else {
+			if let saved = accountList.first(where: { $0.id == accountID }) { requestSignIn(for: saved) }
+			return
+		}
 		if accountID != account?.id, let target = accountList.first(where: { $0.id == accountID }) { switchAccount(target) }
 		setScope(inbox?.id)
 	}
@@ -1481,8 +1722,21 @@ final class MailStore {
 		}
 	}
 
+	var messageAvatarDirectory: MessageAvatarDirectory {
+		// Background account folder and identity caches refresh between mail revisions.
+		_ = mailRevision
+		var directory = MessageAvatarDirectory()
+		for account in availableAccounts {
+			let imap = account.serverUrl.hasPrefix("imap://")
+			directory.add(account, name: accountName(account), boxes: imap ? [] : mailboxes(of: account.id),
+						  identities: imap ? [] : identities(forAccount: account.id))
+		}
+		return directory
+	}
+
 	/// Starts loading profile pictures for an account and its inboxes (once per launch).
 	func loadAvatars(for account: Account) {
+		guard !lockedAccounts.contains(account.id) else { return }
 		avatars.load(key: AvatarCache.key(account: account.id), account: account, mailboxID: nil, email: account.email)
 		for inbox in inboxAddresses(of: account.id) {
 			avatars.load(key: AvatarCache.key(account: account.id, mailbox: inbox.id), account: account, mailboxID: inbox.id, email: inbox.inboxEmail)
@@ -1498,7 +1752,7 @@ final class MailStore {
 			brandName = UserDefaults.standard.string(forKey: "brand.\(active.id)") ?? "Sentlu"
 		}
 		license.retain(accountIDs: accountList.map(\.id))
-		for account in accountList where !account.serverUrl.hasPrefix("imap://") {
+		for account in availableAccounts where !account.serverUrl.hasPrefix("imap://") {
 			guard brandingInFlight.insert(account.id).inserted else { continue }
 			Task {
 				defer { brandingInFlight.remove(account.id) }
@@ -1797,7 +2051,7 @@ final class MailStore {
 		return list
 	}
 
-	/// The view lists what "All Inboxes" does, across its inboxes: the same sidebar item, read from
+	/// The view lists what "Sentlu Inboxes" does, across its inboxes: the same sidebar item, read from
 	/// each account's local store through the shared list cache, merged newest first. Each message id
 	/// carries its account (`ViewMessageID`).
 	private func reloadView() {
@@ -2040,6 +2294,7 @@ final class MailStore {
 
 	/// Any saved account's mailboxes: the account in view from memory, the others from the store once.
 	func mailboxes(of accountID: String) -> [Mailbox] {
+		guard !lockedAccounts.contains(accountID) else { return [] }
 		if accountID == account?.id { return mailboxes }
 		if let cached = mailboxCache[accountID] { return cached }
 		let loaded = overlayingFolderChanges((try? core?.mailboxes(accountId: accountID)) ?? [], accountID: accountID)
@@ -2263,17 +2518,19 @@ final class MailStore {
 		detailTask?.cancel()
 		markReadTask?.cancel()
 		guard let id, let core else { return }
+		let (acct, raw) = owner(of: id)
+		guard !lockedAccounts.contains(acct) else { selectedID = nil; return }
 		if let m = selectedMessage, !m.seen {
 			if openedContext != listContext { opened.removeAll(); openedContext = listContext }
 			opened[id] = m
 			scheduleMarkRead(id)
 		}
-		let (acct, raw) = owner(of: id)
 		if let cached = try? core.cachedMessage(accountId: acct, messageId: raw) { detail = Self.tagged(cached, id: id); return }
 		detailTask = Task { [weak self] in
 			do {
 				guard let d = try await self?.loadSelectedBody(raw, account: acct, core: core) else { return }
-				if !Task.isCancelled, self?.selectedID == id, self?.owner(of: id).account == acct { self?.detail = Self.tagged(d, id: id) }
+				if !Task.isCancelled, self?.lockedAccounts.contains(acct) == false, self?.selectedID == id,
+				   self?.owner(of: id).account == acct { self?.detail = Self.tagged(d, id: id) }
 			} catch { if !Task.isCancelled { self?.banner = describe(error) } }
 		}
 	}
@@ -2744,8 +3001,15 @@ final class MailStore {
 		return (String(decoding: data, as: UTF8.self), path)
 	}
 
-	/// A message put away with the composer's minimize button; the Compose button reopens it.
-	var minimizedDrafts: [ComposeDraft] { draftShelf?.list(accountID) ?? [] }
+	/// Locally kept drafts can be reopened from Compose.
+	var minimizedDrafts: [ComposeDraft] {
+		let local = draftShelf?.list(accountID) ?? []
+		let temporary = heldDrafts.filter { $0.accountID == accountID }
+		let heldIDs = Set(temporary.map(\.id))
+		return (temporary + local.filter { !heldIDs.contains($0.id) }).filter {
+			!lockedAccounts.contains(composeAccount(for: $0))
+		}
+	}
 	var minimizedDraft: ComposeDraft? { minimizedDrafts.first }
 
 	func minimize(_ draft: ComposeDraft) {
@@ -2753,7 +3017,7 @@ final class MailStore {
 	}
 
 	func refreshSignatures(_ id: String) async {
-		guard let mailboxAccount = accountList.first(where: { $0.id == id }) else { return }
+		guard let mailboxAccount = availableAccounts.first(where: { $0.id == id }) else { return }
 		await profiles.refresh(mailboxAccount, force: true)
 	}
 
@@ -2771,7 +3035,7 @@ final class MailStore {
 		_ = mailRevision
 		let accountIDs = draft.senderAccountIDs ?? [draft.accountID ?? accountID]
 		return accountIDs.filter { id in
-			!removingAccounts.contains(id) && accountList.contains { $0.id == id }
+			!lockedAccounts.contains(id) && !removingAccounts.contains(id) && accountList.contains { $0.id == id }
 		}.flatMap { id in
 			identities(forAccount: id).map { ComposeSender(accountID: id, identity: $0) }
 		}
@@ -2794,12 +3058,14 @@ final class MailStore {
 		return true
 	}
 
+	func resumeDraft(_ id: UUID) {
+		guard compose == nil else { focusComposeWindow(); return }
+		guard let draft = minimizedDrafts.first(where: { $0.id == id }) else { return }
+		compose = draft
+	}
+
 	func newMessage() {
-		if compose != nil { return }
-		if let draft = minimizedDraft {
-			compose = draft
-			return
-		}
+		if compose != nil { focusComposeWindow(); return }
 		var d = ComposeDraft()
 		d.accountID = accountID
 		let view = loadView
@@ -2843,6 +3109,8 @@ final class MailStore {
 	func forward(_ id: String) { template(id, title: "Forward") { try await $0.composeTemplate(accountId: $1, messageId: $2, kind: .forward) } }
 	/// Opens a draft the assistant wrote as it was then, not as the saved draft is now.
 	func openChatDraft(_ saved: ChatDraft) {
+		guard !removingAccounts.contains(saved.accountID), availableAccounts.contains(where: { $0.id == saved.accountID }) else { return }
+		guard compose == nil else { focusComposeWindow(); return }
 		var d = ComposeDraft()
 		d.title = saved.isReply ? "Reply" : "New Message"
 		d.accountID = saved.accountID
@@ -2860,14 +3128,40 @@ final class MailStore {
 
 	func editDraft(_ id: String, title: String = "Draft") { template(id, title: title) { try await $0.draftTemplate(accountId: $1, messageId: $2) } }
 
+	/// An AI review succeeds only when the requested account's draft is actually on screen.
+	func reviewDraft(_ id: String, accountID owner: String) async throws {
+		func readyToOpen() throws -> Bool {
+			guard phase == .ready, account?.id == owner, !lockedAccounts.contains(owner), !removingAccounts.contains(owner) else {
+				throw CoreError.InvalidInput(message: "The account for this draft is no longer open.")
+			}
+			guard let compose else { return true }
+			guard compose.accountID == owner, compose.replacesDraftID == id else {
+				throw CoreError.InvalidInput(message: "Close the current message before reviewing another draft.")
+			}
+			focusComposeWindow()
+			return false
+		}
+		guard try readyToOpen() else { return }
+		guard let core else { throw CoreError.Storage(message: "The mail database is not available.") }
+		let stored = try await core.draftTemplate(accountId: owner, messageId: id)
+		guard try readyToOpen() else { return }
+		guard let summary = try core.messageSummary(accountId: owner, messageId: id),
+			  try core.mailboxes(accountId: owner).contains(where: { $0.id == summary.mailboxId && $0.role == "drafts" }) else {
+			throw CoreError.InvalidInput(message: "This message is no longer in Drafts.")
+		}
+		compose = draft(from: stored, title: "Draft", accountID: owner)
+	}
+
 	private func template(_ id: String, title: String, _ make: @escaping (MailCore, String, String) async throws -> ComposeTemplate) {
+		guard compose == nil else { focusComposeWindow(); return }
 		guard let core else { return }
 		let (acct, raw) = owner(of: id)
 		Task {
 			do {
 				let template = try await make(core, acct, raw)
 				if title != "Draft" { await refreshSignatures(acct) }
-				guard accountList.contains(where: { $0.id == acct }) else { return }
+				guard !removingAccounts.contains(acct), availableAccounts.contains(where: { $0.id == acct }) else { return }
+				guard compose == nil else { focusComposeWindow(); return }
 				let result = draft(from: template, title: title, accountID: acct)
 				if account?.id == acct || activeView?.accountIDs.contains(acct) == true { compose = result }
 				else { keepDraft(result, owner: acct) }
@@ -2893,37 +3187,42 @@ final class MailStore {
 
 	let templates = ComposeTemplates()
 
-	/// Closes the composer at once and queues the message. Only what can be checked here throws; a
-	/// failure to queue reopens the composer.
-	func commit(_ draft: ComposeDraft, send: Bool) throws {
-		guard core != nil else { return }
+	/// Keep the editor and its original dirty state until the core owns the message and its files.
+	func commit(_ draft: ComposeDraft, send: Bool, completion: ((Bool) -> Void)? = nil) throws {
+		guard core != nil else { throw CoreError.Storage(message: "The mail database is not available.") }
+		guard composerWrite == nil, compose?.id == draft.id else {
+			throw CoreError.InvalidInput(message: "The composer is busy.")
+		}
 		let message = try outgoing(draft)
 		if send, message.to.isEmpty { throw CoreError.InvalidInput(message: "Add at least one valid recipient.") }
 		let shelfOwner = draft.accountID ?? accountID
 		let senderAccount = composeAccount(for: draft)
-		compose = nil
-		enqueue(message, accountID: senderAccount, send: send, onSuccess: { [weak self] _ in
-			do { try self?.draftShelf?.remove(draft.id, owner: shelfOwner) }
-			catch { self?.banner = "Message queued, but its local draft could not be removed." }
-		}) { [weak self] in
-			guard let self else { return }
-			guard accountList.contains(where: { $0.id == shelfOwner }) else { return }
-			if account?.id != shelfOwner { keepDraft(draft, owner: shelfOwner); return }
-			// Back where it was, unless another message took the composer meanwhile.
-			if compose == nil { compose = draft } else { keepDraft(draft, owner: shelfOwner) }
+		compose = draft
+		composerWrite = enqueue(message, accountID: senderAccount, send: send, onSuccess: { [self] _ in
+			composerWrite = nil
+			heldDrafts.removeAll { $0.id == draft.id }
+			do { try draftShelf?.remove(draft.id, owner: shelfOwner) }
+			catch { banner = "Message queued, but its local draft could not be removed." }
+			closeComposer(draft.id)
+			completion?(true)
+		}) { [self] in
+			composerWrite = nil
+			if compose?.id == draft.id { failedComposerID = draft.id }
+			completion?(false)
 		}
 	}
 
 	/// Queues a message in the core's outbox off the main thread (queuing copies attachments). A
 	/// failure to queue is reported and handed to `onFailure`; a failure to deliver surfaces through
 	/// the outbox event.
-	private func enqueue(_ message: OutgoingMessage, accountID acct: String, send: Bool, showsProgress: Bool = true, onSuccess: ((String) -> Void)? = nil, onFailure: @escaping () -> Void) {
-		guard let core else { return }
+	@discardableResult
+	private func enqueue(_ message: OutgoingMessage, accountID acct: String, send: Bool, showsProgress: Bool = true, onSuccess: ((String) -> Void)? = nil, onFailure: @escaping () -> Void) -> Task<Bool, Never> {
+		guard let core else { return Task { false } }
 		if send && showsProgress {
 			// Stays up until the core reports the message sent, or that it could not be.
 			showToast("Sending…", detail: message.subject, icon: .send, isProgress: true, duration: 60)
 		}
-		Task {
+		return Task {
 			do {
 				let clientID = try await Task.detached(priority: .userInitiated) {
 					send ? try core.send(accountId: acct, message: message) : try core.saveDraft(accountId: acct, message: message)
@@ -2933,10 +3232,12 @@ final class MailStore {
 				if !send { showToast("Draft queued", detail: message.subject, icon: .check) }
 				else if showsProgress, outboxes[acct]?.contains(where: { $0.clientId == clientID }) == true { showToast("Message queued in Outbox", detail: message.subject, icon: .send) }
 				onSuccess?(clientID)
+				return true
 			} catch {
 				toast = nil
 				banner = "“\(message.subject.isEmpty ? "Your message" : message.subject)” could not be \(send ? "sent" : "saved"): \(describe(error))"
 				onFailure()
+				return false
 			}
 		}
 	}
@@ -3056,9 +3357,10 @@ final class MailStore {
 		}
 	}
 
-	func suggestions(_ prefix: String) -> [EmailAddress] {
-		guard let core, prefix.count >= 2 else { return [] }
-		return (try? core.suggestContacts(accountId: accountID, prefix: prefix, limit: 5)) ?? []
+	func suggestions(_ prefix: String, for draft: ComposeDraft) -> [EmailAddress] {
+		let id = composeAccount(for: draft)
+		guard let core, prefix.count >= 2, !removingAccounts.contains(id), availableAccounts.contains(where: { $0.id == id }) else { return [] }
+		return (try? core.suggestContacts(accountId: id, prefix: prefix, limit: 5)) ?? []
 	}
 
 	// MARK: Attachments

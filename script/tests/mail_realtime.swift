@@ -44,8 +44,7 @@ private final class DiscoveryFixture: URLProtocol {
 		let session = URLSession(configuration: config)
 		defer { session.invalidateAndCancel() }
 		for host in ["supported.example", "other.example", "redirect.example"] {
-			let account = MailRealtime.Account(id: host, email: "fixture@example.test", origin: URL(string: "https://" + host)!)
-			let selected = try await MailRealtime.discover(account, authorization: "Basic fixture", session: session)
+			let selected = try await MailRealtime.discover(URL(string: "https://" + host)!, authorization: "Basic fixture", session: session)
 			precondition(selected?.absoluteString == (host == "supported.example" ? "wss://supported.example/jmap/realtime" : nil))
 		}
 		let hint = #"{"type":"mail_changed"}"#
@@ -57,5 +56,63 @@ private final class DiscoveryFixture: URLProtocol {
 		let limit = HTTPURLResponse(url: origin, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "300"])
 		precondition(MailRealtime.retryAfter(limit) == 300)
 		print("Verified discovery credentials, optional capability fallback, endpoint origin, hint frames and retry delay.")
+		try await verifyGmailWatch()
+	}
+
+	@MainActor private static func verifyGmailWatch() async throws {
+		func account(_ url: String) -> MailRealtime.Account? {
+			MailRealtime.Account(id: "fixture", email: "me@custom.example", serverURL: url)
+		}
+		let gmail = account("imap://IMAP.GMAIL.COM")!
+		precondition(gmail.transport == .gmail)
+		precondition(account("https://workspace.example")?.transport == .workspace(URL(string: "https://workspace.example")!))
+		for url in ["imap://imap.mail.me.com", "imap://imap.example.org", "imap://imap.gmail.com.example.org"] {
+			precondition(account(url) == nil)
+		}
+
+		var connections = 0
+		var hints: [MailRealtime.Event] = []
+		var cancelled = false
+		let realtime = MailRealtime(
+			secret: { _ in preconditionFailure("Gmail should authenticate through the core") },
+			listenToGmail: { id, emit in
+				precondition(id == gmail.id)
+				connections += 1
+				emit(.opened)
+				if connections == 1 {
+					emit(.changed)
+					return nil
+				}
+				do { try await Task.sleep(for: .seconds(60)) }
+				catch { cancelled = true }
+				return nil
+			},
+			eventReceived: { id, event in
+				precondition(id == gmail.id)
+				hints.append(event)
+			}
+		)
+		defer { realtime.setAccounts([]) }
+		realtime.setAccounts([gmail])
+		realtime.setAccounts([gmail])
+		precondition(realtime.safetyInterval(for: gmail.id) == 300)
+		precondition(realtime.safetyInterval(for: "other") == 1800)
+		try await until { hints.count >= 3 }
+		precondition(hints == [.opened, .changed, .closed])
+		precondition(realtime.connected.isEmpty)
+		try await until { realtime.connected.contains(gmail.id) }
+		precondition(connections == 2 && hints == [.opened, .changed, .closed, .opened])
+		realtime.setAccounts([])
+		try await until { cancelled }
+		precondition(realtime.connected.isEmpty && hints.count == 4)
+		print("Verified Gmail-only IMAP routing, fallback on disconnect, catch-up on reconnect and cancellation on removal.")
+	}
+
+	@MainActor private static func until(_ condition: () -> Bool) async throws {
+		let deadline = ContinuousClock.now + .seconds(6)
+		while !condition() {
+			precondition(ContinuousClock.now < deadline, "Timed out waiting for the Gmail watcher")
+			try await Task.sleep(for: .milliseconds(10))
+		}
 	}
 }

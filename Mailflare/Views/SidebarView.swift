@@ -168,7 +168,7 @@ struct SidebarView: View {
 
 	/// Up to three account pictures, overlapped.
 	private func accountStack(_ ids: [String], size: CGFloat, step: CGFloat) -> some View {
-		let shown = Array(ids.prefix(3))
+		let shown = Array(store.inAccountDisplayOrder(ids, by: \.self).prefix(3))
 		return ZStack(alignment: .leading) {
 			ForEach(Array(shown.enumerated()), id: \.element) { index, id in
 				let account = store.accountList.first { $0.id == id }
@@ -209,7 +209,7 @@ struct SidebarView: View {
 				allAccountsRow
 				Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 6)
 			}
-			ForEach(Array(store.accountList.enumerated()), id: \.element.id) { index, account in
+			ForEach(Array(store.displayedAccounts.enumerated()), id: \.element.id) { index, account in
 				if index > 0 { Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 6) }
 				accountRows(account)
 			}
@@ -259,22 +259,30 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 
 	@ViewBuilder
 	private func accountRows(_ account: Account) -> some View {
+		let locked = store.lockedAccounts.contains(account.id)
 		let inboxes = store.inboxAddresses(of: account.id)
 		let isCurrent = account.id == store.account?.id
 		let showInboxes = inboxes.count > 1
 		SwitcherRow(
 			isSelected: store.activeViewID == nil && isCurrent && (store.currentInbox == nil || !showInboxes),
 			unread: store.unreadCount(accountID: account.id, inbox: nil),
-			action: { store.selectInbox(nil, accountID: account.id); closeSwitcher() }
+			action: {
+				if locked { store.requestSignIn(for: account) }
+				else { store.selectInbox(nil, accountID: account.id) }
+				closeSwitcher()
+			}
 		) {
-			if showInboxes {
+			if locked {
+				Image(systemName: "lock").foregroundStyle(.secondary).frame(width: 32)
+			} else if showInboxes {
 				avatarStack(inboxes, accountID: account.id, size: 26, step: 14)
 			} else {
 				ProfileAvatar(key: AvatarCache.key(account: account.id), name: store.accountName(account), size: 32)
 			}
 		} text: {
-			Text(showInboxes ? MailStore.allInboxesTitle : store.switcherName(account)).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-			Text(showInboxes ? inboxCountText(inboxes.count) : account.email)
+			Text(locked ? MailProviders.name(for: account) : (showInboxes ? MailStore.allInboxesTitle : store.switcherName(account)))
+				.font(.system(size: 14, weight: .semibold)).lineLimit(1)
+			Text(locked ? (store.unavailableKeychains.contains(account.id) ? "Keychain unavailable" : "Sign in again") : (showInboxes ? inboxCountText(inboxes.count) : account.email))
 				.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 		}
 		if showInboxes {
@@ -571,21 +579,41 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 	}
 
 	private var composeButton: some View {
-		Button { store.newMessage() } label: {
-			HStack(spacing: 6) {
-				HIcon(.compose, size: 15)
-				Text(store.minimizedDraft == nil ? "Compose" : "Drafting…")
+		let drafts = store.minimizedDrafts
+		return HStack(spacing: 6) {
+			Button { store.newMessage() } label: {
+				HStack(spacing: 6) {
+					HIcon(.compose, size: 15)
+					Text("Compose")
+				}
+				.frame(maxWidth: .infinity)
+				.padding(.vertical, 3)
 			}
-			.frame(maxWidth: .infinity)
-			.padding(.vertical, 3)
-		}
-		.buttonStyle(.pillProminent)
-		.contextMenu {
-			ForEach(store.minimizedDrafts) { draft in
-				Button(draft.subject.isEmpty ? "(No Subject)" : draft.subject) { store.compose = draft }
+			.buttonStyle(.pillProminent)
+			.help("New Message (⌘N)")
+			if !drafts.isEmpty {
+				Menu {
+					Section("Local Drafts") {
+						ForEach(drafts) { draft in
+							Button(draft.subject.isEmpty ? "(No Subject)" : draft.subject) { store.resumeDraft(draft.id) }
+						}
+					}
+					Menu("Discard Local Draft") {
+						ForEach(drafts) { draft in
+							Button(draft.subject.isEmpty ? "(No Subject)" : draft.subject, role: .destructive) {
+								store.discardComposer(draft)
+							}
+							.disabled(store.compose?.id == draft.id)
+						}
+					}
+				} label: {
+					Image(systemName: "doc.on.doc")
+				}
+				.fixedSize()
+				.accessibilityLabel("Local Drafts")
+				.help("Local Drafts")
 			}
 		}
-		.help(store.minimizedDraft == nil ? "New Message (⌘N)" : "Continue your draft (⌘N)")
 	}
 
 	@ViewBuilder private var versionRow: some View {

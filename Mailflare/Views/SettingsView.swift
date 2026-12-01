@@ -533,7 +533,7 @@ private struct InboxViewsTab: View {
 	var body: some View {
 		VStack(alignment: .leading, spacing: 22) {
 			SettingsGroup(title: MailStore.allAccountsTitle) {
-				ForEach(Array(store.accountList.enumerated()), id: \.element.id) { index, account in
+				ForEach(Array(store.displayedAccounts.enumerated()), id: \.element.id) { index, account in
 					let isOn = store.unifiedIncludes(account.id)
 					if index > 0 { SettingsDivider() }
 					SettingsRow {
@@ -597,46 +597,83 @@ private struct AccountsTab: View {
 		.frame(maxWidth: .infinity, alignment: .top)
 		.clipped()
 		.confirmationDialog(
-			signingOut.map { "Sign out of \($0.email)?" } ?? "Sign out?",
+			signingOut.map { account in
+				store.lockedAccounts.contains(account.id) ? "Remove \(account.email)?" : "Sign out of \(account.email)?"
+			} ?? "Sign out?",
 			isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
 			titleVisibility: .visible,
 			presenting: signingOut
 		) { account in
-			Button("Sign Out", role: .destructive) { Task { await store.signOut(account) } }
+			Button(store.lockedAccounts.contains(account.id) ? "Remove Account" : "Sign Out", role: .destructive) {
+				Task { await store.signOut(account) }
+			}
 		} message: { _ in
 			Text("Its saved mail and any unsent changes are removed from this Mac. Mail on the server is not affected.")
 		}
 	}
 
 	private var list: some View {
-		VStack(alignment: .leading, spacing: 22) {
+		let accounts = store.displayedAccounts
+		return VStack(alignment: .leading, spacing: 22) {
 			SettingsGroup(title: "Accounts") {
-				ForEach(Array(store.accountList.enumerated()), id: \.element.id) { index, account in
-					if index > 0 { SettingsDivider() }
-					SettingsRow {
-						Button { withAnimation(.snappy(duration: 0.25)) { openID = account.id } } label: {
-							HStack(spacing: 10) {
-								ProfileAvatar(key: AvatarCache.key(account: account.id), name: store.accountName(account), size: 32)
-								VStack(alignment: .leading, spacing: 1) {
-									Text(store.accountName(account)).font(Typography.bodySemibold).lineLimit(1)
-									Text(account.email).font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
-								}
-								Spacer(minLength: 8)
-							}
-							.contentShape(Rectangle())
-						}
-						.buttonStyle(.plain)
-						Button("Sign Out") { signingOut = account }
-							.buttonStyle(.pill).foregroundStyle(.red)
-						Button { withAnimation(.snappy(duration: 0.25)) { openID = account.id } } label: {
-							HIcon(.chevronRight, size: 12).foregroundStyle(.secondary).contentShape(Rectangle())
-						}
-						.buttonStyle(.plain)
+				if !accounts.isEmpty {
+					AccountOrderList(accounts: accounts, name: store.accountName, move: { id, target, before in
+						store.moveAccount(id, relativeTo: target, before: before)
+					}) { account in
+						AccountSettingsRow(account: account, open: { open(account) }, remove: { signingOut = account })
+							.environment(store)
 					}
 				}
 			}
 			WideButton(title: "Add Account", icon: .add) { store.showAddAccount = true }
 		}
+	}
+
+	private func open(_ account: Account) {
+		if store.lockedAccounts.contains(account.id) {
+			store.requestSignIn(for: account)
+		} else {
+			withAnimation(.snappy(duration: 0.25)) { openID = account.id }
+		}
+	}
+}
+
+private struct AccountSettingsRow: View {
+	@Environment(MailStore.self) private var store
+	let account: Account
+	let open: () -> Void
+	let remove: () -> Void
+
+	var body: some View {
+		let locked = store.lockedAccounts.contains(account.id)
+		HStack(spacing: 10) {
+			Button(action: open) {
+				HStack(spacing: 10) {
+					ProfileAvatar(key: AvatarCache.key(account: account.id), name: store.accountName(account), size: 32)
+					VStack(alignment: .leading, spacing: 1) {
+						Text(store.accountName(account)).font(Typography.bodySemibold).lineLimit(1)
+						Text("\(MailProviders.name(for: account)) · \(account.email)")
+							.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
+					}
+					Spacer(minLength: 8)
+				}
+				.contentShape(Rectangle())
+			}
+			.buttonStyle(.plain)
+			if locked {
+				Button(store.unavailableKeychains.contains(account.id) ? "Retry Keychain" : "Sign In Again") { store.requestSignIn(for: account) }
+					.buttonStyle(.pillProminent)
+			}
+			Button(locked ? "Remove" : "Sign Out", action: remove)
+				.buttonStyle(.pill).foregroundStyle(.red)
+			if !locked {
+				Button(action: open) {
+					HIcon(.chevronRight, size: 12).foregroundStyle(.secondary).contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+			}
+		}
+		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 	}
 }
 
@@ -1074,7 +1111,7 @@ private struct LicenseSettings: View {
 
 	var body: some View {
 		SettingsGroup(title: "Workspace branding") {
-			ForEach(store.accountList.filter { !$0.serverUrl.hasPrefix("imap://") }, id: \.id) { account in
+			ForEach(store.displayedAccounts.filter { !$0.serverUrl.hasPrefix("imap://") }, id: \.id) { account in
 				SettingsRow {
 					Text(account.email).font(Typography.body)
 					Spacer(minLength: 16)

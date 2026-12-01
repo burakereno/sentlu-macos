@@ -1,11 +1,12 @@
 import AppKit
+import CryptoKit
 import MailflareCore
 import SQLite3
 import UniformTypeIdentifiers
 @testable import Sentlu
 
-private final class NoKeys: CredentialStore, @unchecked Sendable {
-	func load(accountId: String) -> String? { nil }
+private final class FixtureCredentials: CredentialStore, @unchecked Sendable {
+	func load(accountId: String) -> String? { "local-fixture" }
 	func save(accountId: String, secret: String) -> Bool { false }
 	func delete(accountId: String) {}
 }
@@ -17,7 +18,7 @@ enum NativeTransferTests {
 			  let path = ProcessInfo.processInfo.environment["SENTLU_DATA_DIR"] else { fatalError("Use an isolated test profile") }
 		_ = NSApplication.shared
 		let base = URL(fileURLWithPath: path, isDirectory: true)
-		let store = MailStore(credentials: NoKeys())
+		let store = MailStore(credentials: FixtureCredentials())
 		var db: OpaquePointer?
 		precondition(sqlite3_open_v2(base.appendingPathComponent("mailflare.sqlite").path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
 		defer { sqlite3_close(db) }
@@ -75,7 +76,8 @@ enum NativeTransferTests {
 
 		let attachment = Attachment(blobId: "identical", name: "invoice.txt", mimeType: "text/plain", size: 1)
 		for account in accounts {
-			let dir = base.appendingPathComponent("attachments/" + account.id + "/identical")
+			let key = SHA256.hash(data: Data(attachment.blobId.utf8)).map { String(format: "%02x", $0) }.joined()
+			let dir = base.appendingPathComponent("attachments-v2").appendingPathComponent(account.id).appendingPathComponent(key)
 			try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 			try Data(account.id.utf8).write(to: dir.appendingPathComponent("invoice.txt"))
 		}

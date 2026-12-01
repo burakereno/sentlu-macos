@@ -12,10 +12,18 @@ struct OutboxSettings: View {
 	@State private var choice: Choice?
 
 	var body: some View {
-		ForEach(store.accountList) { account in
+		ForEach(store.displayedAccounts) { account in
 			let items = store.outboxes[account.id] ?? []
-			SettingsGroup(title: account.email) {
-				if items.isEmpty { SettingsRow { Text("Nothing queued").foregroundStyle(.secondary) } }
+			SettingsGroup(title: "\(MailProviders.name(for: account)) · \(account.email)") {
+				if store.lockedAccounts.contains(account.id) {
+					SettingsRow {
+						Text(store.unavailableKeychains.contains(account.id) ? "Unlock your keychain to resume sending." : "Sign in again to resume sending.").foregroundStyle(.secondary)
+						Spacer()
+						Button(store.unavailableKeychains.contains(account.id) ? "Retry Keychain" : "Sign In Again") { store.requestSignIn(for: account) }.buttonStyle(.pill)
+					}
+				} else if items.isEmpty {
+					SettingsRow { Text("Nothing queued").foregroundStyle(.secondary) }
+				}
 				ForEach(items, id: \.clientId) { item in
 					SettingsRow {
 						VStack(alignment: .leading, spacing: 4) {
@@ -32,6 +40,9 @@ struct OutboxSettings: View {
 					}
 				}
 			}
+		}
+		.onChange(of: store.lockedAccounts) { _, locked in
+			if let account = choice?.account, locked.contains(account) { choice = nil }
 		}
 		.confirmationDialog(choice?.retry == true ? "Retry this item?" : "Discard this item?",
 			isPresented: Binding(get: { choice != nil }, set: { if !$0 { choice = nil } }), titleVisibility: .visible, presenting: choice) { action in

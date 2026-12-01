@@ -40,6 +40,7 @@ final class AppUpdater {
 	/// The newer release, once a check found one.
 	private(set) var available: Release?
 	private(set) var phase: Phase = .idle
+	@ObservationIgnored var prepareForRestart: () async -> Bool = { true }
 
 	static var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
@@ -188,6 +189,7 @@ final class AppUpdater {
 			let newApp = try Self.findApp(in: unpacked)
 			try Self.verify(newApp, version: release.version)
 			try await Self.run("/usr/sbin/spctl", ["--assess", "--type", "execute", newApp.path])
+			guard await prepareForRestart() else { phase = .idle; return }
 			_ = try FileManager.default.replaceItemAt(appURL, withItemAt: newApp)
 			relaunch(appURL)
 		} catch {

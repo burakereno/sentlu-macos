@@ -241,7 +241,8 @@ struct MessageListView: View {
 					let index = start + offset
 					let nextIsSelected = messages.indices.contains(index + 1) && (store.multiSelection.isEmpty ? messages[index + 1].id == store.selectedID : store.multiSelection.contains(messages[index + 1].id))
 					let selected = store.multiSelection.isEmpty ? message.id == store.selectedID : store.multiSelection.contains(message.id)
-					row(message, selected: selected, showsDivider: index < count - 1 && !selected && !nextIsSelected, height: metrics.height(at: index))
+					row(message, selected: selected, showsDivider: index < count - 1 && !selected && !nextIsSelected,
+							isVisible: index >= first && index <= lastVisible, height: metrics.height(at: index))
 						.id(message.id)
 				}
 			}
@@ -254,7 +255,7 @@ struct MessageListView: View {
 		.task(id: prefetch, priority: .utility) { await store.prefetchBodies(prefetch.ids, in: prefetch.context) }
 	}
 
-	private func row(_ message: MessageSummary, selected: Bool, showsDivider: Bool, height: CGFloat) -> some View {
+	private func row(_ message: MessageSummary, selected: Bool, showsDivider: Bool, isVisible: Bool, height: CGFloat) -> some View {
 		let role = store.role(of: message)
 		let offset = revealedID == message.id ? swipeOffset : 0
 		let leftAllowed = leftSwipe == .archive ? role != "archive" : role != "trash"
@@ -284,8 +285,8 @@ struct MessageListView: View {
 				.frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
 			}
 			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menu?.id == message.id,
-					   sourceAccount: store.activeViewID == nil ? nil : store.accountID(of: message),
-					   showsDivider: showsDivider, height: height)
+					   showsDivider: showsDivider, height: height,
+					   brandLookup: isVisible && showAvatars ? store.messageBrandLookup(for: message, role: role) : nil)
 				.background(AppTheme.mailBackground)
 				.onTapGesture {
 					listFocused = true
@@ -505,11 +506,11 @@ struct MessageRow: View {
 	let isSelected: Bool
 	/// The row a right-click menu is open on, drawn as if hovered.
 	var isMenuTarget = false
-	/// In an inbox view, the account the message came from.
-	var sourceAccount: String? = nil
+	@Environment(\.messageAvatars) private var messageAvatars
 	let showsDivider: Bool
 	/// From `RowMetrics`: shorter than `MessageListView.rowHeight` when the preview is short or absent.
 	var height: CGFloat = MessageListView.rowHeight
+	var brandLookup: MessageBrandCache.Lookup?
 
 	@State private var isHovering = false
 
@@ -547,9 +548,11 @@ struct MessageRow: View {
 				}
 				Text(MailDate.list(message.date))
 					.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-				// In a unified list, the inbox the message is in follows its date.
-				if let sourceAccount {
-					ProfileAvatar(key: AvatarCache.key(account: sourceAccount), name: store.accountList.first { $0.id == sourceAccount }.map(store.accountName) ?? "?", size: 15)
+				if let account = store.accountID(of: message) ?? store.account?.id,
+				   let badge = messageAvatars.destination(account: account, folder: message.mailboxId) {
+					ProfileAvatar(key: badge.key, name: badge.name, size: 15)
+						.help(badge.address)
+						.accessibilityLabel(Text(verbatim: badge.address))
 				}
 			}
 			if !(title.isEmpty && !isDraft) {
@@ -571,20 +574,20 @@ struct MessageRow: View {
 		.background(
 			RoundedRectangle(cornerRadius: 10, style: .continuous)
 				.fill(isSelected ? AppTheme.railSelection : (isHovering || isMenuTarget ? AppTheme.rowHighlight : .clear))
+				.overlay(alignment: .topLeading) {
+					if !message.seen {
+						Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+							.padding([.top, .leading], 6)
+							.allowsHitTesting(false)
+							.accessibilityHidden(true)
+					}
+				}
 				.padding(.horizontal, 6)
 		)
 		.overlay(alignment: .topLeading) {
 			if showAvatars {
-				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize)
+				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize, usesProjectLogo: !isDraft, brandLookup: brandLookup)
 					.padding(.leading, MessageRow.avatarInset).padding(.top, MessageRow.avatarTop)
-			}
-		}
-		.overlay(alignment: .topLeading) {
-			if !message.seen {
-				Circle().fill(Color.accentColor).frame(width: 6, height: 6)
-					.padding(.leading, 8).padding(.top, 9 + (RowMetrics.bodyLine - 6) / 2)
-					.allowsHitTesting(false)
-					.accessibilityHidden(true)
 			}
 		}
 		.overlay(alignment: .bottom) {
@@ -603,9 +606,13 @@ struct SenderAvatar: View {
 	@AppStorage(ReadingSettings.useGravatarKey) private var useGravatar = false
 	@Environment(MailStore.self) private var store
 
+	@Environment(\.messageAvatars) private var messageAvatars
 	let email: String
 	let name: String
 	var size: CGFloat = 32
+	var usesProjectLogo = false
+	var brandLookup: MessageBrandCache.Lookup?
+	@State private var brand: (lookup: MessageBrandCache.Lookup, image: NSImage)?
 
 	private var identity: String {
 		let address = email.trimmingCharacters(in: .whitespaces).lowercased()
@@ -618,8 +625,13 @@ struct SenderAvatar: View {
 	}
 
 	var body: some View {
+		let projectImage = usesProjectLogo ? messageAvatars.senderKey(for: email).flatMap { store.avatars.images[$0] } : nil
 		Group {
-			if let image = store.avatars.images[AvatarCache.contactKey(email)] {
+			if let brandLookup, let brand, brand.lookup == brandLookup {
+				Image(nsImage: brand.image).resizable().scaledToFit()
+					.frame(width: size, height: size)
+					.background(.white)
+			} else if let image = projectImage ?? store.avatars.images[AvatarCache.contactKey(email)] {
 				Image(nsImage: image).resizable().scaledToFill()
 			} else {
 				Text(initial.isEmpty ? "?" : initial)
@@ -631,7 +643,17 @@ struct SenderAvatar: View {
 		}
 		.frame(width: size, height: size)
 		.clipShape(Circle())
-		.task(id: email + String(useGravatar)) { store.avatars.loadContact(email: email) }
+		.task(id: brandLookup, priority: .utility) {
+			guard let brandLookup else { brand = nil; return }
+			// Skip rows swept past during a fast scroll.
+			do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+			let image = await store.messageBrand(brandLookup)
+			guard !Task.isCancelled else { return }
+			brand = image.map { (brandLookup, $0) }
+		}
+		.task(id: projectImage == nil ? email + String(useGravatar) : nil) {
+			if projectImage == nil { store.avatars.loadContact(email: email) }
+		}
 	}
 }
 

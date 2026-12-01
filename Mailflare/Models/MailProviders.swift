@@ -105,6 +105,21 @@ enum MailProviders {
 		.imap("mailru", "Mail.ru", color: 0x005FF9, imap: "imap.mail.ru", smtp: "smtp.mail.ru", domains: ["mail.ru", "inbox.ru", "list.ru", "bk.ru"]),
 	]
 
+	static func provider(for account: Account) -> MailProvider {
+		let url = URL(string: account.serverUrl)
+		if url?.host?.lowercased() == workspaceHost { return sentlu }
+		guard url?.scheme?.lowercased() == "imap", let host = url?.host?.lowercased() else { return custom }
+		return common.first {
+			if case .imap(let incoming, _) = $0.kind { return incoming.host.lowercased() == host }
+			return false
+		} ?? custom
+	}
+
+	static func name(for account: Account) -> String {
+		let match = provider(for: account)
+		return match == custom ? URL(string: account.serverUrl)?.host ?? match.name : match.name
+	}
+
 	/// Workspace sign-in addresses can use any domain. Suggest other providers without switching accounts.
 	static func options(for email: String) -> [MailProvider] {
 		guard email.contains("@"), let domain = email.split(separator: "@").last?.lowercased(),

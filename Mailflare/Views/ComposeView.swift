@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 struct ComposeView: View {
 	@Environment(MailStore.self) private var store
 	@State var draft: ComposeDraft
+	private let originalDraft: ComposeDraft
+	let window: ComposeWindow
 	@State private var error: String?
 	@State private var controller = ComposerController()
 	@Environment(\.colorScheme) private var colorScheme
@@ -20,17 +22,20 @@ struct ComposeView: View {
 	@State private var refreshingSignature: Bool
 	@State private var signatureRevision = 0
 	@State private var showCc: Bool
-	/// Fixed when the composer opens: tall, but always shorter than the window it sits in.
-	@State private var height: CGFloat = ComposeView.fittingHeight()
+	@State private var height: CGFloat = 660
 	@State private var showBcc: Bool
 	@State private var promptOpen = false
 	@State private var prompt = ""
 	@State private var writing = false
 	@State private var writeTask: Task<Void, Never>?
 	@FocusState private var promptFocused: Bool
+	@State private var checkingEditor = false
+	@State private var confirmClose = false
 
-	init(draft: ComposeDraft) {
+	init(draft: ComposeDraft, window: ComposeWindow) {
 		_draft = State(initialValue: draft)
+		originalDraft = draft
+		self.window = window
 		_refreshingSignature = State(initialValue: draft.title == "New Message" && draft.automaticSignature != nil && draft.accountID != nil)
 		_showCc = State(initialValue: !draft.cc.isEmpty)
 		_showBcc = State(initialValue: !draft.bcc.isEmpty)
@@ -62,29 +67,18 @@ struct ComposeView: View {
 	}
 
 	private var signatureReady: Bool { !refreshingSignature && pendingSignature == nil }
-	private var canSend: Bool { signatureReady && !Addresses.parse(draft.to).isEmpty && store.composeSender(for: draft) != nil }
-	private static func fittingHeight() -> CGFloat {
-		let window = (NSApp.mainWindow ?? NSApp.keyWindow)?.frame.height ?? 740
-		return min(660, max(460, window - 80))
-	}
+	private var canSend: Bool { !checkingEditor && signatureReady && !Addresses.parse(draft.to).isEmpty && store.composeSender(for: draft) != nil }
+	private var canSaveDraft: Bool { signatureReady && store.composeSender(for: draft) != nil }
 
 	private static let attachmentLimit = 10 * 1024 * 1024
 
 	var body: some View {
-		let senders = store.composeSenders(for: draft)
+		let senders = store.inAccountDisplayOrder(store.composeSenders(for: draft), by: \.accountID)
 		VStack(spacing: 0) {
-			HStack {
-				Text(draft.title)
-					.font(Typography.bodySemibold).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-				TitlebarIconButton(icon: .close, help: "Close and Keep Draft") { store.minimize(draft) }
-			}
-			.padding(.horizontal, 12).padding(.leading, 4).padding(.vertical, 8)
-			rule
-
 			// Headers, then the body and its tools, flat on the window with hairlines between.
 			fromRow(senders)
 			rule
-			recipientField("To", text: $draft.to, trailing: AnyView(ccToggles))
+			toRow
 			rule
 			if showCc {
 				field("Cc", text: $draft.cc)
@@ -122,6 +116,10 @@ struct ComposeView: View {
 				.zIndex(5)
 		}
 		.onChange(of: draft) { _, updated in if store.compose?.id == updated.id { store.compose = updated } }
+		.disabled(store.composerWrite != nil)
+		.onChange(of: window.closeRequest, initial: true) { previous, current in
+			if previous != current || window.waitingForExit { requestClose() }
+		}
 		.task(id: signatureAccount) {
 			guard draft.title == "New Message", draft.automaticSignature != nil, let account = signatureAccount else { return }
 			await store.refreshSignatures(account)
@@ -130,7 +128,8 @@ struct ComposeView: View {
 			refreshingSignature = false
 		}
 		.onDisappear { writeTask?.cancel() }
-		.frame(width: 680, height: height)
+		.frame(minWidth: 540, minHeight: 440)
+		.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
 		.background(AppTheme.background)
 		.overlay { if isDropTarget { Rectangle().stroke(Color.accentColor, lineWidth: 2) } }
 		.attachmentDrop(isTargeted: $isDropTarget) { addFiles($0) }
@@ -140,6 +139,11 @@ struct ComposeView: View {
 			Button("Cancel", role: .cancel) {}
 		} message: {
 			Text("Saves the message body so you can insert it in later messages.")
+		}
+		.alert("Save this message as a draft?", isPresented: $confirmClose) {
+			Button("Save Draft") { saveDraft() }.disabled(!canSaveDraft)
+			Button("Don’t Save", role: .destructive) { store.closeComposer(draft.id) }
+			Button("Cancel", role: .cancel) { window.finishExit(false) }
 		}
 	}
 
@@ -234,7 +238,8 @@ struct ComposeView: View {
 
 	private var actionBar: some View {
 		HStack(spacing: 8) {
-			Button("Discard") { writeTask?.cancel(); store.discardComposer(draft) }.buttonStyle(.pill)
+			Button("Save Draft") { withEditorSnapshot { _ in saveDraft() } }
+				.buttonStyle(.pill).disabled(!canSaveDraft || checkingEditor)
 			TitlebarIconButton(
 				icon: .sparkles,
 				help: aiReady ? "AI Writer" : "Set AI Provider to enable AI Writer",
@@ -243,7 +248,6 @@ struct ComposeView: View {
 				tooltipAbove: true
 			) { if aiReady { togglePrompt() } }
 			Spacer()
-			Button("Save Draft") { run(send: false) }.buttonStyle(.pill).disabled(!signatureReady || store.composeSender(for: draft) == nil)
 			sendButton
 		}
 	}
@@ -432,16 +436,52 @@ struct ComposeView: View {
 	}
 
 	private func submit() {
-		error = nil
-		do {
-			try store.commit(draft, send: true)
-		} catch { self.error = describe(error) }
+		withEditorSnapshot { _ in commit(send: true) }
 	}
 
-	private func run(send: Bool) {
-		guard signatureReady else { return }
+	private func saveDraft() {
+		commit(send: false)
+	}
+
+	private func commit(send: Bool) {
+		guard signatureReady else { window.finishExit(false); return }
 		error = nil
-		do { try store.commit(draft, send: send) } catch { self.error = describe(error) }
+		do {
+			try store.commit(draft, send: send) { queued in
+				if !queued {
+					error = store.banner
+					window.finishExit(false)
+				}
+			}
+		} catch {
+			self.error = describe(error)
+			window.finishExit(false)
+		}
+	}
+
+	private func requestClose() {
+		if saveTemplateOpen || checkingEditor { window.finishExit(false); return }
+		guard !confirmClose, store.composerWrite == nil else { return }
+		withEditorSnapshot { edited in
+			if edited || draft.hasEditedHeaders(since: originalDraft) || store.failedComposerID == draft.id {
+				confirmClose = true
+			} else {
+				store.closeComposer(draft.id)
+			}
+		}
+	}
+
+	private func withEditorSnapshot(_ completion: @escaping (Bool) -> Void) {
+		guard !checkingEditor else { return }
+		checkingEditor = true
+		let apply: (ComposerController.Snapshot?) -> Void = { snapshot in
+			checkingEditor = false
+			guard store.compose?.id == draft.id else { return }
+			if let snapshot { draft.body = snapshot.html }
+			let edited = snapshot?.edited ?? (draft.body != originalDraft.body && draft.body != draft.automaticSignature)
+			completion(edited)
+		}
+		if editorReady { controller.snapshot(apply) } else { apply(nil) }
 	}
 
 	// MARK: Fields
@@ -452,36 +492,23 @@ struct ComposeView: View {
 		Text(text).font(Typography.notice).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
 	}
 
-	private func field(_ title: String, text: Binding<String>, trailing: AnyView? = nil) -> some View {
+	private func field(_ title: String, text: Binding<String>) -> some View {
 		HStack {
 			label(title)
 			TextField("", text: text).textFieldStyle(.plain).font(Typography.body)
-			if let trailing { trailing }
+				.accessibilityLabel(title)
 		}
 		.padding(.horizontal, 16).padding(.vertical, 9)
 	}
 
-	/// To field with contact suggestions for the address being typed.
-	private func recipientField(_ title: String, text: Binding<String>, trailing: AnyView? = nil) -> some View {
-		let last = text.wrappedValue.split(separator: ",", omittingEmptySubsequences: false).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-		let suggestions = store.suggestions(last).filter { !text.wrappedValue.contains($0.email) }
-		return VStack(spacing: 0) {
-			field(title, text: text, trailing: trailing)
-			if !suggestions.isEmpty {
-				HStack(spacing: 6) {
-					ForEach(suggestions) { s in
-						Button(s.formatted) {
-							var parts = text.wrappedValue.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-							parts[parts.count - 1] = s.formatted
-							text.wrappedValue = parts.joined(separator: ", ") + ", "
-						}
-						.buttonStyle(.pill)
-					}
-					Spacer()
-				}
-				.padding(.horizontal, 16).padding(.bottom, 8)
-			}
+	private var toRow: some View {
+		HStack {
+			label("To")
+			ComposeRecipientField(text: $draft.to, suppressed: fromOpen) { store.suggestions($0, for: draft) }
+			ccToggles
 		}
+		.padding(.horizontal, 16).padding(.vertical, 9)
+		.raisedWhileDropdownOpen()
 	}
 
 	// MARK: Attachments

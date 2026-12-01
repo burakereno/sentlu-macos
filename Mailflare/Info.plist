@@ -17,6 +17,14 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
+			<string>com.sentlu.account-order</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
 			<string>com.sentlu.mail-message-selection</string>
 			<key>UTTypeConformsTo</key>
 			<array>

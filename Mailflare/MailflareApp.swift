@@ -3,11 +3,25 @@ import SwiftUI
 @main
 struct SentluApp: App {
 	@State private var store: MailStore
-	@State private var updater = AppUpdater()
+	@State private var updater: AppUpdater
+	@NSApplicationDelegateAdaptor(ComposeQuitDelegate.self) private var lifecycle
 
 	init() {
 		AppAppearance.applySaved()
-		_store = State(initialValue: MailStore())
+		let store = MailStore()
+		let updater = AppUpdater()
+		_store = State(initialValue: store)
+		_updater = State(initialValue: updater)
+		let composeWindow = lifecycle.composer
+		lifecycle.store = store
+		updater.prepareForRestart = { [weak store] in
+			guard let store else { return false }
+			return await composeWindow.prepareForExit(store: store)
+		}
+		store.updateComposeWindow = { [weak store] draft in
+			if let store { composeWindow.show(draft, store: store) }
+		}
+		store.focusComposeWindow = { composeWindow.focus() }
 	}
 
 	var body: some Scene {
