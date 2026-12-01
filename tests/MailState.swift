@@ -129,6 +129,54 @@ enum MailStateTests {
 		precondition(store.messages.map(\.id) == ["2", "1"] && store.total == 2)
 		let preview = await store.preview(of: tab)
 		precondition(preview.total == 2 && preview.unread == 2)
+		try await verifyComposeSender(store, primary: account, secondary: secondary, database: database)
+	}
+
+	@MainActor static func verifyComposeSender(_ store: MailStore, primary: Account, secondary: Account, database: OpaquePointer?) async throws {
+		let sql = """
+			INSERT INTO accounts (id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at)
+			VALUES ('second','other@example.invalid','http://127.0.0.1:1','','','','second',0);
+			INSERT INTO identities (account_id,id,name,email) VALUES
+				('test','imap','Primary','test@example.invalid'),
+				('second','imap','Secondary','other@example.invalid');
+			"""
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+		store.accountList = [primary, secondary]
+		store.refreshMailboxes()
+		store.activeViewID = nil
+		store.newMessage()
+		let single = store.compose!
+		precondition(store.composeSenders(for: single).count == 1)
+		precondition(store.composeSender(for: single)?.identity.email == primary.email)
+		store.discardComposer(single)
+
+		store.unifiedExcluded = []
+		store.selectAllAccounts()
+		store.newMessage()
+		var draft = store.compose!
+		let choices = store.composeSenders(for: draft)
+		precondition(choices.count == 2 && Set(choices.map(\.id)).count == 2)
+		precondition(store.composeSender(for: draft)?.accountID == primary.id)
+		precondition(store.chooseSender(choices[1], for: &draft))
+		precondition(store.composeSender(for: draft)?.identity.email == secondary.email)
+		var reply = ComposeDraft()
+		reply.accountID = primary.id
+		reply.identityID = "imap"
+		precondition(!store.chooseSender(choices[1], for: &reply))
+
+		draft.to = "recipient@example.invalid"
+		draft.subject = "Selected sending account"
+		store.minimize(draft)
+		store.newMessage()
+		precondition(store.compose == draft)
+		try store.commit(draft, send: true)
+		let deadline = ContinuousClock.now + .seconds(5)
+		while store.outboxes[secondary.id]?.contains(where: { $0.subject == draft.subject }) != true || store.minimizedDraft != nil {
+			precondition(ContinuousClock.now < deadline, "The send did not queue under the selected account")
+			try await Task.sleep(for: .milliseconds(20))
+		}
+		precondition(store.outboxes[primary.id]?.contains(where: { $0.subject == draft.subject }) != true)
+		print("Verified single and combined composer senders, account-qualified identity IDs, draft recovery and outbox ownership.")
 	}
 
 	@MainActor static func finish(_ store: MailStore) async throws {

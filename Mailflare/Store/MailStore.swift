@@ -762,9 +762,6 @@ final class MailStore {
 		return loaded
 	}
 
-	/// The addresses a draft can be sent from: those of the account it is written in.
-	func identities(for draft: ComposeDraft) -> [Identity] { draft.accountID.map(identities(forAccount:)) ?? identities }
-
 	private static func loadInboxViews() -> [InboxView] {
 		guard let data = UserDefaults.standard.data(forKey: "inboxViews") else { return [] }
 		return (try? JSONDecoder().decode([InboxView].self, from: data)) ?? []
@@ -1079,6 +1076,7 @@ final class MailStore {
 
 	private func mailChanged(_ id: String, folders: Bool) {
 		guard accountList.contains(where: { $0.id == id }), !removingAccounts.contains(id) else { return }
+		if folders { identityCache.removeValue(forKey: id) }
 		mailChanges[id, default: 0] += 1
 		let delay = MailPoll.delay(previous: nil, active: id == accountID && NSApp.isActive, failed: false)
 		pollBackoff[id] = (delay, Date().addingTimeInterval(delay))
@@ -2759,6 +2757,43 @@ final class MailStore {
 		await profiles.refresh(mailboxAccount, force: true)
 	}
 
+	struct ComposeSender: Identifiable {
+		let accountID: String
+		let identity: Identity
+		var id: String { ViewMessageID.make(account: accountID, message: identity.id) }
+	}
+
+	private func composeAccount(for draft: ComposeDraft) -> String {
+		draft.senderAccountID ?? draft.accountID ?? accountID
+	}
+
+	func composeSenders(for draft: ComposeDraft) -> [ComposeSender] {
+		_ = mailRevision
+		let accountIDs = draft.senderAccountIDs ?? [draft.accountID ?? accountID]
+		return accountIDs.filter { id in
+			!removingAccounts.contains(id) && accountList.contains { $0.id == id }
+		}.flatMap { id in
+			identities(forAccount: id).map { ComposeSender(accountID: id, identity: $0) }
+		}
+	}
+
+	func composeSender(for draft: ComposeDraft) -> ComposeSender? {
+		let id = composeAccount(for: draft)
+		let senders = composeSenders(for: draft).filter { $0.accountID == id }
+		if let selected = senders.first(where: { $0.identity.id == draft.identityID }) { return selected }
+		// Legacy drafts can have a missing identity. An explicit choice must not silently change.
+		return draft.senderAccountID == nil || draft.identityID == nil ? senders.first : nil
+	}
+
+	@discardableResult
+	func chooseSender(_ sender: ComposeSender, for draft: inout ComposeDraft) -> Bool {
+		guard composeSender(for: draft)?.id != sender.id,
+			  composeSenders(for: draft).contains(where: { $0.id == sender.id }) else { return false }
+		draft.senderAccountID = sender.accountID
+		draft.identityID = sender.identity.id
+		return true
+	}
+
 	func newMessage() {
 		if compose != nil { return }
 		if let draft = minimizedDraft {
@@ -2767,8 +2802,18 @@ final class MailStore {
 		}
 		var d = ComposeDraft()
 		d.accountID = accountID
-		d.identityID = (scopeID.flatMap { scope in identities.first { $0.id.hasPrefix(scope + "~") } } ?? identities.first)?.id
-		d.body = profiles.signatureHTML(accountID, identityID: d.identityID)
+		let view = loadView
+		d.senderAccountIDs = view?.accountIDs
+		let preferredAccount = view == nil ? accountID : (focus?.accountID ?? accountID)
+		let preferredInbox = view == nil ? scopeInbox?.id : focus?.inboxID
+		let senders = composeSenders(for: d)
+		let preferred = senders.filter { $0.accountID == preferredAccount }
+		if let sender = preferredInbox.flatMap({ inbox in preferred.first { $0.identity.id.hasPrefix(inbox + "~") } })
+			?? preferred.first ?? senders.first {
+			d.identityID = sender.identity.id
+			d.senderAccountID = sender.accountID
+		}
+		d.body = profiles.signatureHTML(composeAccount(for: d), identityID: d.identityID)
 		d.automaticSignature = d.body
 		compose = d
 	}
@@ -2831,8 +2876,7 @@ final class MailStore {
 	}
 
 	private func outgoing(_ d: ComposeDraft) throws -> OutgoingMessage {
-		let available = identities(for: d)
-		guard let identity = available.first(where: { $0.id == d.identityID }) ?? available.first else {
+		guard let identity = composeSender(for: d)?.identity else {
 			throw CoreError.InvalidInput(message: "This account has no address to send from.")
 		}
 		return OutgoingMessage(
@@ -2855,17 +2899,18 @@ final class MailStore {
 		guard core != nil else { return }
 		let message = try outgoing(draft)
 		if send, message.to.isEmpty { throw CoreError.InvalidInput(message: "Add at least one valid recipient.") }
-		let origin = draft.accountID ?? accountID
+		let shelfOwner = draft.accountID ?? accountID
+		let senderAccount = composeAccount(for: draft)
 		compose = nil
-		enqueue(message, accountID: origin, send: send, onSuccess: { [weak self] _ in
-			do { try self?.draftShelf?.remove(draft.id, owner: origin) }
+		enqueue(message, accountID: senderAccount, send: send, onSuccess: { [weak self] _ in
+			do { try self?.draftShelf?.remove(draft.id, owner: shelfOwner) }
 			catch { self?.banner = "Message queued, but its local draft could not be removed." }
 		}) { [weak self] in
 			guard let self else { return }
-			guard accountList.contains(where: { $0.id == origin }) else { return }
-			if account?.id != origin { keepDraft(draft, owner: origin); return }
+			guard accountList.contains(where: { $0.id == shelfOwner }) else { return }
+			if account?.id != shelfOwner { keepDraft(draft, owner: shelfOwner); return }
 			// Back where it was, unless another message took the composer meanwhile.
-			if compose == nil { compose = draft } else { keepDraft(draft, owner: origin) }
+			if compose == nil { compose = draft } else { keepDraft(draft, owner: shelfOwner) }
 		}
 	}
 

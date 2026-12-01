@@ -36,9 +36,11 @@ struct ComposeView: View {
 		_showBcc = State(initialValue: !draft.bcc.isEmpty)
 	}
 
+	private var signatureAccount: String? { draft.senderAccountID ?? draft.accountID }
+
 	private func updateSignature() {
-		guard let account = draft.accountID else { return }
-		let next = store.profiles.signatureHTML(account, identityID: draft.identityID)
+		guard let sender = store.composeSender(for: draft) else { return }
+		let next = store.profiles.signatureHTML(sender.accountID, identityID: sender.identity.id)
 		guard draft.automaticSignature != next else { return }
 		if let previous = draft.automaticSignature, draft.body == previous { draft.body = next }
 		draft.automaticSignature = next
@@ -60,7 +62,7 @@ struct ComposeView: View {
 	}
 
 	private var signatureReady: Bool { !refreshingSignature && pendingSignature == nil }
-	private var canSend: Bool { signatureReady && !Addresses.parse(draft.to).isEmpty && !store.identities(for: draft).isEmpty }
+	private var canSend: Bool { signatureReady && !Addresses.parse(draft.to).isEmpty && store.composeSender(for: draft) != nil }
 	private static func fittingHeight() -> CGFloat {
 		let window = (NSApp.mainWindow ?? NSApp.keyWindow)?.frame.height ?? 740
 		return min(660, max(460, window - 80))
@@ -69,7 +71,7 @@ struct ComposeView: View {
 	private static let attachmentLimit = 10 * 1024 * 1024
 
 	var body: some View {
-		let identities = store.identities(for: draft)
+		let senders = store.composeSenders(for: draft)
 		VStack(spacing: 0) {
 			HStack {
 				Text(draft.title)
@@ -80,10 +82,8 @@ struct ComposeView: View {
 			rule
 
 			// Headers, then the body and its tools, flat on the window with hairlines between.
-			if identities.count > 1 {
-				fromRow(identities)
-				rule
-			}
+			fromRow(senders)
+			rule
 			recipientField("To", text: $draft.to, trailing: AnyView(ccToggles))
 			rule
 			if showCc {
@@ -122,10 +122,10 @@ struct ComposeView: View {
 				.zIndex(5)
 		}
 		.onChange(of: draft) { _, updated in if store.compose?.id == updated.id { store.compose = updated } }
-		.task(id: draft.id) {
-			guard draft.title == "New Message", draft.automaticSignature != nil, let account = draft.accountID else { return }
+		.task(id: signatureAccount) {
+			guard draft.title == "New Message", draft.automaticSignature != nil, let account = signatureAccount else { return }
 			await store.refreshSignatures(account)
-			guard !Task.isCancelled else { return }
+			guard !Task.isCancelled, signatureAccount == account else { return }
 			updateSignature()
 			refreshingSignature = false
 		}
@@ -243,7 +243,7 @@ struct ComposeView: View {
 				tooltipAbove: true
 			) { if aiReady { togglePrompt() } }
 			Spacer()
-			Button("Save Draft") { run(send: false) }.buttonStyle(.pill).disabled(!signatureReady)
+			Button("Save Draft") { run(send: false) }.buttonStyle(.pill).disabled(!signatureReady || store.composeSender(for: draft) == nil)
 			sendButton
 		}
 	}
@@ -370,36 +370,46 @@ struct ComposeView: View {
 
 	/// Like a Settings dropdown: the label on the left, then the choice across the rest of the row
 	/// with its chevron at the far right, opening the same card below it.
-	private func fromRow(_ identities: [Identity]) -> some View {
-		let selected = identities.first { $0.id == draft.identityID } ?? identities.first
+	private func fromRow(_ senders: [MailStore.ComposeSender]) -> some View {
+		let selected = store.composeSender(for: draft)
 		return HStack(spacing: 0) {
 			label("From")
-			FromPickerButton(text: selected?.composerLabel ?? "", isOpen: fromOpen) {
-				withAnimation(.snappy(duration: 0.2)) { fromOpen.toggle() }
-			}
-			.overlay(alignment: .topLeading) {
-				if fromOpen {
-					fromDropdown(identities, selectedID: selected?.id)
-						.offset(y: 32)
+			if senders.count > 1 || (selected == nil && !senders.isEmpty) {
+				FromPickerButton(text: selected?.identity.composerLabel ?? "Choose Sender", isOpen: fromOpen) {
+					withAnimation(.snappy(duration: 0.2)) { fromOpen.toggle() }
 				}
+				.overlay(alignment: .topLeading) {
+					if fromOpen {
+						fromDropdown(senders, selectedID: selected?.id)
+							.offset(y: 32)
+					}
+				}
+				.clickAway(isActive: fromOpen) { withAnimation(.snappy(duration: 0.2)) { fromOpen = false } }
+			} else {
+				Text(selected?.identity.composerLabel ?? "No sending address")
+					.font(Typography.body).lineLimit(1)
+					.padding(.horizontal, 8).padding(.vertical, 4)
+					.frame(maxWidth: .infinity, alignment: .leading)
 			}
-			.clickAway(isActive: fromOpen) { withAnimation(.snappy(duration: 0.2)) { fromOpen = false } }
 		}
 		.padding(.horizontal, 16).padding(.vertical, 5)
 		.zIndex(fromOpen ? 10 : 0)
 	}
 
-	private func fromDropdown(_ identities: [Identity], selectedID: String?) -> some View {
-		let groups = Dictionary(grouping: identities, by: \.senderDomain)
+	private func fromDropdown(_ senders: [MailStore.ComposeSender], selectedID: String?) -> some View {
+		let groups = Dictionary(grouping: senders) { $0.identity.senderDomain }
 		var seen = Set<String>()
-		let domains = identities.map(\.senderDomain).filter { seen.insert($0).inserted }
+		let domains = senders.map(\.identity.senderDomain).filter { seen.insert($0).inserted }
 		let rows = VStack(spacing: 2) {
 			ForEach(domains, id: \.self) { domain in
 				if domain != domains.first { DropdownDivider().accessibilityHidden(true) }
-				ForEach(groups[domain, default: []]) { identity in
-					DropdownRow(label: identity.composerLabel, isSelected: identity.id == selectedID) {
-						if draft.identityID != identity.id {
-							draft.identityID = identity.id
+				ForEach(groups[domain, default: []]) { sender in
+					DropdownRow(label: sender.identity.composerLabel, isSelected: sender.id == selectedID) {
+						let previousAccount = signatureAccount
+						if store.chooseSender(sender, for: &draft) {
+							if previousAccount != signatureAccount, draft.title == "New Message", draft.automaticSignature != nil {
+								refreshingSignature = true
+							}
 							updateSignature()
 						}
 						withAnimation(.snappy(duration: 0.2)) { fromOpen = false }

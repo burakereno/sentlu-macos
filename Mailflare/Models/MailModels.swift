@@ -85,6 +85,10 @@ struct ComposeDraft: Identifiable, Codable, Equatable {
 	var replacesDraftID: String?
 	/// The account the message is written in; nil is the account in view.
 	var accountID: String?
+	/// A new message in a combined view can use a sender from any of these accounts.
+	var senderAccountIDs: [String]?
+	/// The delivery account, when a sender has been picked. The local draft stays on its original shelf.
+	var senderAccountID: String?
 }
 
 extension OutgoingAttachment: @retroactive Codable {
