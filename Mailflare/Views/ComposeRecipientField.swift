@@ -3,6 +3,7 @@ import MailflareCore
 
 struct ComposeRecipientField: View {
 	@Binding var text: String
+	var title = "To"
 	var suppressed = false
 	var contacts: (String) -> [EmailAddress]
 
@@ -11,22 +12,32 @@ struct ComposeRecipientField: View {
 	@State private var highlightedID: String?
 	@State private var fieldHeight: CGFloat = 0
 
-	private var separator: String.Index? { text.lastIndex(where: { ",;\n".contains($0) }) }
+	private var list: Addresses.List { Addresses.List(text) }
 
 	private var suggestions: [EmailAddress] {
 		guard focused, !suppressed, dismissedText != text else { return [] }
-		let start = separator.map { text.index(after: $0) } ?? text.startIndex
-		let query = text[start...].trimmingCharacters(in: .whitespacesAndNewlines)
+		let query = list.entries.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 		guard query.count >= 2 else { return [] }
-		let added = Set(Addresses.parse(text).map { $0.email.lowercased() })
+		let added = Set(list.addresses.map { $0.email.lowercased() })
 		return contacts(query).filter { !added.contains($0.email.lowercased()) }
 	}
 
 	var body: some View {
 		let matches = suggestions
-		TextField("", text: $text)
+		VStack(alignment: .leading, spacing: 4) {
+			input(matches)
+			if let invalid = list.firstInvalid(includingLast: !focused) {
+				Label("Check the address “\(invalid)”.", systemImage: "exclamationmark.circle")
+					.font(Typography.meta).foregroundStyle(.primary).lineLimit(2)
+					.accessibilityLabel("Invalid address in \(title): \(invalid)")
+			}
+		}
+	}
+
+	private func input(_ matches: [EmailAddress]) -> some View {
+		TextField("Name or email address", text: $text)
 			.textFieldStyle(.plain).font(Typography.body)
-			.accessibilityLabel("To")
+			.accessibilityLabel(title)
 			.focused($focused)
 			.onKeyPress(keys: [.upArrow, .downArrow, .return, .escape], phases: .down) { press in
 				guard focused, dismissedText != text, !matches.isEmpty,
@@ -65,10 +76,9 @@ struct ComposeRecipientField: View {
 	}
 
 	private func choose(_ address: EmailAddress) {
-		// The composer treats these characters as address separators, including in pasted lists.
-		let value = address.name?.contains(where: { ",;\n".contains($0) }) == true ? address.email : address.formatted
-		let preceding = separator.map { String(text[...$0]) + " " } ?? ""
-		text = preceding + value + ", "
+		let start = list.entries.last?.startIndex ?? text.startIndex
+		let prefix = text[..<start]
+		text = prefix + (prefix.isEmpty ? "" : " ") + Addresses.format([address]) + ", "
 		focused = true
 	}
 }

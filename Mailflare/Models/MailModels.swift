@@ -90,6 +90,13 @@ struct ComposeDraft: Identifiable, Codable, Equatable {
 	/// The delivery account, when a sender has been picked. The local draft stays on its original shelf.
 	var senderAccountID: String?
 
+	var invalidRecipient: (field: String, value: String)? {
+		for (field, text) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
+			if let invalid = Addresses.List(text).firstInvalid() { return (field, invalid) }
+		}
+		return nil
+	}
+
 	func hasEditedHeaders(since original: Self) -> Bool {
 		to != original.to || cc != original.cc || bcc != original.bcc || subject != original.subject
 			|| identityID != original.identityID || senderAccountID != original.senderAccountID
@@ -127,20 +134,73 @@ enum SignInOutcome {
 }
 
 enum Addresses {
-	/// Parses `a@b, Name <c@d>` into addresses; entries without an `@` are dropped.
-	static func parse(_ field: String) -> [EmailAddress] {
-		field.split(whereSeparator: { ",;\n".contains($0) }).compactMap { part in
-			let s = part.trimmingCharacters(in: .whitespaces)
-			if let lt = s.lastIndex(of: "<"), let gt = s.lastIndex(of: ">"), lt < gt {
-				let email = String(s[s.index(after: lt)..<gt]).trimmingCharacters(in: .whitespaces)
-				let name = s[..<lt].trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"")))
-				return email.contains("@") ? EmailAddress(name: name.isEmpty ? nil : name, email: email) : nil
+	/// Keep the last entry even when empty so suggestions and validation agree about the current edit.
+	struct List {
+		let entries: [Substring]
+
+		init(_ text: String) {
+			var quoted = false
+			var escaped = false
+			entries = text.split(omittingEmptySubsequences: false) { character in
+				if escaped { escaped = false; return false }
+				if quoted && character == "\\" { escaped = true; return false }
+				if character == "\"" { quoted.toggle(); return false }
+				return !quoted && (character == "," || character == ";" || character.isNewline)
 			}
-			return s.contains("@") ? EmailAddress(name: nil, email: s) : nil
+		}
+
+		var addresses: [EmailAddress] { entries.compactMap(Addresses.address) }
+
+		func firstInvalid(includingLast: Bool = true) -> String? {
+			let candidates = includingLast ? entries[...] : entries.dropLast()
+			for entry in candidates {
+				let value = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+				if !value.isEmpty && Addresses.address(entry) == nil { return value }
+			}
+			return nil
 		}
 	}
 
-	static func format(_ list: [EmailAddress]) -> String { list.map(\.formatted).joined(separator: ", ") }
+	// Dot-atom or quoted local part, with a DNS name or domain literal. Internal
+	// domains, plus tags, and international addresses are valid composer input.
+	private static let mailbox: NSRegularExpression = {
+		let atom = #"[\p{L}\p{M}\p{N}!#$%&'*+/=?^_`{|}~-]+"#
+		let quoted = #""(?:[^"\\\p{Cc}]|\\[^\p{Cc}])*""#
+		let label = #"[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}-]*[\p{L}\p{M}\p{N}])?"#
+		let literal = #"\[(?:[Ii][Pp][Vv]6:)?[0-9A-Fa-f:.]+\]"#
+		let pattern = #"\A(?:\#(atom)(?:\.\#(atom))*|\#(quoted))@(?:\#(label)(?:\.\#(label))*|\#(literal))\z"#
+		return try! NSRegularExpression(pattern: pattern)
+	}()
+
+	private static func address(_ part: Substring) -> EmailAddress? {
+		let text = part.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !text.isEmpty, text.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+		var email = text
+		var name: String?
+		if text.last == ">", let open = text.lastIndex(of: "<") {
+			let prefix = text[..<open].trimmingCharacters(in: .whitespaces)
+			email = text[text.index(after: open)..<text.index(before: text.endIndex)].trimmingCharacters(in: .whitespaces)
+			if prefix.hasPrefix("\"") {
+				guard prefix.count >= 2, prefix.hasSuffix("\"") else { return nil }
+				name = String(prefix.dropFirst().dropLast()).replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
+			} else {
+				guard !prefix.contains(where: { "<>\"@".contains($0) }) else { return nil }
+				name = prefix.isEmpty ? nil : prefix
+			}
+		}
+		guard mailbox.firstMatch(in: email, range: NSRange(email.startIndex..., in: email)) != nil else { return nil }
+		return EmailAddress(name: name, email: email)
+	}
+
+	static func parse(_ field: String) -> [EmailAddress] { List(field).addresses }
+
+	static func format(_ list: [EmailAddress]) -> String {
+		list.map { address in
+			guard let name = address.name, name.contains(where: { ",;<>@\"\\".contains($0) }) else { return address.formatted }
+			let escaped = name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+			return "\"\(escaped)\" <\(address.email)>"
+		}.joined(separator: ", ")
+	}
 }
 
 func describe(_ error: Error) -> String {

@@ -38,7 +38,7 @@ struct RootView: View {
 		}
 		.background(MovableByBackground(isOn: store.phase == .signedOut))
 		.onAppear {
-			store.presentNotificationWindow = { [openWindow] in
+			store.presentMailWindow = { [openWindow] in
 				NSApp.activate(ignoringOtherApps: true)
 				if let window = NSApp.windows.first(where: {
 					$0.canBecomeMain && $0.sheetParent == nil && !($0 is NSPanel) && $0.identifier != ComposeWindow.identifier

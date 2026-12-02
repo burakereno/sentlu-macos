@@ -74,7 +74,7 @@ final class MailStore {
 	@ObservationIgnored private var selectionRecovery: (anchor: String, candidates: [String])?
 	@ObservationIgnored private var markReadTask: Task<Void, Never>?
 	let notifier = MailNotifier()
-	@ObservationIgnored var presentNotificationWindow: () -> Void = {}
+	@ObservationIgnored var presentMailWindow: () -> Void = {}
 	var backgroundNotificationLaunch = false
 	@ObservationIgnored private var restoreTask: Task<Void, Never>?
 	private var notificationSelection: MessageSummary?
@@ -1389,7 +1389,7 @@ final class MailStore {
 		}
 
 		backgroundNotificationLaunch = false
-		presentNotificationWindow()
+		presentMailWindow()
 		if action.messageID != nil, summary == nil {
 			banner = "This message is no longer available."
 			return
@@ -3216,6 +3216,9 @@ final class MailStore {
 	}
 
 	private func outgoing(_ d: ComposeDraft) throws -> OutgoingMessage {
+		if let invalid = d.invalidRecipient {
+			throw CoreError.InvalidInput(message: "Check the address “\(invalid.value)” in \(invalid.field).")
+		}
 		guard let identity = composeSender(for: d)?.identity else {
 			throw CoreError.InvalidInput(message: "This account has no address to send from.")
 		}
@@ -3238,6 +3241,16 @@ final class MailStore {
 		guard core != nil else { throw CoreError.Storage(message: "The mail database is not available.") }
 		guard composerWrite == nil, compose?.id == draft.id else {
 			throw CoreError.InvalidInput(message: "The composer is busy.")
+		}
+		if !send, draft.invalidRecipient != nil {
+			// A server draft can only represent parsed addresses. Keep unfinished input verbatim.
+			guard keepDraft(draft, owner: draft.accountID ?? accountID) else {
+				throw CoreError.Storage(message: banner ?? "Could not save the draft on this Mac.")
+			}
+			closeComposer(draft.id)
+			showToast("Draft saved on this Mac", detail: "Reopen it from Local Drafts next to Compose.", icon: .check)
+			completion?(true)
+			return
 		}
 		let message = try outgoing(draft)
 		if send, message.to.isEmpty { throw CoreError.InvalidInput(message: "Add at least one valid recipient.") }

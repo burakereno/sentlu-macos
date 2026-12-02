@@ -235,7 +235,7 @@ struct ComposerEditor: NSViewRepresentable {
 		#ed:empty::before{content:attr(data-placeholder);color:#8e8e93;pointer-events:none}
 		blockquote{margin:0 0 0 2px;padding-left:12px;border-left:3px solid rgba(128,128,128,.45);color:inherit;opacity:.85}
 		a{color:#0a84ff}img{max-width:100%;height:auto}pre{font-family:inherit}\(fit)
-		</style></head><body><div id="ed" contenteditable="true" spellcheck="true" data-placeholder="\(hint)">\(sanitize(body))</div></body></html>
+		</style></head><body><div id="ed" role="textbox" aria-multiline="true" aria-label="Message body" contenteditable="true" spellcheck="true" data-placeholder="\(hint)">\(sanitize(body))</div></body></html>
 		"""
 	}
 

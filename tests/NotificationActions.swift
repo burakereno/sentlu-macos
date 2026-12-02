@@ -58,7 +58,7 @@ enum NotificationActionsTest {
 		guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { fatalError(String(cString: sqlite3_errmsg(db))) }
 
 		var windowOpenCount = 0
-		store.presentNotificationWindow = { windowOpenCount += 1 }
+		store.presentMailWindow = { windowOpenCount += 1 }
 		// A background response launches the app on its last account and acts only on the addressed account.
 		let startedInBackground = !NSApp.isActive
 		let mark = action(MailNotificationAction.markReadID, "other", "same")

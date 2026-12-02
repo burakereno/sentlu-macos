@@ -376,6 +376,35 @@ enum MailStateTests {
 			preconditionFailure("Review incorrectly succeeded while another composer was open")
 		} catch { precondition(store.compose == draft) }
 
+		let display = EmailAddress(name: "Doe, Jane", email: "jane+work@example.com")
+		let formatted = Addresses.format([display])
+		precondition(Addresses.parse(formatted) == [display])
+		let quotedLocal = #""first,last"@example.com"#
+		precondition(Addresses.parse(quotedLocal).first?.email == quotedLocal)
+		let mixed = Addresses.List(formatted + "; user@intranet, eksik")
+		precondition(mixed.addresses.map(\.email) == [display.email, "user@intranet"])
+		precondition(mixed.firstInvalid() == "eksik" && mixed.firstInvalid(includingLast: false) == nil)
+		precondition(Addresses.List("eksik, ").firstInvalid(includingLast: false) == "eksik")
+		for invalid in ["a@@example.com", "@example.com", "name@", "first last@example.com",
+						"a..b@example.com", "name <a@example.com> extra", "name@example..com"] {
+			precondition(Addresses.List(invalid).firstInvalid() == invalid)
+		}
+		for key in [\ComposeDraft.to, \ComposeDraft.cc, \ComposeDraft.bcc] {
+			var unfinished = draft
+			unfinished[keyPath: key] = formatted + ", eksik"
+			do {
+				try store.commit(unfinished, send: true)
+				preconditionFailure("Queued a message with an invalid recipient")
+			} catch {
+				precondition(describe(error).contains("eksik") && store.composerWrite == nil && store.compose != nil)
+			}
+			try store.commit(unfinished, send: false)
+			precondition(store.compose == nil && store.minimizedDrafts.contains(unfinished))
+			store.resumeDraft(unfinished.id)
+			precondition(store.compose == unfinished)
+		}
+		store.compose = draft
+
 		var broken = draft
 		let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		broken.attachments = [OutgoingAttachment(filePath: missing.path, blobId: nil, name: "missing.txt", mimeType: "text/plain", size: 1)]

@@ -67,7 +67,7 @@ struct ComposeView: View {
 	}
 
 	private var signatureReady: Bool { !refreshingSignature && pendingSignature == nil }
-	private var canSend: Bool { store.composerWrite == nil && !checkingEditor && signatureReady && !Addresses.parse(draft.to).isEmpty && store.composeSender(for: draft) != nil }
+	private var canSend: Bool { store.composerWrite == nil && !checkingEditor && signatureReady && !Addresses.parse(draft.to).isEmpty && draft.invalidRecipient == nil && store.composeSender(for: draft) != nil }
 	private var canSaveDraft: Bool { signatureReady && store.composeSender(for: draft) != nil }
 
 	private static let attachmentLimit = 10 * 1024 * 1024
@@ -78,14 +78,14 @@ struct ComposeView: View {
 			// Headers, then the body and its tools, flat on the window with hairlines between.
 			fromRow(senders)
 			rule
-			toRow
+			recipientRow("To", text: $draft.to)
 			rule
 			if showCc {
-				field("Cc", text: $draft.cc)
+				recipientRow("Cc", text: $draft.cc)
 				rule
 			}
 			if showBcc {
-				field("Bcc", text: $draft.bcc)
+				recipientRow("Bcc", text: $draft.bcc)
 				rule
 			}
 			field("Subject", text: $draft.subject)
@@ -152,7 +152,9 @@ struct ComposeView: View {
 	private var ccToggles: some View {
 		HStack(spacing: 4) {
 			toggleButton("Cc", isOn: showCc) { showCc.toggle() }
+				.disabled(showCc && Addresses.List(draft.cc).firstInvalid() != nil)
 			toggleButton("Bcc", isOn: showBcc) { showBcc.toggle() }
+				.disabled(showBcc && Addresses.List(draft.bcc).firstInvalid() != nil)
 		}
 	}
 
@@ -241,13 +243,19 @@ struct ComposeView: View {
 		HStack(spacing: 8) {
 			Button("Save Draft") { withEditorSnapshot { _ in saveDraft() } }
 				.buttonStyle(.pill).disabled(!canSaveDraft || checkingEditor)
-			TitlebarIconButton(
-				icon: .sparkles,
-				help: aiReady ? "AI Writer" : "Set AI Provider to enable AI Writer",
-				isActive: promptOpen,
-				isDimmed: !aiReady,
-				tooltipAbove: true
-			) { if aiReady { togglePrompt() } }
+			if aiReady {
+				TitlebarIconButton(icon: .sparkles, help: "AI Writer", isActive: promptOpen, tooltipAbove: true) { togglePrompt() }
+			} else {
+				Button {
+					store.settingsPage = .ai
+					store.presentMailWindow()
+				} label: {
+					Label("Set Up AI Writer", systemImage: "sparkles")
+				}
+				.labelStyle(.titleAndIcon)
+				.buttonStyle(.borderless)
+				.help("Open AI Providers in Settings")
+			}
 			Spacer()
 			templatesButton
 		}
@@ -507,11 +515,11 @@ struct ComposeView: View {
 		.padding(.horizontal, 16).padding(.vertical, 9)
 	}
 
-	private var toRow: some View {
-		HStack {
-			label("To")
-			ComposeRecipientField(text: $draft.to, suppressed: fromOpen) { store.suggestions($0, for: draft) }
-			ccToggles
+	private func recipientRow(_ title: String, text: Binding<String>) -> some View {
+		HStack(alignment: .firstTextBaseline) {
+			label(title)
+			ComposeRecipientField(text: text, title: title, suppressed: fromOpen) { store.suggestions($0, for: draft) }
+			if title == "To" { ccToggles }
 		}
 		.padding(.horizontal, 16).padding(.vertical, 9)
 		.raisedWhileDropdownOpen()
