@@ -141,10 +141,15 @@ from ds_store import DSStore, DSStoreEntry
 from ds_store.store import codecs
 from mac_alias import Alias
 
-volume = Path(sys.argv[1])
+# mac_alias derives the HFS path from the mount point reported by statfs.
+# Resolve /tmp to /private/tmp so the alias stays inside the disk image.
+volume = Path(sys.argv[1]).resolve(strict=True)
 name = sys.argv[2]
 width, height, icon, app_x, apps_x, y = map(int, sys.argv[3:9])
-picture = Alias.for_file(str(volume / ".background/background.png")).to_bytes()
+alias = Alias.for_file(str(volume / ".background/background.png"))
+if alias.target.posix_path != b"/.background/background.png":
+    raise ValueError("Finder background alias points outside the installer")
+picture = alias.to_bytes()
 bookmark = Path(sys.argv[9]).read_bytes()
 # A split first chunk cannot be decoded as a complete bookmark by ds_store.
 codecs.pop(b"pBBk", None)
