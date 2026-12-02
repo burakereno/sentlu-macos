@@ -134,7 +134,9 @@ final class MailStore {
 	/// The rewrite prompts offered in the reply box: built in, and the user's own.
 	let aiPrompts = AIPromptLibrary()
 	@ObservationIgnored private let messageBrands = MessageBrandCache()
-	@ObservationIgnored private let gmailSenderBrands = GmailSenderBrands()
+	@ObservationIgnored private lazy var gmailSenderBrands = GmailSenderBrands { [weak self] key in
+		await self?.loadGmailBrand(key)
+	}
 	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-avatars", isDirectory: true))
 
 	var sidebar: SidebarItem = .allInboxes
@@ -376,6 +378,7 @@ final class MailStore {
 			guard let core = self?.core else { return 300 }
 			return try await GmailInboxListener.listen(core, accountID: id, event: event)
 		},
+		availabilityChanged: { [weak self] in self?.gmailSenderBrands.setOnline($0) },
 		eventReceived: { [weak self] id, event in
 			guard let self else { return }
 			switch event {
@@ -938,15 +941,20 @@ final class MailStore {
 	}
 
 	func verifyOpenedGmailBrand(_ key: GmailSenderBrands.Key) async {
-		guard let core else { return }
-		// Avoid starting an IMAP fetch for messages passed over with the arrow keys.
 		do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-		await gmailSenderBrands.verify(key, isCurrent: {
-			guard let message = selectedMessage else { return false }
-			return gmailBrandKey(for: message, role: role(of: message)) == key
-		}) {
-			return try? await core.gmailMessageBrand(accountId: key.account, messageId: key.message)
-		}
+		guard let message = selectedMessage, gmailBrandKey(for: message, role: role(of: message)) == key else { return }
+		gmailSenderBrands.prioritizeOpened(key)
+	}
+
+	func setVisibleGmailBrands(_ keys: [GmailSenderBrands.Key]) {
+		gmailSenderBrands.setVisible(keys)
+	}
+
+	private func loadGmailBrand(_ key: GmailSenderBrands.Key) async -> VerifiedBrand? {
+		guard !Task.isCancelled, let core, realtime.canReach(key.account),
+			  !lockedAccounts.contains(key.account), !removingAccounts.contains(key.account),
+			  accountList.contains(where: { $0.id == key.account }) else { return nil }
+		return try? await core.gmailMessageBrand(accountId: key.account, messageId: key.message)
 	}
 
 	private static func tagged(_ detail: MessageDetail, id: String) -> MessageDetail {
@@ -1263,8 +1271,9 @@ final class MailStore {
 		serverHits = nil
 		toastTask?.cancel()
 		toast = nil
-		bodyPrefetch?.task.cancel()
-		bodyPrefetch = nil
+		if let prefetch = bodyPrefetch, ViewMessageID.split(prefetch.key).account == id {
+			prefetch.task.cancel()
+		}
 		chat.reset()
 		invalidateCaches()
 	}
@@ -1427,6 +1436,11 @@ final class MailStore {
 				if error == nil { connectionNote = nil }
 			}
 		case .mailboxesChanged(let id): mailChanged(id, folders: true)
+		case .gmailInboxArrivals(let id, let messages):
+			guard ReadingSettings.showAvatars, !lockedAccounts.contains(id), !removingAccounts.contains(id),
+				  let account = accountList.first(where: { $0.id == id }),
+				  MailRealtime.Account(id: id, email: account.email, serverURL: account.serverUrl)?.transport == .gmail else { return }
+			gmailSenderBrands.enqueueArrivals(messages.map { .init(account: id, message: $0) })
 		case .messagesChanged(let id), .newMail(let id, _, _, _): mailChanged(id, folders: false)
 		case .outboxChanged(let id): refreshOutbox(account: id)
 		case .messageSent(let account, let clientID, let subject):
@@ -2504,6 +2518,7 @@ final class MailStore {
 			guard id != selectedID, let message = messages.first(where: { $0.id == id }),
 				  !["drafts", "junk", "trash"].contains(role(of: message)) else { continue }
 			let (acct, raw) = owner(of: id)
+			guard !lockedAccounts.contains(acct), realtime.canReach(acct) else { continue }
 			let key = qualifiedID(id)
 			let now = ContinuousClock.now
 			guard !removingAccounts.contains(acct), bodyLoads[key] == nil,
@@ -2515,6 +2530,7 @@ final class MailStore {
 			recentBodyPrefetches[key] = now
 			let task = Task(priority: .utility) { [weak self] in
 				defer { self?.bodyPrefetch = nil }
+				guard !Task.isCancelled else { return nil as MessageDetail? }
 				return try? await core.prefetchMessage(accountId: acct, messageId: raw)
 			}
 			bodyPrefetch = (key, task)
@@ -2524,7 +2540,7 @@ final class MailStore {
 
 	private func loadSelectedBody(_ id: String, account: String, core: MailCore) async throws -> MessageDetail {
 		let key = ViewMessageID.make(account: account, message: id)
-		if let prefetch = bodyPrefetch, prefetch.key == key, let body = await prefetch.task.value {
+		if let prefetch = bodyPrefetch, prefetch.key == key, let body = await prefetch.task.value, !prefetch.task.isCancelled {
 			return body
 		}
 		try Task.checkCancellation()

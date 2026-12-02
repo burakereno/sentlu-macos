@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import MailflareCore
 import SQLite3
+import SwiftUI
 import UniformTypeIdentifiers
 @testable import Sentlu
 
@@ -37,6 +38,7 @@ enum NativeTransferTests {
 			"""
 		guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { fatalError(String(cString: sqlite3_errmsg(db))) }
 		let accounts = ["A", "B"].map { Account(id: $0, email: $0 + "@gmail.com", displayName: $0, serverUrl: "http://127.0.0.1:1") }
+		verifyAccountDragPreview(accounts)
 		store.accountList = accounts
 		let boxes = store.mailboxes(of: "A")
 		store.account = accounts[0]; store.mailboxes = boxes
@@ -109,6 +111,38 @@ enum NativeTransferTests {
 		print("Verified account-scoped drag, stale drop rejection, folder and archive moves, preview file resolution, and Finder file promises.")
 	}
 
+	@MainActor static func verifyAccountDragPreview(_ accounts: [Account]) {
+		let list = AccountOrderList(accounts: accounts, name: { $0.id }, move: { _, _, _ in
+			preconditionFailure("A drag preview must not save the account order")
+		}, row: { Text($0.id) })
+		let coordinator = list.makeCoordinator()
+		let table = AccountOrderList<Text>.DragTable(frame: NSRect(x: 0, y: 0, width: 400, height: 116))
+		table.rowHeight = 58
+		table.intercellSpacing = .zero
+		table.addTableColumn(NSTableColumn(identifier: .init("accounts")))
+		table.dataSource = coordinator
+		table.delegate = coordinator
+		table.reloadData()
+		let top = table.rect(ofRow: 0).midY
+		let bottom = table.rect(ofRow: 1).midY
+		guard let firstCell = table.view(atColumn: 0, row: 0, makeIfNecessary: true),
+			  let item = coordinator.tableView(table, pasteboardWriterForRow: 1) else { fatalError("Missing test rows") }
+		let info = AccountDragInfo(source: table)
+		defer { info.draggingPasteboard.releaseGlobally() }
+		precondition(info.draggingPasteboard.writeObjects([item]))
+		info.draggingLocation = table.convert(NSPoint(x: 20, y: bottom), to: nil)
+		precondition(table.draggingEntered(info) == .move)
+		for _ in 0..<2 {
+			info.draggingLocation = table.convert(NSPoint(x: 20, y: top), to: nil)
+			precondition(table.draggingUpdated(info) == .move && table.row(for: firstCell) == 1,
+						 "Upper account must move down before release")
+			info.draggingLocation = table.convert(NSPoint(x: 20, y: bottom), to: nil)
+			precondition(table.draggingUpdated(info) == .move && table.row(for: firstCell) == 0,
+						 "Returning to the source row must move the other account back before release")
+		}
+		precondition(table.prepareForDragOperation(info) && table.performDragOperation(info))
+	}
+
 	static func write(_ promise: AttachmentFilePromise, to url: URL) async throws {
 		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
 			promise.filePromiseProvider(promise, writePromiseTo: url) { error in
@@ -116,4 +150,28 @@ enum NativeTransferTests {
 			}
 		}
 	}
+}
+
+@MainActor
+private final class AccountDragInfo: NSObject, NSDraggingInfo {
+	let draggingPasteboard = NSPasteboard.withUniqueName()
+	let draggingSource: Any?
+	var draggingLocation = NSPoint.zero
+	var draggingFormation = NSDraggingFormation.none
+	var animatesToDestination = false
+	var numberOfValidItemsForDrop = 1
+	let draggingSourceOperationMask = NSDragOperation.move
+	let draggingSequenceNumber = 1
+	let springLoadingHighlight = NSSpringLoadingHighlight.none
+	var draggingDestinationWindow: NSWindow? { (draggingSource as? NSView)?.window }
+	var draggedImageLocation: NSPoint { draggingLocation }
+	nonisolated var draggedImage: NSImage? { nil }
+
+	init(source: NSTableView) { draggingSource = source }
+
+	func slideDraggedImage(to screenPoint: NSPoint) {}
+	func resetSpringLoading() {}
+	func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass],
+								searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+								using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 }

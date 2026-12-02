@@ -1,77 +1,7 @@
 import SwiftUI
 import MailflareCore
 
-struct AccountOrderList<Row: View>: View {
-	let accounts: [Account]
-	let name: (Account) -> String
-	let move: (String, String, Bool) -> Bool
-	@ViewBuilder var row: (Account) -> Row
-
-	var body: some View {
-		#if compiler(>=6.4)
-		if #available(macOS 27, *) {
-			reorderableRows
-		} else {
-			table
-		}
-		#else
-		table
-		#endif
-	}
-
-	private var table: some View {
-		AccountOrderTable(accounts: accounts, name: name, move: move, row: row)
-	}
-
-	#if compiler(>=6.4)
-	@available(macOS 27, *)
-	private var reorderableRows: some View {
-		VStack(spacing: 0) {
-			ForEach(accounts) { account in
-				HStack(spacing: 0) {
-					if accounts.count > 1 {
-						Image(systemName: "line.3.horizontal")
-							.foregroundStyle(.secondary)
-							.frame(width: 42, height: 58)
-							.contentShape(Rectangle())
-							.pointerStyle(.grabIdle)
-							.help("Drag to reorder")
-							.accessibilityLabel("Reorder \(name(account))")
-							.accessibilityActions {
-								if let index = accounts.firstIndex(where: { $0.id == account.id }) {
-									if index > 0 {
-										Button("Move Up") { _ = move(account.id, accounts[index - 1].id, true) }
-									}
-									if index + 1 < accounts.count {
-										Button("Move Down") { _ = move(account.id, accounts[index + 1].id, false) }
-									}
-								}
-							}
-					}
-					row(account)
-				}
-				.frame(height: 58)
-				.contentShape(Rectangle())
-				.overlay(alignment: .bottom) {
-					if account.id != accounts.last?.id { SettingsDivider().allowsHitTesting(false) }
-				}
-			}
-			.reorderable()
-		}
-		.reorderContainer(for: Account.self, isEnabled: accounts.count > 1) { difference in
-			guard difference.sources.count == 1, let source = difference.sources.first else { return }
-			switch difference.destination.position {
-			case .before(let target): _ = move(source, target, true)
-			case .end:
-				if let last = accounts.last { _ = move(source, last.id, false) }
-			}
-		}
-	}
-	#endif
-}
-
-/// Compatibility path for systems without SwiftUI reorderable containers.
-struct AccountOrderTable<Row: View>: NSViewRepresentable {
+struct AccountOrderList<Row: View>: NSViewRepresentable {
 	let accounts: [Account]
 	let name: (Account) -> String
 	let move: (String, String, Bool) -> Bool
@@ -83,12 +13,12 @@ struct AccountOrderTable<Row: View>: NSViewRepresentable {
 	func makeCoordinator() -> Coordinator { Coordinator(self) }
 
 	func makeNSView(context: Context) -> NSScrollView {
-		let table = NSTableView()
+		let table = DragTable()
 		table.style = .plain
 		table.headerView = nil
 		table.backgroundColor = .clear
 		table.selectionHighlightStyle = .none
-		table.draggingDestinationFeedbackStyle = .gap
+		table.draggingDestinationFeedbackStyle = .none
 		table.rowHeight = Self.rowHeight
 		table.intercellSpacing = .zero
 		table.gridStyleMask = .solidHorizontalGridLineMask
@@ -116,9 +46,7 @@ struct AccountOrderTable<Row: View>: NSViewRepresentable {
 
 	func updateNSView(_ scroll: NSScrollView, context: Context) {
 		guard let table = scroll.documentView as? NSTableView else { return }
-		let changed = context.coordinator.parent.accounts != accounts
-		context.coordinator.parent = self
-		if changed { table.reloadData() }
+		context.coordinator.update(self, table: table)
 		table.sizeLastColumnToFit()
 	}
 
@@ -128,17 +56,31 @@ struct AccountOrderTable<Row: View>: NSViewRepresentable {
 	}
 
 	final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-		var parent: AccountOrderTable
-		private var drag: (account: String, token: String)?
+		var parent: AccountOrderList
+		// AppKit displays this temporary order until the drop succeeds or is cancelled.
+		private var rows: [Account]
+		private var drag: (id: String, token: String, firstRowTop: CGFloat)?
 		private let cellID = NSUserInterfaceItemIdentifier("account-cell")
 
-		init(_ parent: AccountOrderTable) { self.parent = parent }
+		init(_ parent: AccountOrderList) {
+			self.parent = parent
+			rows = parent.accounts
+		}
 
-		func numberOfRows(in tableView: NSTableView) -> Int { parent.accounts.count }
+		func update(_ next: AccountOrderList, table: NSTableView) {
+			let previous = parent.accounts
+			parent = next
+			guard previous != next.accounts else { return }
+			drag = nil
+			rows = next.accounts
+			table.reloadData()
+		}
+
+		func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
 		func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
-			guard parent.accounts.indices.contains(index) else { return nil }
-			let account = parent.accounts[index]
+			guard rows.indices.contains(index) else { return nil }
+			let account = rows[index]
 			let row = parent.row(account)
 			let cell = tableView.makeView(withIdentifier: cellID, owner: nil) as? Cell ?? Cell(row: row, identifier: cellID)
 			cell.update(row: row, table: tableView, name: parent.name(account), canReorder: parent.accounts.count > 1)
@@ -154,61 +96,105 @@ struct AccountOrderTable<Row: View>: NSViewRepresentable {
 				})
 			}
 			cell.grip.setAccessibilityCustomActions(actions)
+			cell.isHidden = drag?.id == account.id
 			return cell
 		}
 
 		func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
 			guard parent.accounts.count > 1, parent.accounts.indices.contains(row) else { return nil }
 			let token = UUID().uuidString
-			drag = (parent.accounts[row].id, token)
+			drag = (rows[row].id, token, tableView.rect(ofRow: 0).minY)
 			let item = NSPasteboardItem()
-			item.setString(token, forType: AccountOrderTable.pasteboardType)
+			item.setString(token, forType: AccountOrderList.pasteboardType)
 			return item
 		}
 
 		func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
+					   willBeginAt screenPoint: NSPoint, forRowIndexes indexes: IndexSet) {
+			guard let source = indexes.first,
+				  let cell = tableView.view(atColumn: 0, row: source, makeIfNecessary: true) as? Cell else { return }
+			// Anchor the full-size preview to the row in the table's flipped coordinates.
+			let frame = tableView.rect(ofRow: source)
+			let preview = cell.draggingImageComponents.first?.contents
+			session.enumerateDraggingItems(options: [], for: tableView, classes: [NSPasteboardItem.self], searchOptions: [:]) { item, _, _ in
+				item.setDraggingFrame(frame, contents: preview)
+			}
+			cell.isHidden = true
+		}
+
+		func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
 					   endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-			drag = nil
+			if drag != nil {
+				drag = nil
+				rows = parent.accounts
+				tableView.reloadData()
+			}
 			tableView.deselectAll(nil)
 		}
 
-		func tableView(_ tableView: NSTableView, validateDrop info: any NSDraggingInfo, proposedRow row: Int,
-					   proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-			guard let sourceID = source(for: info, table: tableView),
-				  let sourceRow = parent.accounts.firstIndex(where: { $0.id == sourceID }) else { return [] }
-			var insertion = row
-			if operation == .on, parent.accounts.indices.contains(row) {
-				if row > sourceRow { insertion += 1 }
+		func previewDrag(in tableView: NSTableView, at point: NSPoint) {
+			guard let drag, let current = rows.firstIndex(where: { $0.id == drag.id }) else { return }
+			let hovered = Int(floor((point.y - drag.firstRowTop) / AccountOrderList.rowHeight))
+			let slot = min(max(hovered, 0), rows.count - 1)
+			guard current != slot else { return }
+			let account = rows.remove(at: current)
+			rows.insert(account, at: slot)
+			NSAnimationContext.runAnimationGroup { context in
+				context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.16
+				tableView.moveRow(at: current, to: slot)
 			}
-			guard (0...parent.accounts.count).contains(insertion) else { return [] }
-			tableView.setDropRow(insertion, dropOperation: .above)
-			return .move
 		}
 
-		func tableView(_ tableView: NSTableView, acceptDrop info: any NSDraggingInfo, row: Int,
-					   dropOperation: NSTableView.DropOperation) -> Bool {
-			guard dropOperation == .above, let account = source(for: info, table: tableView),
-				  let destination = Self.destination(for: row, accounts: parent.accounts) else { return false }
-			return parent.move(account, destination.id, destination.before)
+		func finishDrop(in tableView: NSTableView, info: any NSDraggingInfo) -> Bool {
+			guard isLocalDrag(info, table: tableView) else { return false }
+			previewDrag(in: tableView, at: tableView.convert(info.draggingLocation, from: nil))
+			guard let drag,
+				  let slot = rows.firstIndex(where: { $0.id == drag.id }),
+				  let source = parent.accounts.firstIndex(where: { $0.id == drag.id }) else { return false }
+			if slot != source, !parent.move(drag.id, parent.accounts[slot].id, slot < source) { return false }
+			self.drag = nil
+			tableView.view(atColumn: 0, row: slot, makeIfNecessary: false)?.isHidden = false
+			let frame = tableView.rect(ofRow: slot)
+			info.enumerateDraggingItems(options: [], for: tableView, classes: [NSPasteboardItem.self], searchOptions: [:]) { item, _, _ in
+				item.draggingFrame = frame
+			}
+			return true
 		}
 
-		private static func destination(for row: Int, accounts: [Account]) -> (id: String, before: Bool)? {
-			if accounts.indices.contains(row) { return (accounts[row].id, true) }
-			if row == accounts.count, let last = accounts.last { return (last.id, false) }
-			return nil
-		}
-
-		private func source(for info: any NSDraggingInfo, table: NSTableView) -> String? {
-			guard info.draggingSource as? NSTableView === table, let drag,
-				  info.draggingPasteboard.string(forType: AccountOrderTable.pasteboardType) == drag.token,
-				  parent.accounts.contains(where: { $0.id == drag.account }) else { return nil }
-			return drag.account
+		func isLocalDrag(_ info: any NSDraggingInfo, table: NSTableView) -> Bool {
+			guard let drag, info.draggingSource as? NSTableView === table else { return false }
+			return info.draggingPasteboard.string(forType: AccountOrderList.pasteboardType) == drag.token
 		}
 
 		private func move(_ account: String, by step: Int) -> Bool {
 			guard let index = parent.accounts.firstIndex(where: { $0.id == account }),
 				  parent.accounts.indices.contains(index + step) else { return false }
 			return parent.move(account, parent.accounts[index + step].id, step < 0)
+		}
+	}
+
+	// NSTableView can skip validating a drop over the original row. Track the
+	// native drag updates over the whole table so a held row can always move back.
+	final class DragTable: NSTableView {
+		private var coordinator: Coordinator? { dataSource as? Coordinator }
+
+		override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+			draggingUpdated(sender)
+		}
+
+		override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+			guard let coordinator, coordinator.isLocalDrag(sender, table: self) else { return [] }
+			coordinator.previewDrag(in: self, at: convert(sender.draggingLocation, from: nil))
+			sender.animatesToDestination = true
+			return .move
+		}
+
+		override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+			coordinator?.isLocalDrag(sender, table: self) == true
+		}
+
+		override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+			coordinator?.finishDrop(in: self, info: sender) == true
 		}
 	}
 
@@ -232,6 +218,26 @@ struct AccountOrderTable<Row: View>: NSViewRepresentable {
 				host.leadingAnchor.constraint(equalTo: grip.trailingAnchor), host.trailingAnchor.constraint(equalTo: trailingAnchor),
 				host.topAnchor.constraint(equalTo: topAnchor), host.bottomAnchor.constraint(equalTo: bottomAnchor),
 			])
+		}
+
+		// The system default uses NSTableCellView.imageView and textField.
+		// This cell hosts SwiftUI, so give the native drag session its visible row.
+		override var draggingImageComponents: [NSDraggingImageComponent] {
+			guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return [] }
+			cacheDisplay(in: bounds, to: rep)
+			let content = NSImage(size: bounds.size)
+			content.addRepresentation(rep)
+			let image = NSImage(size: bounds.size, flipped: false) { rect in
+				let shape = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+				NSColor.controlBackgroundColor.setFill()
+				shape.fill()
+				content.draw(in: rect)
+				return true
+			}
+			let component = NSDraggingImageComponent(key: .icon)
+			component.contents = image
+			component.frame = bounds
+			return [component]
 		}
 
 		required init?(coder: NSCoder) { nil }

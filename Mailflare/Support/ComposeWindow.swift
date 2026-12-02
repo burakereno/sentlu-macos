@@ -56,7 +56,11 @@ final class ComposeWindow: NSObject, NSWindowDelegate {
 		window.isRestorable = false
 		window.isReleasedWhenClosed = false
 		window.delegate = self
-		window.contentViewController = NSHostingController(rootView: ComposeView(draft: draft, window: self).environment(store))
+		window.toolbarStyle = .unified
+		window.titlebarSeparatorStyle = .line
+		let host = NSHostingController(rootView: ComposeView(draft: draft, window: self).environment(store))
+		host.sceneBridgingOptions = [.toolbars]
+		window.contentViewController = host
 		window.setContentSize(NSSize(width: width, height: height))
 		if let screen = anchoredTo?.screen {
 			let center = anchoredTo?.frame ?? screen.visibleFrame

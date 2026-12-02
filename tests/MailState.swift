@@ -31,7 +31,6 @@ private final class TestCredentials: CredentialStore, @unchecked Sendable {
 @main
 enum MailStateTests {
 	@MainActor private static func checkGmailSenderBrands() async {
-		let cache = GmailSenderBrands()
 		let first = GmailSenderBrands.Key(account: "gmail-one", message: "same-uid")
 		let second = GmailSenderBrands.Key(account: "gmail-two", message: "same-uid")
 		let other = GmailSenderBrands.Key(account: "gmail-one", message: "other-uid")
@@ -41,25 +40,97 @@ enum MailStateTests {
 			</svg>
 			""".utf8)
 		let expiry = UInt64(Date().timeIntervalSince1970) + 60
-		var calls = 0
-		precondition(cache.image(for: first) == nil && calls == 0)
-		await cache.verify(first, isCurrent: { false }) { preconditionFailure("A superseded selection fetched a logo") }
-		await cache.verify(first) {
-			calls += 1
+		let opened = GmailSenderBrands.Key(account: "gmail-one", message: "opened")
+		let hidden = GmailSenderBrands.Key(account: "gmail-one", message: "hidden")
+		let stale = GmailSenderBrands.Key(account: "gmail-one", message: "scrolled-away")
+		var calls: [GmailSenderBrands.Key] = []
+		var release: CheckedContinuation<Void, Never>?
+		var active = 0
+		let cache = GmailSenderBrands { key in
+			active += 1
+			precondition(active == 1, "Only one logo request can use the network")
+			defer { active -= 1 }
+			calls.append(key)
+			if key == first { await withCheckedContinuation { release = $0 } }
+			if key == second { return nil }
 			return VerifiedBrand(svg: svg, expiresAt: expiry)
 		}
+		precondition(cache.image(for: first) == nil)
+		cache.enqueueArrivals([first, hidden, other, second, first])
+		while release == nil { await Task.yield() }
+		cache.setVisible([stale])
+		cache.setVisible([other, first])
+		cache.prioritizeOpened(opened)
+		cache.enqueueArrivals([hidden, first])
+		release?.resume()
+		await cache.worker?.value
+		precondition(calls == [first, opened, other, hidden, second])
 		precondition(cache.image(for: first)?.size == NSSize(width: 16, height: 16))
-		precondition(cache.image(for: second) == nil && cache.image(for: other) == nil)
-		await cache.verify(first) { preconditionFailure("Positive cache fetched again") }
-		await cache.verify(second) {
-			calls += 1
-			return VerifiedBrand(svg: svg, expiresAt: expiry - 120)
-		}
-		await cache.verify(second) { preconditionFailure("Negative cache fetched again") }
-		precondition(cache.image(for: second) == nil && calls == 2)
+		precondition(cache.image(for: hidden) != nil && cache.image(for: second) == nil)
+		cache.enqueueArrivals([first, second])
+		cache.setVisible([other, second])
+		cache.prioritizeOpened(first)
+		precondition(cache.worker == nil && calls.count == 5, "Idle and repeated triggers should do no work")
 		cache.forget(account: first.account)
 		precondition(cache.image(for: first) == nil)
-		await cache.verify(second) { preconditionFailure("Another account's cache was cleared") }
+		cache.prioritizeOpened(second)
+		precondition(cache.worker == nil, "Negative results must survive unrelated account removal")
+
+		var unlocked = false
+		let cancelling = GmailSenderBrands { key in
+			precondition(key == first)
+			await withCheckedContinuation { release = $0 }
+			unlocked = true
+			return VerifiedBrand(svg: svg, expiresAt: expiry)
+		}
+		release = nil
+		cancelling.enqueueArrivals([first, other])
+		while release == nil { await Task.yield() }
+		cancelling.forget(account: first.account)
+		release?.resume()
+		await cancelling.worker?.value
+		precondition(unlocked && cancelling.image(for: first) == nil && cancelling.image(for: other) == nil)
+		// Disconnect during a lookup, receive the same hints repeatedly and reconnect.
+		var offlineCalls: [GmailSenderBrands.Key] = []
+		release = nil
+		let paused = GmailSenderBrands { key in
+			offlineCalls.append(key)
+			if offlineCalls.count == 1 { await withCheckedContinuation { release = $0 } }
+			return nil
+		}
+		paused.enqueueArrivals([first])
+		while release == nil { await Task.yield() }
+		paused.setOnline(false)
+		for _ in 0..<100 {
+			paused.enqueueArrivals([first, other])
+			paused.setVisible([first])
+		}
+		release?.resume()
+		await paused.worker?.value
+		precondition(offlineCalls == [first] && paused.worker == nil)
+		paused.setOnline(true)
+		await paused.worker?.value
+		precondition(offlineCalls == [first, first, other])
+		for _ in 0..<100 {
+			paused.setOnline(true)
+			paused.enqueueArrivals([first, other])
+			paused.setVisible([first, other])
+		}
+		precondition(paused.worker == nil && offlineCalls.count == 3)
+
+		var served: [GmailSenderBrands.Key] = []
+		let burst = GmailSenderBrands { served.append($0); return nil }
+		let visible = (0..<20).map { GmailSenderBrands.Key(account: first.account, message: String($0)) }
+		let arrived = (0..<600).map { GmailSenderBrands.Key(account: second.account, message: String($0)) }
+		burst.setOnline(false)
+		for _ in 0..<10 { burst.enqueueArrivals(arrived); burst.setVisible(visible) }
+		precondition(burst.worker == nil)
+		burst.setOnline(true)
+		await burst.worker?.value
+		precondition(served.count == 620 && Set(served).count == 620)
+		precondition(served.firstIndex(of: arrived[0]) == 4 && served.firstIndex(of: arrived[1]) == 9)
+		precondition(burst.worker == nil)
+		print("Verified 620 distinct lookups, repeated hints, reconnect, queue fairness, cached misses and sign-out.")
 	}
 
 	@MainActor static func main() async throws {
@@ -197,6 +268,8 @@ enum MailStateTests {
 		var database: OpaquePointer?
 		precondition(sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
 		defer { sqlite3_close(database) }
+		// The fixture writes alongside the core's outbox worker, using the same lock timeout.
+		precondition(sqlite3_busy_timeout(database, 5_000) == SQLITE_OK)
 		let sql = """
 			INSERT INTO accounts (id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at)
 			VALUES ('test','test@example.invalid','http://127.0.0.1:1','','','','test',0);
@@ -260,7 +333,7 @@ enum MailStateTests {
 			INSERT INTO mailboxes (account_id,id,name,role) VALUES ('test','drafts','Drafts','drafts');
 			INSERT INTO bodies (account_id,id,html,fetched_at) VALUES ('test','saved','<p>Review</p>',0);
 			"""
-		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, String(cString: sqlite3_errmsg(database)))
 		store.accountList = [primary, secondary]
 		store.refreshMailboxes()
 		store.activeViewID = nil
@@ -337,7 +410,7 @@ enum MailStateTests {
 			VALUES ('third','test@example.invalid','imap://imap.example.invalid','','','','third',2);
 			INSERT INTO identities (account_id,id,name,email) VALUES ('third','imap','Third','test@example.invalid');
 			"""
-		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, String(cString: sqlite3_errmsg(database)))
 		let baseline = [primary, secondary, third]
 		store.accountList = baseline
 		precondition(store.displayedAccounts.map(\.id) == baseline.map(\.id))
@@ -392,7 +465,7 @@ enum MailStateTests {
 			INSERT INTO mailboxes (account_id,id,name,role,total_emails,unread_emails)
 			SELECT id, 'inbox', 'Inbox', 'inbox', 1, 1 FROM accounts WHERE id IN ('healthy', 'missing', 'unavailable');
 			"""
-		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, String(cString: sqlite3_errmsg(database)))
 		UserDefaults.standard.set("healthy", forKey: "lastAccountID")
 		let credentials = TestCredentials()
 		_ = credentials.save(accountId: "healthy", secret: "fixture")

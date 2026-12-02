@@ -234,6 +234,9 @@ struct MessageListView: View {
 		let lastVisible = metrics.row(at: scrollPosition.offset + viewportHeight)
 		let prefetchEnd = min(count, first + MailStore.bodyPrefetchLimit, lastVisible + 1)
 		let prefetch = PrefetchWindow(context: store.bodyPrefetchContext, ids: messages[first..<prefetchEnd].map(\.id))
+		let brandKeys = showAvatars ? messages[first..<min(count, lastVisible + 1)].compactMap {
+			store.gmailBrandKey(for: $0, role: store.role(of: $0))
+		} : []
 		return VStack(spacing: 0) {
 			Color.clear.frame(height: metrics.offset(of: start))
 			if start < end {
@@ -252,6 +255,13 @@ struct MessageListView: View {
 		.background(ScrollObserver { offset, viewport in scrolled(offset: offset, viewport: viewport) })
 		.background(MessageSwipeReader(target: swipeTarget, update: updateSwipe, finish: finishSwipe))
 		.padding(.vertical, Self.listInset)
+		.task(id: brandKeys, priority: .utility) {
+			store.setVisibleGmailBrands([])
+			guard !brandKeys.isEmpty else { return }
+			do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+			store.setVisibleGmailBrands(brandKeys)
+		}
+		.onDisappear { store.setVisibleGmailBrands([]) }
 		.task(id: prefetch, priority: .utility) { await store.prefetchBodies(prefetch.ids, in: prefetch.context) }
 	}
 

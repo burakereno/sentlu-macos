@@ -15,7 +15,7 @@ struct ComposeView: View {
 	@State private var saveTemplateOpen = false
 	@State private var templateTitle = ""
 	@State private var isDropTarget = false
-	@State private var sendMenuOpen = false
+	@State private var templatesOpen = false
 	@State private var fromOpen = false
 	@State private var editorReady = false
 	@State private var pendingSignature: String?
@@ -67,7 +67,7 @@ struct ComposeView: View {
 	}
 
 	private var signatureReady: Bool { !refreshingSignature && pendingSignature == nil }
-	private var canSend: Bool { !checkingEditor && signatureReady && !Addresses.parse(draft.to).isEmpty && store.composeSender(for: draft) != nil }
+	private var canSend: Bool { store.composerWrite == nil && !checkingEditor && signatureReady && !Addresses.parse(draft.to).isEmpty && store.composeSender(for: draft) != nil }
 	private var canSaveDraft: Bool { signatureReady && store.composeSender(for: draft) != nil }
 
 	private static let attachmentLimit = 10 * 1024 * 1024
@@ -115,6 +115,7 @@ struct ComposeView: View {
 				.padding(.horizontal, 16).padding(.vertical, 12)
 				.zIndex(5)
 		}
+		.toolbar { sendToolbarItem }
 		.onChange(of: draft) { _, updated in if store.compose?.id == updated.id { store.compose = updated } }
 		.disabled(store.composerWrite != nil)
 		.onChange(of: window.closeRequest, initial: true) { previous, current in
@@ -248,7 +249,7 @@ struct ComposeView: View {
 				tooltipAbove: true
 			) { if aiReady { togglePrompt() } }
 			Spacer()
-			sendButton
+			templatesButton
 		}
 	}
 
@@ -305,44 +306,48 @@ struct ComposeView: View {
 		}
 	}
 
-	/// Send, with a menu beside it for templates, as in the web composer.
-	private var sendButton: some View {
-		HStack(spacing: 0) {
+	@ToolbarContentBuilder
+	private var sendToolbarItem: some ToolbarContent {
+		let item = ToolbarItem(placement: .primaryAction) {
 			Button(action: submit) {
-				HStack(spacing: 5) {
-					HIcon(.send, size: 13)
+				HStack(spacing: 7) {
 					Text("Send")
+					Text(verbatim: "⌘↩").opacity(0.65)
+						.accessibilityHidden(true)
 				}
-				.padding(.leading, 14).padding(.trailing, 12).padding(.vertical, 7)
-				.contentShape(Rectangle())
 			}
-			.buttonStyle(.plain)
+			.buttonStyle(.pillProminent)
 			.keyboardShortcut(.return, modifiers: .command)
 			.disabled(!canSend)
-			Rectangle().fill(AppTheme.prominentPillText.opacity(0.25)).frame(width: 1, height: 18)
-			Button {
-				withAnimation(.snappy(duration: 0.2)) { sendMenuOpen.toggle() }
-			} label: {
-				HIcon(.chevronDown, size: 12).padding(.horizontal, 9).padding(.vertical, 7).contentShape(Rectangle())
-					.rotationEffect(.degrees(sendMenuOpen ? 180 : 0))
-			}
-			.buttonStyle(.plain)
-			.help("Templates")
+			.fixedSize()
+			.padding(.horizontal, 7)
 		}
-		.font(.system(size: 13, weight: .medium))
-		.foregroundStyle(AppTheme.prominentPillText)
-		.background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(AppTheme.prominentPillFill))
-		.opacity(canSend ? 1 : 0.45)
-		// The dropdown opens upward from the chevron.
-		.overlay(alignment: .bottomTrailing) {
-			if sendMenuOpen { sendDropdown.offset(y: -42) }
+		if #available(macOS 26.0, *) {
+			item.sharedBackgroundVisibility(.hidden)
+		} else {
+			item
 		}
-		.clickAway(isActive: sendMenuOpen) { closeSendMenu() }
 	}
 
-	private func closeSendMenu() { withAnimation(.snappy(duration: 0.2)) { sendMenuOpen = false } }
+	private var templatesButton: some View {
+		Button {
+			withAnimation(.snappy(duration: 0.2)) { templatesOpen.toggle() }
+		} label: {
+			HStack(spacing: 6) {
+				Text("Templates")
+				HIcon(.chevronDown, size: 11).rotationEffect(.degrees(templatesOpen ? 0 : 180))
+			}
+		}
+		.buttonStyle(.pill)
+		.overlay(alignment: .bottomTrailing) {
+			if templatesOpen { templatesDropdown.offset(y: -38) }
+		}
+		.clickAway(isActive: templatesOpen) { closeTemplates() }
+	}
 
-	private var sendDropdown: some View {
+	private func closeTemplates() { withAnimation(.snappy(duration: 0.2)) { templatesOpen = false } }
+
+	private var templatesDropdown: some View {
 		DropdownCard(width: 270, anchor: .bottomTrailing) {
 			DropdownLabel(title: "Templates")
 			let items = store.templates.items
@@ -354,7 +359,7 @@ struct ComposeView: View {
 						ForEach(items) { template in
 							DropdownRow(label: template.title, onDelete: { store.templates.remove(template.id) }) {
 								apply(template)
-								closeSendMenu()
+								closeTemplates()
 							}
 						}
 					}
@@ -364,7 +369,7 @@ struct ComposeView: View {
 			DropdownDivider()
 			DropdownRow(label: "Save Message as Template…", icon: .add, isEnabled: !draft.body.isEmpty) {
 				templateTitle = draft.subject
-				closeSendMenu()
+				closeTemplates()
 				saveTemplateOpen = true
 			}
 		}
@@ -436,6 +441,7 @@ struct ComposeView: View {
 	}
 
 	private func submit() {
+		guard canSend else { return }
 		withEditorSnapshot { _ in commit(send: true) }
 	}
 

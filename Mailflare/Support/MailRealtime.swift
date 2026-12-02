@@ -43,15 +43,18 @@ final class MailRealtime {
 	private var wakeObservers: [NSObjectProtocol] = []
 	private let secret: (String) -> String?
 	private let listenToGmail: (String, (Event) -> Void) async throws -> TimeInterval?
+	private let availabilityChanged: (Bool) -> Void
 	private let eventReceived: (String, Event) -> Void
 
 	init(
 		secret: @escaping (String) -> String?,
 		listenToGmail: @escaping (String, (Event) -> Void) async throws -> TimeInterval?,
+		availabilityChanged: @escaping (Bool) -> Void = { _ in },
 		eventReceived: @escaping (String, Event) -> Void
 	) {
 		self.secret = secret
 		self.listenToGmail = listenToGmail
+		self.availabilityChanged = availabilityChanged
 		self.eventReceived = eventReceived
 	}
 
@@ -115,6 +118,7 @@ final class MailRealtime {
 				let didChange = self.reachable != available || (self.lastInterface != nil && self.lastInterface != interfaces)
 				self.reachable = available
 				self.lastInterface = interfaces
+				self.availabilityChanged(available && !self.sleeping)
 				if didChange { self.resetConnections() }
 			}
 		}
@@ -125,6 +129,7 @@ final class MailRealtime {
 				Task { @MainActor in
 					guard let self, self.pathMonitor != nil else { return }
 					self.sleeping = asleep
+					self.availabilityChanged(self.reachable && !asleep)
 					self.resetConnections()
 				}
 			})
@@ -139,6 +144,7 @@ final class MailRealtime {
 		lastInterface = nil
 		reachable = true
 		sleeping = false
+		availabilityChanged(true)
 	}
 
 	deinit {
