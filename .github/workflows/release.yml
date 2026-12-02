@@ -7,6 +7,10 @@ on:
         description: "Release version (leave empty to increment the patch)"
         required: false
         type: string
+      use_intel_runner:
+        description: "Build on an Intel Mac when Apple silicon runners are busy"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +22,7 @@ concurrency:
 jobs:
   release:
     if: github.repository == 'burakereno/sentlu-macos' && github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: ${{ inputs.use_intel_runner && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 180
     permissions:
       contents: write
