@@ -35,7 +35,8 @@ struct ComposeRecipientField: View {
 	}
 
 	private func input(_ matches: [EmailAddress]) -> some View {
-		TextField("Name or email address", text: $text)
+		TextField("Name or email address", text: $text, axis: .vertical)
+			.lineLimit(1...4)
 			.textFieldStyle(.plain).font(Typography.body)
 			.accessibilityLabel(title)
 			.focused($focused)

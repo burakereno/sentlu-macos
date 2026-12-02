@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import WebKit
 import MailflareCore
 @testable import Sentlu
 
@@ -25,12 +26,28 @@ struct ComposerSmoke {
 	@MainActor static func verifySignatureSwitch(_ initial: String) async throws {
 		let controller = ComposerController()
 		var ready = false
-		let host = NSHostingView(rootView: ComposerEditor(initialHTML: "<p>Typed before switching</p>" + initial,
+		let host = NSHostingView(rootView: ComposerEditor(initialHTML: initial,
 			controller: controller, onChange: { _ in }, onReady: { ready = true }))
 		let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
 		window.contentView = host
 		defer { window.contentView = nil }
 		try await waitFor("Signature editor did not load") { ready }
+		func webView(in view: NSView) -> WKWebView? {
+			if let web = view as? WKWebView { return web }
+			return view.subviews.lazy.compactMap { webView(in: $0) }.first
+		}
+		guard let web = webView(in: host) else { fatalError("Missing composer web view") }
+		let hint = "getComputedStyle(document.getElementById('ed'), '::before').content"
+		let opening = try await web.evaluateJavaScript("[\(hint), __mf.snapshot().edited]", in: nil, contentWorld: .defaultClient) as? [Any]
+		precondition((opening?.first as? String)?.contains("Write your message") == true && opening?.last as? Bool == false)
+		_ = try await web.evaluateJavaScript("""
+			const editor = document.getElementById('ed');
+			editor.focus();
+			getSelection().collapse(editor.firstChild, 0);
+			document.execCommand('insertText', false, 'Typed before switching');
+			""", in: nil, contentWorld: .defaultClient)
+		let afterTyping = try await web.evaluateJavaScript(hint, in: nil, contentWorld: .defaultClient) as? String
+		precondition(afterTyping == "none" || afterTyping == "normal")
 		for value in ["<div data-mailflare-signature=\"1\">Other sender</div>", ""] {
 			let html: String? = await withCheckedContinuation { continuation in
 				controller.replaceSignature(html: value) { continuation.resume(returning: $0) }
@@ -39,6 +56,7 @@ struct ComposerSmoke {
 			precondition(html.contains("Typed before switching") && !html.contains("Delegate Mac signature"))
 			precondition(html.contains("Other sender") == !value.isEmpty)
 			precondition(html.components(separatedBy: "data-mailflare-signature").count == (value.isEmpty ? 1 : 2))
+			precondition(!html.contains("Write your message"))
 		}
 	}
 

@@ -230,12 +230,15 @@ struct ComposerEditor: NSViewRepresentable {
 		<style>
 		html,body{margin:0;background:transparent;height:100%}
 		body{font:14px/1.45 -apple-system,system-ui}
-		#ed{min-height:100%;box-sizing:border-box;padding:10px 14px;outline:none;word-wrap:break-word;display:flow-root}
+		#ed{min-height:100%;box-sizing:border-box;padding:12px 16px;outline:none;word-wrap:break-word;display:flow-root}
 		#ed p{margin:0 0 .6em}#ed p:last-child{margin-bottom:0}
-		#ed:empty::before{content:attr(data-placeholder);color:#8e8e93;pointer-events:none}
+		:root{--hint-color:#636366}
+		@media(prefers-color-scheme:dark){:root{--hint-color:#a0a0a5}}
+		#ed:empty::before,#ed.show-hint::before{content:attr(data-placeholder);color:var(--hint-color);pointer-events:none;user-select:none}
+		#ed.show-hint::before{position:absolute}
 		blockquote{margin:0 0 0 2px;padding-left:12px;border-left:3px solid rgba(128,128,128,.45);color:inherit;opacity:.85}
 		a{color:#0a84ff}img{max-width:100%;height:auto}pre{font-family:inherit}\(fit)
-		</style></head><body><div id="ed" role="textbox" aria-multiline="true" aria-label="Message body" contenteditable="true" spellcheck="true" data-placeholder="\(hint)">\(sanitize(body))</div></body></html>
+		</style></head><body><div id="ed" class="\(fitsContent ? "compact" : "compose")" role="textbox" aria-multiline="true" aria-label="Message body" contenteditable="true" spellcheck="true" data-placeholder="\(hint)">\(sanitize(body))</div></body></html>
 		"""
 	}
 
@@ -244,6 +247,30 @@ struct ComposerEditor: NSViewRepresentable {
 		const ed = document.getElementById("ed");
 		if (!ed) return;
 		const post = (name, body) => window.webkit.messageHandlers.composer.postMessage({ name, body });
+		const fullComposer = ed.classList.contains("compose");
+		const signatureSelector = "[data-mailflare-signature], .mailflare-signature";
+		// Give the caret a paragraph outside the signature, so changing From preserves typed text.
+		function prepareSignature(container, signature) {
+			if (!fullComposer || !signature) return;
+			if (container.firstChild === signature) {
+				const line = document.createElement("div");
+				line.append(document.createElement("br"));
+				signature.before(line);
+			}
+			// Generated signatures have two leading breaks. A preceding paragraph supplies the first.
+			if (signature.previousSibling?.matches?.("div,p") && signature.firstChild?.nodeName === "BR"
+				&& signature.firstChild.nextSibling?.nodeName === "BR") signature.firstChild.remove();
+		}
+		if (ed.firstChild?.matches?.(signatureSelector)) prepareSignature(ed, ed.firstChild);
+		function updateHint() {
+			if (!fullComposer) return;
+			const line = ed.firstChild;
+			const next = line?.nextSibling;
+			const emptyLine = !line || line.nodeName === "BR" || (line.matches?.("div,p") &&
+				(!line.firstChild || (line.childNodes.length === 1 && line.firstChild.nodeName === "BR")));
+			ed.classList.toggle("show-hint", !!emptyLine && (!next || (next.matches?.(signatureSelector) && !next.nextSibling)));
+		}
+		updateHint();
 		const baseline = ed.cloneNode(true);
 		const content = node => (node.innerText.trim() === "" && !node.querySelector("img")) ? "" : node.innerHTML;
 		const html = () => content(ed);
@@ -251,7 +278,7 @@ struct ComposerEditor: NSViewRepresentable {
 			const can = c => { try { return document.queryCommandEnabled(c); } catch (e) { return false; } };
 			post("history", { undo: can("undo"), redo: can("redo") });
 		};
-		const emit = () => { post("html", html()); history(); };
+		const emit = () => { updateHint(); post("html", html()); history(); };
 		const state = () => {
 			if (document.activeElement !== ed) return;
 			const q = c => { try { return document.queryCommandState(c); } catch (e) { return false; } };
@@ -305,9 +332,13 @@ struct ComposerEditor: NSViewRepresentable {
 			},
 			signature(markup) {
 				const apply = container => {
-					const block = [...container.children].reverse().find(e => e.hasAttribute("data-mailflare-signature") || e.classList.contains("mailflare-signature"));
-					if (block) { block.insertAdjacentHTML("afterend", markup); block.remove(); }
-					else if (markup) container.insertAdjacentHTML("beforeend", markup);
+					const block = [...container.children].reverse().find(e => e.matches(signatureSelector));
+					const template = document.createElement("template");
+					template.innerHTML = markup;
+					const signature = template.content.firstElementChild;
+					if (block) block.replaceWith(template.content);
+					else container.append(template.content);
+					prepareSignature(container, signature);
 				};
 				apply(ed);
 				apply(baseline);
@@ -334,7 +365,9 @@ struct ComposerEditor: NSViewRepresentable {
 			insert(markup) {
 				if (document.activeElement !== ed) {
 					ed.focus();
-					const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false);
+					const r = document.createRange();
+					const atStart = ed.classList.contains("show-hint") && ed.firstChild?.nodeName === "DIV";
+					r.selectNodeContents(atStart ? ed.firstChild : ed); r.collapse(atStart);
 					const s = getSelection(); s.removeAllRanges(); s.addRange(r);
 				}
 				document.execCommand("insertHTML", false, markup);

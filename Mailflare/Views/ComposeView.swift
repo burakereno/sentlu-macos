@@ -10,6 +10,7 @@ struct ComposeView: View {
 	@State private var error: String?
 	@State private var controller = ComposerController()
 	@Environment(\.colorScheme) private var colorScheme
+	@Environment(\.displayScale) private var displayScale
 	@State private var showQuoted = false
 	@State private var quotedHeight: CGFloat = 0
 	@State private var saveTemplateOpen = false
@@ -75,23 +76,26 @@ struct ComposeView: View {
 	var body: some View {
 		let senders = store.inAccountDisplayOrder(store.composeSenders(for: draft), by: \.accountID)
 		VStack(spacing: 0) {
-			// Headers, then the body and its tools, flat on the window with hairlines between.
-			fromRow(senders)
-			rule
-			recipientRow("To", text: $draft.to)
-			rule
-			if showCc {
-				recipientRow("Cc", text: $draft.cc)
+			VStack(spacing: 0) {
+				fromRow(senders)
 				rule
-			}
-			if showBcc {
-				recipientRow("Bcc", text: $draft.bcc)
+				recipientRow("To", text: $draft.to)
 				rule
+				if showCc {
+					recipientRow("Cc", text: $draft.cc)
+					rule
+				}
+				if showBcc {
+					recipientRow("Bcc", text: $draft.bcc)
+					rule
+				}
+				field("Subject", text: $draft.subject)
+				rule
+				formattingBar
 			}
-			field("Subject", text: $draft.subject)
-			rule
-			// Above the editor (a web view), so tooltips and the link popover are not drawn under it.
-			formattingBar.zIndex(3)
+			.background(AppTheme.composeHeader)
+			.zIndex(3) // Menus and formatting popovers extend over the editor.
+			hairline
 			ComposerEditor(initialHTML: draft.body, controller: controller, onChange: { draft.body = $0 }, onFiles: addFiles, onReady: {
 				editorReady = true
 				applyPendingSignature()
@@ -131,7 +135,7 @@ struct ComposeView: View {
 		.onDisappear { writeTask?.cancel() }
 		.frame(minWidth: 540, minHeight: 440)
 		.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-		.background(AppTheme.background)
+		.background(AppTheme.mailBackground)
 		.overlay { if isDropTarget { Rectangle().stroke(Color.accentColor, lineWidth: 2) } }
 		.attachmentDrop(isTargeted: $isDropTarget) { addFiles($0) }
 		.alert("Save as Template", isPresented: $saveTemplateOpen) {
@@ -405,11 +409,11 @@ struct ComposeView: View {
 			} else {
 				Text(selected?.identity.composerLabel ?? "No sending address")
 					.font(Typography.body).lineLimit(1)
-					.padding(.horizontal, 8).padding(.vertical, 4)
+					.padding(.leading, 8)
 					.frame(maxWidth: .infinity, alignment: .leading)
 			}
 		}
-		.padding(.horizontal, 16).padding(.vertical, 5)
+		.composeHeaderRow()
 		.zIndex(fromOpen ? 10 : 0)
 	}
 
@@ -500,28 +504,29 @@ struct ComposeView: View {
 
 	// MARK: Fields
 
-	private var rule: some View { Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.horizontal, 16) }
+	private var hairline: some View { Rectangle().fill(AppTheme.cardStroke).frame(height: 1 / displayScale) }
+	private var rule: some View { hairline.padding(.horizontal, 16) }
 
 	private func label(_ text: String) -> some View {
 		Text(text).font(Typography.notice).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
 	}
 
 	private func field(_ title: String, text: Binding<String>) -> some View {
-		HStack {
+		HStack(spacing: 8) {
 			label(title)
 			TextField("", text: text).textFieldStyle(.plain).font(Typography.body)
 				.accessibilityLabel(title)
 		}
-		.padding(.horizontal, 16).padding(.vertical, 9)
+		.composeHeaderRow()
 	}
 
 	private func recipientRow(_ title: String, text: Binding<String>) -> some View {
-		HStack(alignment: .firstTextBaseline) {
+		HStack(alignment: .firstTextBaseline, spacing: 8) {
 			label(title)
 			ComposeRecipientField(text: text, title: title, suppressed: fromOpen) { store.suggestions($0, for: draft) }
 			if title == "To" { ccToggles }
 		}
-		.padding(.horizontal, 16).padding(.vertical, 9)
+		.composeHeaderRow()
 		.raisedWhileDropdownOpen()
 	}
 
@@ -545,6 +550,12 @@ struct ComposeView: View {
 			let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
 			draft.attachments.append(OutgoingAttachment(filePath: url.path, blobId: nil, name: url.lastPathComponent, mimeType: type, size: UInt64(size)))
 		}
+	}
+}
+
+private extension View {
+	func composeHeaderRow() -> some View {
+		padding(.horizontal, 16).padding(.vertical, 5).frame(minHeight: 40)
 	}
 }
 
