@@ -59,6 +59,11 @@ private struct MessageDetail: View {
 		return adapts ? .adapted : .original
 	}
 
+	private var gmailBrandKey: GmailSenderBrands.Key? {
+		guard store.detail?.summary.id == message.id else { return nil }
+		return store.gmailBrandKey(for: message, role: store.role(of: message))
+	}
+
 	private var isJunk: Bool { store.role(of: message) == "junk" }
 	/// Remote images and styles load when Settings allow it, except in Junk. Where blocked (they can
 	/// track opens), a button loads them for the one message.
@@ -81,6 +86,9 @@ private struct MessageDetail: View {
 			dropError = result.error
 		}
 		.task { store.loadSavedSummary(for: message.id) }
+		.task(id: gmailBrandKey, priority: .utility) {
+			if let gmailBrandKey { await store.verifyOpenedGmailBrand(gmailBrandKey) }
+		}
 		.onChange(of: adaptByDefault) { _, _ in store.refreshAdaptColors() }
 	}
 
@@ -178,7 +186,8 @@ private struct MessageDetail: View {
 			// Opens the sender's profile: picture, name and description.
 			Button { editingContact = true } label: {
 				SenderAvatar(email: message.fromEmail, name: message.senderDisplay, size: 36, usesProjectLogo: true,
-							 brandLookup: store.messageBrandLookup(for: message, role: store.role(of: message)))
+							 brandLookup: store.messageBrandLookup(for: message, role: store.role(of: message)),
+							 gmailBrandImage: store.cachedGmailBrand(for: message, role: store.role(of: message)))
 			}
 			.buttonStyle(.plain).help("Edit contact")
 			.popover(isPresented: $editingContact, arrowEdge: .bottom) { ContactEditor(contact: message.sender) }

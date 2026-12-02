@@ -1,3 +1,1133 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 49aaf8d..b0547d8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -53,6 +53,12 @@ version = "1.0.104"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+ 
++[[package]]
++name = "array-const-fn-init"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
++
+ [[package]]
+ name = "askama"
+ version = "0.13.1"
+@@ -95,6 +101,45 @@ dependencies = [
+  "winnow",
+ ]
+ 
++[[package]]
++name = "asn1-rs"
++version = "0.7.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
++dependencies = [
++ "asn1-rs-derive",
++ "asn1-rs-impl",
++ "displaydoc",
++ "nom 7.1.3",
++ "num-traits",
++ "rusticata-macros",
++ "thiserror 2.0.21",
++ "time",
++]
++
++[[package]]
++name = "asn1-rs-derive"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++ "synstructure 0.13.2",
++]
++
++[[package]]
++name = "asn1-rs-impl"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "async-channel"
+ version = "1.9.0"
+@@ -352,6 +397,16 @@ version = "1.1.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
+ 
++[[package]]
++name = "combine"
++version = "4.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
++dependencies = [
++ "bytes",
++ "memchr",
++]
++
+ [[package]]
+ name = "compression-codecs"
+ version = "0.4.46"
+@@ -377,12 +432,34 @@ dependencies = [
+  "crossbeam-utils",
+ ]
+ 
++[[package]]
++name = "const-oid"
++version = "0.9.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
++
++[[package]]
++name = "core-foundation"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
+ [[package]]
+ name = "core-foundation-sys"
+ version = "0.8.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+ 
++[[package]]
++name = "core_detect"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.2.17"
+@@ -410,6 +487,30 @@ dependencies = [
+  "cfg-if",
+ ]
+ 
++[[package]]
++name = "critical-section"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
++
++[[package]]
++name = "crossbeam-channel"
++version = "0.5.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
++dependencies = [
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-epoch"
++version = "0.9.21"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
++dependencies = [
++ "crossbeam-utils",
++]
++
+ [[package]]
+ name = "crossbeam-utils"
+ version = "0.8.23"
+@@ -437,6 +538,41 @@ dependencies = [
+  "smallvec",
+ ]
+ 
++[[package]]
++name = "data-encoding"
++version = "2.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
++
++[[package]]
++name = "der"
++version = "0.7.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
++dependencies = [
++ "const-oid",
++]
++
++[[package]]
++name = "der-parser"
++version = "10.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
++dependencies = [
++ "asn1-rs",
++ "displaydoc",
++ "nom 7.1.3",
++ "num-bigint",
++ "num-traits",
++ "rusticata-macros",
++]
++
++[[package]]
++name = "deranged"
++version = "0.5.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
++
+ [[package]]
+ name = "digest"
+ version = "0.10.7"
+@@ -473,6 +609,12 @@ dependencies = [
+  "dtoa",
+ ]
+ 
++[[package]]
++name = "either"
++version = "1.19.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
++
+ [[package]]
+ name = "email-encoding"
+ version = "0.4.2"
+@@ -489,6 +631,20 @@ version = "0.2.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
+ 
++[[package]]
++name = "encoding_rs"
++version = "0.8.44"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
++dependencies = [
++ "cfg-if",
++ "core_detect",
++ "multiversion_no_op",
++ "rustversion",
++ "scopeguard",
++ "simdutf8",
++]
++
+ [[package]]
+ name = "equivalent"
+ version = "1.0.3"
+@@ -688,6 +844,16 @@ dependencies = [
+  "version_check",
+ ]
+ 
++[[package]]
++name = "gethostname"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
++dependencies = [
++ "rustix",
++ "windows-link",
++]
++
+ [[package]]
+ name = "getrandom"
+ version = "0.2.17"
+@@ -793,6 +959,91 @@ version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+ 
++[[package]]
++name = "hickory-net"
++version = "0.26.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
++dependencies = [
++ "async-trait",
++ "bitflags",
++ "bytes",
++ "cfg-if",
++ "data-encoding",
++ "futures-channel",
++ "futures-io",
++ "futures-util",
++ "hickory-proto",
++ "idna",
++ "ipnet",
++ "jni",
++ "lru-cache",
++ "parking_lot",
++ "rand",
++ "ring",
++ "rustls",
++ "rustls-pki-types",
++ "rustls-platform-verifier",
++ "thiserror 2.0.21",
++ "time",
++ "tinyvec",
++ "tokio",
++ "tokio-rustls",
++ "tracing",
++ "url",
++]
++
++[[package]]
++name = "hickory-proto"
++version = "0.26.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
++dependencies = [
++ "bitflags",
++ "data-encoding",
++ "idna",
++ "ipnet",
++ "jni",
++ "once_cell",
++ "prefix-trie",
++ "rand",
++ "ring",
++ "rustls-pki-types",
++ "thiserror 2.0.21",
++ "time",
++ "tinyvec",
++ "tracing",
++ "url",
++]
++
++[[package]]
++name = "hickory-resolver"
++version = "0.26.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
++dependencies = [
++ "cfg-if",
++ "futures-util",
++ "hickory-net",
++ "hickory-proto",
++ "ipconfig",
++ "ipnet",
++ "jni",
++ "moka",
++ "ndk-context",
++ "once_cell",
++ "parking_lot",
++ "rand",
++ "resolv-conf",
++ "rustls",
++ "smallvec",
++ "system-configuration",
++ "thiserror 2.0.21",
++ "tokio",
++ "tokio-rustls",
++ "tracing",
++]
++
+ [[package]]
+ name = "html5ever"
+ version = "0.40.1"
+@@ -1057,11 +1308,27 @@ dependencies = [
+  "hashbrown 0.17.1",
+ ]
+ 
++[[package]]
++name = "ipconfig"
++version = "0.3.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4d40460c0ce33d6ce4b0630ad68ff63d6661961c48b6dba35e5a4d81cfb48222"
++dependencies = [
++ "socket2",
++ "widestring",
++ "windows-registry",
++ "windows-result",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "ipnet"
+ version = "2.12.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
++dependencies = [
++ "serde",
++]
+ 
+ [[package]]
+ name = "itoa"
+@@ -1069,6 +1336,55 @@ version = "1.0.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+ 
++[[package]]
++name = "jni"
++version = "0.22.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498"
++dependencies = [
++ "cfg-if",
++ "combine",
++ "jni-macros",
++ "jni-sys",
++ "log",
++ "simd_cesu8",
++ "thiserror 2.0.21",
++ "walkdir",
++ "windows-link",
++]
++
++[[package]]
++name = "jni-macros"
++version = "0.22.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "rustc_version",
++ "simd_cesu8",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "jni-sys"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c6377a88cb3910bee9b0fa88d4f42e1d2da8e79915598f65fb0c7ee14c878af2"
++dependencies = [
++ "jni-sys-macros",
++]
++
++[[package]]
++name = "jni-sys-macros"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
++dependencies = [
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "js-sys"
+ version = "0.3.106"
+@@ -1080,6 +1396,12 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "lazy_static"
++version = "1.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
++
+ [[package]]
+ name = "lettre"
+ version = "0.11.23"
+@@ -1124,6 +1446,12 @@ dependencies = [
+  "vcpkg",
+ ]
+ 
++[[package]]
++name = "linked-hash-map"
++version = "0.5.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
++
+ [[package]]
+ name = "linux-raw-sys"
+ version = "0.12.1"
+@@ -1151,18 +1479,53 @@ version = "0.4.34"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+ 
++[[package]]
++name = "lru-cache"
++version = "0.1.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "31e24f1ad8321ca0e8a1e0ac13f23cb668e6f5466c2c57319f6a5cf1cc8e3b1c"
++dependencies = [
++ "linked-hash-map",
++]
++
+ [[package]]
+ name = "lru-slab"
+ version = "0.1.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+ 
++[[package]]
++name = "mail-auth"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9e533fed1dd496906478a2ebf4700525da7579ef116f3e90812ca5832aedd158"
++dependencies = [
++ "flate2",
++ "hickory-resolver",
++ "mail-builder",
++ "mail-parser",
++ "ring",
++ "rustls-pki-types",
++ "serde",
++ "serde_json",
++]
++
++[[package]]
++name = "mail-builder"
++version = "0.4.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "900998f307338c4013a28ab14d760b784067324b164448c6d98a89e44810473b"
++dependencies = [
++ "gethostname",
++]
++
+ [[package]]
+ name = "mail-parser"
+ version = "0.11.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
+ dependencies = [
++ "encoding_rs",
+  "hashify",
+ ]
+ 
+@@ -1174,13 +1537,20 @@ dependencies = [
+  "async-imap",
+  "base64 0.22.1",
+  "chrono",
++ "der",
++ "flate2",
+  "futures",
+  "lettre",
++ "mail-auth",
+  "mail-parser",
++ "psl",
+  "reqwest",
++ "roxmltree",
+  "rusqlite",
++ "rustls-webpki",
+  "serde",
+  "serde_json",
++ "sha1",
+  "sha2",
+  "tempfile",
+  "thiserror 2.0.21",
+@@ -1190,6 +1560,7 @@ dependencies = [
+  "url",
+  "uuid",
+  "webpki-roots 0.26.11",
++ "x509-parser",
+ ]
+ 
+ [[package]]
+@@ -1248,6 +1619,35 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "moka"
++version = "0.12.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
++dependencies = [
++ "crossbeam-channel",
++ "crossbeam-epoch",
++ "crossbeam-utils",
++ "equivalent",
++ "parking_lot",
++ "portable-atomic",
++ "smallvec",
++ "tagptr",
++ "uuid",
++]
++
++[[package]]
++name = "multiversion_no_op"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
++
++[[package]]
++name = "ndk-context"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
++
+ [[package]]
+ name = "new_debug_unreachable"
+ version = "1.0.6"
+@@ -1273,6 +1673,31 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "num-bigint"
++version = "0.4.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
++dependencies = [
++ "num-integer",
++ "num-traits",
++]
++
++[[package]]
++name = "num-conv"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
++
++[[package]]
++name = "num-integer"
++version = "0.1.47"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
++dependencies = [
++ "num-traits",
++]
++
+ [[package]]
+ name = "num-traits"
+ version = "0.2.19"
+@@ -1282,11 +1707,30 @@ dependencies = [
+  "autocfg",
+ ]
+ 
++[[package]]
++name = "oid-registry"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
++dependencies = [
++ "asn1-rs",
++]
++
+ [[package]]
+ name = "once_cell"
+ version = "1.21.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
++dependencies = [
++ "critical-section",
++ "portable-atomic",
++]
++
++[[package]]
++name = "openssl-probe"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+ 
+ [[package]]
+ name = "parking"
+@@ -1406,6 +1850,12 @@ version = "0.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+ 
++[[package]]
++name = "portable-atomic"
++version = "1.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
++
+ [[package]]
+ name = "potential_utf"
+ version = "0.1.6"
+@@ -1415,12 +1865,31 @@ dependencies = [
+  "zerovec",
+ ]
+ 
++[[package]]
++name = "powerfmt"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
++
+ [[package]]
+ name = "precomputed-hash"
+ version = "0.1.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
+ 
++[[package]]
++name = "prefix-trie"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
++dependencies = [
++ "array-const-fn-init",
++ "either",
++ "ipnet",
++ "num-traits",
++ "smallvec",
++]
++
+ [[package]]
+ name = "proc-macro2"
+ version = "1.0.107"
+@@ -1430,6 +1899,21 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "psl"
++version = "2.1.269"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "26479a87ea843315db315c144b32ce4a45e0ee4d07309e226d4e97cc11c62285"
++dependencies = [
++ "psl-types",
++]
++
++[[package]]
++name = "psl-types"
++version = "2.0.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
++
+ [[package]]
+ name = "quinn"
+ version = "0.11.12"
+@@ -1581,6 +2065,12 @@ dependencies = [
+  "webpki-roots 1.0.9",
+ ]
+ 
++[[package]]
++name = "resolv-conf"
++version = "0.7.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
++
+ [[package]]
+ name = "ring"
+ version = "0.17.14"
+@@ -1595,6 +2085,15 @@ dependencies = [
+  "windows-sys 0.52.0",
+ ]
+ 
++[[package]]
++name = "roxmltree"
++version = "0.21.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
++dependencies = [
++ "memchr",
++]
++
+ [[package]]
+ name = "rusqlite"
+ version = "0.32.1"
+@@ -1615,6 +2114,24 @@ version = "2.1.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+ 
++[[package]]
++name = "rustc_version"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
++dependencies = [
++ "semver",
++]
++
++[[package]]
++name = "rusticata-macros"
++version = "4.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
++dependencies = [
++ "nom 7.1.3",
++]
++
+ [[package]]
+ name = "rustix"
+ version = "1.1.5"
+@@ -1643,6 +2160,18 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "rustls-native-certs"
++version = "0.8.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
++dependencies = [
++ "openssl-probe",
++ "rustls-pki-types",
++ "schannel",
++ "security-framework",
++]
++
+ [[package]]
+ name = "rustls-pki-types"
+ version = "1.15.1"
+@@ -1653,6 +2182,33 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "rustls-platform-verifier"
++version = "0.7.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
++dependencies = [
++ "core-foundation",
++ "core-foundation-sys",
++ "jni",
++ "log",
++ "once_cell",
++ "rustls",
++ "rustls-native-certs",
++ "rustls-platform-verifier-android",
++ "rustls-webpki",
++ "security-framework",
++ "security-framework-sys",
++ "webpki-root-certs",
++ "windows-sys 0.61.2",
++]
++
++[[package]]
++name = "rustls-platform-verifier-android"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
++
+ [[package]]
+ name = "rustls-webpki"
+ version = "0.103.15"
+@@ -1676,6 +2232,24 @@ version = "1.0.23"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+ 
++[[package]]
++name = "same-file"
++version = "1.0.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
++dependencies = [
++ "winapi-util",
++]
++
++[[package]]
++name = "schannel"
++version = "0.1.30"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
++dependencies = [
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "scopeguard"
+ version = "1.2.0"
+@@ -1702,6 +2276,29 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "security-framework"
++version = "3.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
++dependencies = [
++ "bitflags",
++ "core-foundation",
++ "core-foundation-sys",
++ "libc",
++ "security-framework-sys",
++]
++
++[[package]]
++name = "security-framework-sys"
++version = "2.17.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
+ [[package]]
+ name = "self_cell"
+ version = "1.3.0"
+@@ -1773,6 +2370,17 @@ dependencies = [
+  "serde",
+ ]
+ 
++[[package]]
++name = "sha1"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.2.17",
++ "digest",
++]
++
+ [[package]]
+ name = "sha2"
+ version = "0.10.9"
+@@ -1796,6 +2404,22 @@ version = "0.3.10"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+ 
++[[package]]
++name = "simd_cesu8"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
++dependencies = [
++ "rustc_version",
++ "simdutf8",
++]
++
++[[package]]
++name = "simdutf8"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
++
+ [[package]]
+ name = "siphasher"
+ version = "0.3.11"
+@@ -1927,6 +2551,17 @@ dependencies = [
+  "futures-core",
+ ]
+ 
++[[package]]
++name = "synstructure"
++version = "0.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "synstructure"
+ version = "0.14.0"
+@@ -1938,6 +2573,33 @@ dependencies = [
+  "syn 3.0.9",
+ ]
+ 
++[[package]]
++name = "system-configuration"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
++dependencies = [
++ "bitflags",
++ "core-foundation",
++ "system-configuration-sys",
++]
++
++[[package]]
++name = "system-configuration-sys"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
++dependencies = [
++ "core-foundation-sys",
++ "libc",
++]
++
++[[package]]
++name = "tagptr"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
++
+ [[package]]
+ name = "tempfile"
+ version = "3.27.0"
+@@ -2010,6 +2672,36 @@ dependencies = [
+  "syn 3.0.9",
+ ]
+ 
++[[package]]
++name = "time"
++version = "0.3.55"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
++dependencies = [
++ "deranged",
++ "num-conv",
++ "powerfmt",
++ "serde_core",
++ "time-core",
++ "time-macros",
++]
++
++[[package]]
++name = "time-core"
++version = "0.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
++
++[[package]]
++name = "time-macros"
++version = "0.2.32"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
++dependencies = [
++ "num-conv",
++ "time-core",
++]
++
+ [[package]]
+ name = "tinystr"
+ version = "0.8.4"
+@@ -2342,6 +3034,16 @@ version = "0.9.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+ 
++[[package]]
++name = "walkdir"
++version = "2.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
++dependencies = [
++ "same-file",
++ "winapi-util",
++]
++
+ [[package]]
+ name = "want"
+ version = "0.3.2"
+@@ -2445,6 +3147,15 @@ dependencies = [
+  "string_cache_codegen",
+ ]
+ 
++[[package]]
++name = "webpki-root-certs"
++version = "1.0.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
++dependencies = [
++ "rustls-pki-types",
++]
++
+ [[package]]
+ name = "webpki-roots"
+ version = "0.26.11"
+@@ -2472,6 +3183,21 @@ dependencies = [
+  "nom 7.1.3",
+ ]
+ 
++[[package]]
++name = "widestring"
++version = "1.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
++
++[[package]]
++name = "winapi-util"
++version = "0.1.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
++dependencies = [
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "windows-core"
+ version = "0.62.2"
+@@ -2513,6 +3239,17 @@ version = "0.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+ 
++[[package]]
++name = "windows-registry"
++version = "0.6.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
++dependencies = [
++ "windows-link",
++ "windows-result",
++ "windows-strings",
++]
++
+ [[package]]
+ name = "windows-result"
+ version = "0.4.1"
+@@ -2628,6 +3365,23 @@ version = "0.6.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+ 
++[[package]]
++name = "x509-parser"
++version = "0.18.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
++dependencies = [
++ "asn1-rs",
++ "data-encoding",
++ "der-parser",
++ "lazy_static",
++ "nom 7.1.3",
++ "oid-registry",
++ "rusticata-macros",
++ "thiserror 2.0.21",
++ "time",
++]
++
+ [[package]]
+ name = "yoke"
+ version = "0.8.3"
+@@ -2648,7 +3402,7 @@ dependencies = [
+  "proc-macro2",
+  "quote",
+  "syn 3.0.9",
+- "synstructure",
++ "synstructure 0.14.0",
+ ]
+ 
+ [[package]]
+@@ -2689,7 +3443,7 @@ dependencies = [
+  "proc-macro2",
+  "quote",
+  "syn 3.0.9",
+- "synstructure",
++ "synstructure 0.14.0",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 938cafe..a5906f8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,6 +33,14 @@ mail-parser = "0.11"
+ lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+ chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+ sha2 = "0.10"
++sha1 = "0.10"
++mail-auth = { version = "0.10", default-features = false, features = ["ring"] }
++psl = "2"
++x509-parser = "0.18"
++rustls-webpki = { version = "0.103", features = ["ring"] }
++der = { version = "0.7", features = ["oid"] }
++flate2 = "1"
++roxmltree = "0.21"
+ 
+ [dev-dependencies]
+ tempfile = "3"
+diff --git a/Package.swift b/Package.swift
+index ec370a4..cc1771f 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -15,7 +15,8 @@ let package = Package(
+ 		.target(
+ 			name: "MailflareCore",
+ 			dependencies: ["mailflare_coreFFI"],
+-			path: "swift/Sources/MailflareCore"
++			path: "swift/Sources/MailflareCore",
++			linkerSettings: [.linkedFramework("SystemConfiguration")]
+ 		),
+ 	]
+ )
 diff --git a/examples/actions.rs b/examples/actions.rs
 index bc96ac8..be9af2a 100644
 --- a/examples/actions.rs
@@ -433,6 +1563,829 @@ index 3194f91..b5b4692 100644
 +		assert!(confirmed_submission(&json!({"created":{"s":{"id":"submitted-id"}}})).is_ok());
 +	}
 +}
+diff --git a/src/bimi/mark.rs b/src/bimi/mark.rs
+new file mode 100644
+index 0000000..145a703
+--- /dev/null
++++ b/src/bimi/mark.rs
+@@ -0,0 +1,239 @@
++use std::io::Read;
++use std::sync::OnceLock;
++use std::time::Duration;
++
++use base64::Engine;
++use der::asn1::{AnyRef, Ia5StringRef, ObjectIdentifier, OctetStringRef};
++use der::{Decode, Reader, SliceReader, Tag, Tagged};
++use flate2::read::GzDecoder;
++use sha2::{Digest, Sha256, Sha384, Sha512};
++use tokio_rustls::rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
++use webpki::{anchor_from_trusted_cert, BorrowedCertRevocationList, CertRevocationList,
++	EndEntityCert, ExpirationPolicy, KeyUsage, RevocationOptionsBuilder};
++use x509_parser::extensions::{DistributionPointName, GeneralName, ParsedExtension};
++use x509_parser::prelude::{parse_x509_certificate, parse_x509_crl, X509Certificate};
++
++use super::{network::Network, VerifiedBrand};
++
++const MAX_IMAGE: usize = 64 * 1024;
++const MARK_USAGE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x1f];
++const LOGOTYPE: &str = "1.3.6.1.5.5.7.1.12";
++const SVG_NS: &str = "http://www.w3.org/2000/svg";
++// Same current BIMI Group trust anchors as Workspace, independent of the HTTPS root store.
++static ANCHORS: OnceLock<Vec<TrustAnchor<'static>>> = OnceLock::new();
++
++fn certificates(pem: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
++	let pem = std::str::from_utf8(pem).ok()?;
++	let mut certs = Vec::new();
++	for block in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
++		let (value, _) = block.split_once("-----END CERTIFICATE-----")?;
++		let value: String = value.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
++		certs.push(CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(value).ok()?));
++		if certs.len() > 6 { return None; }
++	}
++	(!certs.is_empty()).then_some(certs)
++}
++
++pub(super) async fn verify(network: &Network, pem: &[u8], owner: &str, selector: &str, now: u64) -> Option<VerifiedBrand> {
++	let chain = certificates(pem)?;
++	let (leaf, intermediates) = chain.split_first()?;
++	let cert = parse_x509_certificate(leaf.as_ref()).ok()?.1;
++	let san = cert.subject_alternative_name().ok()??;
++	let mark_domain = format!("{selector}._bimi.{owner}");
++	if !san.value.general_names.iter().any(|name| matches!(name, GeneralName::DNSName(domain)
++		if domain.eq_ignore_ascii_case(owner) || domain.eq_ignore_ascii_case(&mark_domain))) {
++		return None;
++	}
++	let end = EndEntityCert::try_from(leaf).ok()?;
++	let roots = ANCHORS.get_or_init(|| {
++		certificates(include_bytes!("roots.pem")).unwrap_or_default().iter()
++			.filter_map(|cert| anchor_from_trusted_cert(cert).ok().map(|anchor| anchor.to_owned())).collect()
++	});
++	let time = UnixTime::since_unix_epoch(Duration::from_secs(now));
++	let path = end.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, roots, intermediates,
++		time, KeyUsage::required(MARK_USAGE), None, None).ok()?;
++	let verified_path: Vec<CertificateDer<'_>> = std::iter::once(leaf.clone())
++		.chain(path.intermediate_certificates().map(|cert| cert.der())).collect();
++
++	let svg = mark_svg(&cert)?;
++	let mut expires = u64::try_from(cert.validity().not_after.timestamp()).ok()?;
++	let mut urls = Vec::new();
++	for der in &verified_path {
++		let parsed = parse_x509_certificate(der.as_ref()).ok()?.1;
++		expires = expires.min(u64::try_from(parsed.validity().not_after.timestamp()).ok()?);
++		// Only CAs in an already verified path may identify revocation endpoints.
++		let mut names = crl_urls(&parsed);
++		names.truncate(2);
++		if names.is_empty() { return None; }
++		for name in names { if !urls.contains(&name) { urls.push(name); } }
++	}
++	let downloads = futures::future::join_all(urls.iter().map(|url| network.evidence(url, true, 2 * 1024 * 1024))).await;
++	let mut crls = Vec::new();
++	for der in downloads.iter().flatten() {
++		let Ok((tail, crl)) = parse_x509_crl(der) else { continue; };
++		let Some(next) = crl.next_update().and_then(|time| u64::try_from(time.timestamp()).ok()) else { continue; };
++		if !tail.is_empty() || next <= now || crl.last_update().timestamp() > now as i64 { continue; }
++		if let Ok(list) = BorrowedCertRevocationList::from_der(der) {
++			expires = expires.min(next);
++			crls.push(CertRevocationList::Borrowed(list));
++		}
++	}
++	let crls: Vec<_> = crls.iter().collect();
++	let revocation = RevocationOptionsBuilder::new(&crls).ok()?.with_expiration_policy(ExpirationPolicy::Enforce).build();
++	end.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, roots, intermediates,
++		time, KeyUsage::required(MARK_USAGE), Some(revocation), None).ok()?;
++	Some(VerifiedBrand { svg, expires_at: expires })
++}
++
++fn crl_urls<'a>(cert: &X509Certificate<'a>) -> Vec<&'a str> {
++	cert.extensions().iter().filter_map(|ext| match ext.parsed_extension() {
++		ParsedExtension::CRLDistributionPoints(points) => Some(points),
++		_ => None,
++	}).flat_map(|points| &points.points)
++		.filter(|point| point.crl_issuer.is_none() && point.reasons.is_none())
++		.filter_map(|point| match &point.distribution_point {
++			Some(DistributionPointName::FullName(names)) => Some(names),
++			_ => None,
++		}).flatten().filter_map(|name| match name { GeneralName::URI(uri) => Some(*uri), _ => None }).collect()
++}
++
++fn next<'a>(items: &mut &'a [u8]) -> Option<AnyRef<'a>> {
++	let bytes = *items;
++	let mut reader = SliceReader::new(bytes).ok()?;
++	let value = AnyRef::decode(&mut reader).ok()?;
++	*items = bytes.get(usize::try_from(reader.position()).ok()?..)?;
++	Some(value)
++}
++
++fn sequence<'a>(item: AnyRef<'a>) -> Option<&'a [u8]> {
++	(item.tag() == Tag::Sequence).then_some(item.value())
++}
++
++fn mark_svg(cert: &X509Certificate<'_>) -> Option<Vec<u8>> {
++	let value = cert.extensions().iter().find(|ext| ext.oid.to_id_string() == LOGOTYPE)?.value;
++	let mut fields = sequence(AnyRef::from_der(value).ok()?)?;
++	let subject = loop {
++		let field = next(&mut fields)?;
++		if u8::from(field.tag()) == 0xa2 { break field; }
++	};
++	let direct = AnyRef::from_der(subject.value()).ok()?;
++	if u8::from(direct.tag()) != 0xa0 { return None; }
++	let mut logotype = direct.value();
++	let mut images = sequence(next(&mut logotype)?)?;
++	let mut image = sequence(next(&mut images)?)?;
++	let mut details = sequence(next(&mut image)?)?;
++
++	let media: Ia5StringRef<'_> = next(&mut details)?.decode_as().ok()?;
++	if media.as_str() != "image/svg+xml" { return None; }
++	let mut hashes = sequence(next(&mut details)?)?;
++	let mut uris = sequence(next(&mut details)?)?;
++	let uri: Ia5StringRef<'_> = next(&mut uris)?.decode_as().ok()?;
++	let packed = uri.as_str().strip_prefix("data:image/svg+xml;base64,")
++		.or_else(|| uri.as_str().strip_prefix("data:image/svg+xml+gzip;base64,"))?;
++	let packed = base64::engine::general_purpose::STANDARD.decode(packed).ok()?;
++	let mut svg = Vec::new();
++	GzDecoder::new(&packed[..]).take((MAX_IMAGE + 1) as u64).read_to_end(&mut svg).ok()?;
++	if svg.is_empty() || svg.len() > MAX_IMAGE { return None; }
++
++	while !hashes.is_empty() {
++		let mut hash_fields = sequence(next(&mut hashes)?)?;
++		let mut algorithm = sequence(next(&mut hash_fields)?)?;
++		let oid: ObjectIdentifier = next(&mut algorithm)?.decode_as().ok()?;
++		let hash: OctetStringRef<'_> = next(&mut hash_fields)?.decode_as().ok()?;
++		let valid = match oid.to_string().as_str() {
++			"1.3.14.3.2.26" => sha1::Sha1::digest(&svg).as_slice() == hash.as_bytes(),
++			"2.16.840.1.101.3.4.2.1" => Sha256::digest(&svg).as_slice() == hash.as_bytes(),
++			"2.16.840.1.101.3.4.2.2" => Sha384::digest(&svg).as_slice() == hash.as_bytes(),
++			"2.16.840.1.101.3.4.2.3" => Sha512::digest(&svg).as_slice() == hash.as_bytes(),
++			_ => false,
++		};
++		if valid { return validate_svg(&svg); }
++	}
++	None
++}
++
++fn fragment(value: &str) -> bool {
++	value.strip_prefix('#').is_some_and(|id| !id.is_empty() &&
++		id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
++}
++
++fn safe_style(value: &str) -> bool {
++	let lowercase = value.to_ascii_lowercase();
++	if value.contains(['\\', '@']) || ["/*", "//", "data:", "file:", "image-set"].iter().any(|pattern| lowercase.contains(pattern)) {
++		return false;
++	}
++	if lowercase.split("image").skip(1).any(|suffix| suffix.trim_start().starts_with('(')) { return false; }
++	let mut rest = lowercase.as_str();
++	while let Some((_, suffix)) = rest.split_once("url") {
++		rest = suffix;
++		if let Some(arguments) = suffix.trim_start().strip_prefix('(') {
++			let Some((link, tail)) = arguments.split_once(')') else { return false; };
++			if !fragment(link.trim().trim_matches(['\'', '"'])) { return false; }
++			rest = tail;
++		}
++	}
++	true
++}
++
++fn validate_svg(bytes: &[u8]) -> Option<Vec<u8>> {
++	let text = std::str::from_utf8(bytes).ok()?;
++	// ASCII marks occasionally declare a legacy encoding. Verify the stored hash before
++	// dropping the declaration and sending the same content as UTF-8 to AppKit.
++	let text = if let Some(xml) = text.trim_start_matches('\u{feff}').strip_prefix("<?xml ") {
++		let (declaration, body) = xml.split_once("?>")?;
++		if !bytes.is_ascii() && declaration.to_ascii_lowercase().contains("encoding")
++			&& !declaration.to_ascii_lowercase().contains("utf-8") { return None; }
++		body
++	} else { text };
++	let doc = roxmltree::Document::parse(text).ok()?;
++	let root = doc.root_element();
++	if root.tag_name().name() != "svg" || root.attribute("baseProfile") != Some("tiny-ps")
++		|| !root.children().any(|node| node.has_tag_name((SVG_NS, "title"))) { return None; }
++	for (index, node) in doc.descendants().enumerate() {
++		if index >= 4096 || node.is_pi() { return None; }
++		if !node.is_element() { continue; }
++		if node.ancestors().count() > 33 || node.tag_name().namespace() != Some(SVG_NS)
++			|| !matches!(node.tag_name().name(), "svg" | "title" | "desc" | "g" | "path" | "rect" | "circle" | "ellipse"
++				| "polygon" | "polyline" | "line" | "defs" | "linearGradient" | "radialGradient" | "stop" | "clipPath"
++				| "style" | "solidColor") { return None; }
++		if node.has_tag_name((SVG_NS, "style")) &&
++			(node.children().any(|child| child.is_element()) || !safe_style(&node.children().filter_map(|child| child.text()).collect::<String>())) { return None; }
++		for attr in node.attributes() {
++			let name = attr.name().to_ascii_lowercase();
++			if name.starts_with("on") || name == "base" || (name == "href" && !fragment(attr.value()))
++				|| !safe_style(attr.value()) { return None; }
++		}
++	}
++	Some(text.as_bytes().to_vec())
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[tokio::test]
++	#[ignore = "queries the public Cloudflare mark and issuer's revocation lists"]
++	async fn cloudflare_public_mark() {
++		let resolver = super::super::Resolver::default();
++		let sender = "notify.cloudflare.com";
++		let organization = "cloudflare.com";
++		assert!(resolver.policy(sender, organization).await.is_some());
++		let (owner, authority) = resolver.assertion(sender, organization, "default").await.expect("published assertion");
++		let network = Network::default();
++		let pem = network.evidence(&authority, false, 128 * 1024).await.expect("public mark");
++		let logo = verify(&network, &pem, owner, "default", super::super::unix_now()).await.expect("valid Cloudflare mark");
++		assert!(!logo.svg.is_empty());
++		assert!(verify(&network, &pem, "example.org", "default", super::super::unix_now()).await.is_none());
++	}
++
++	#[test]
++	fn image_fallbacks_are_inert() {
++		let svg = |content: &str| format!("<svg xmlns=\"{SVG_NS}\" baseProfile=\"tiny-ps\"><title>Example</title>{content}</svg>");
++		assert!(validate_svg(svg("<path d=\"M0 0\"/>").as_bytes()).is_some());
++		assert!(validate_svg(svg("<g fill=\"url(#gradient)\"/>").as_bytes()).is_some());
++		for content in ["<script/>", "<image/>", "<rect onclick=\"open()\"/>", "<g fill=\"url(https://example.org/logo)\"/>",
++			"<style>rect { fill: image ('logo.svg'); }</style>"] {
++			assert!(validate_svg(svg(content).as_bytes()).is_none());
++		}
++	}
++}
+diff --git a/src/bimi/mod.rs b/src/bimi/mod.rs
+new file mode 100644
+index 0000000..d833697
+--- /dev/null
++++ b/src/bimi/mod.rs
+@@ -0,0 +1,294 @@
++//! Incoming brand indicators for Gmail. The original message is authenticated in
++//! the core and only the approved certificate's embedded image reaches the UI.
++mod mark;
++mod network;
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::{Mutex, OnceLock};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use mail_auth::common::crypto::Algorithm;
++use mail_auth::{AuthenticatedMessage, DkimResult, MessageAuthenticator};
++
++pub(crate) const MAX_MESSAGE: usize = 4 * 1024 * 1024;
++const MAX_HEADER: usize = 64 * 1024;
++const CACHE_SECONDS: u64 = 300;
++
++#[derive(uniffi::Record, Debug, Clone)]
++pub struct VerifiedBrand {
++	pub svg: Vec<u8>,
++	pub expires_at: u64,
++}
++
++#[derive(Default)]
++pub(crate) struct RecentMail(VecDeque<(String, String, Vec<u8>)>);
++
++impl RecentMail {
++	pub fn remember(&mut self, account: &str, id: &str, raw: Vec<u8>) {
++		if raw.len() > MAX_MESSAGE { return; }
++		self.0.retain(|(a, m, _)| a != account || m != id);
++		if self.0.len() == 2 { self.0.pop_front(); }
++		self.0.push_back((account.into(), id.into(), raw));
++	}
++
++	pub fn take(&mut self, account: &str, id: &str) -> Option<Vec<u8>> {
++		let index = self.0.iter().position(|(a, m, _)| a == account && m == id)?;
++		self.0.remove(index).map(|(_, _, raw)| raw)
++	}
++
++	pub fn forget(&mut self, account: &str) {
++		self.0.retain(|(a, _, _)| a != account);
++	}
++}
++
++type MarkKey = (String, String, String);
++
++pub(crate) struct Resolver {
++	dns: OnceLock<MessageAuthenticator>,
++	network: network::Network,
++	marks: Mutex<HashMap<MarkKey, (u64, Option<VerifiedBrand>)>>,
++}
++
++impl Default for Resolver {
++	fn default() -> Self {
++		Self { dns: OnceLock::new(), network: network::Network::default(), marks: Mutex::default() }
++	}
++}
++
++pub(super) fn unix_now() -> u64 {
++	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs())
++}
++
++impl Resolver {
++	pub async fn logo(&self, raw: &[u8], expected_sender: &str) -> Option<VerifiedBrand> {
++		if raw.is_empty() || raw.len() > MAX_MESSAGE { return None; }
++		let message = AuthenticatedMessage::parse(raw)?;
++		if message.body_offset == 0 || message.body_offset as usize > MAX_HEADER
++			|| message.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(b"from")).count() != 1
++			|| message.from.len() != 1 || !message.from[0].eq_ignore_ascii_case(expected_sender.trim()) {
++			return None;
++		}
++		let address = &message.from[0];
++		let domain = address.rsplit_once('@')?.1.to_ascii_lowercase();
++		if !valid_domain(&domain) { return None; }
++		let organization = psl::domain_str(&domain)?;
++		let (selector, explicit) = selector(&message)?;
++		let now = unix_now();
++		if message.dkim_headers.is_empty() || message.dkim_headers.len() > 8 { return None; }
++
++		// Check the applicable enforcement policy, then ask DNS only about
++		// signatures that could authenticate this sender and its chosen selector.
++		let strict = self.policy(&domain, organization).await?;
++		let mut message = message;
++		retain_aligned_signatures(&mut message, &domain, organization, strict, explicit, now);
++		if message.dkim_headers.is_empty() { return None; }
++		if self.dns.get().is_none() {
++			let _ = self.dns.set(MessageAuthenticator::new_cloudflare_tls().ok()?);
++		}
++		let verified = self.dns.get()?.verify_dkim(&message).await;
++		let proof_until = verified.iter().filter(|result| result.result() == &DkimResult::Pass)
++			.filter_map(|result| result.signature())
++			.map(|signature| if signature.x > 0 { signature.x } else { u64::MAX })
++			.max()?.min(now + CACHE_SECONDS);
++		let (owner, authority) = self.assertion(&domain, organization, &selector).await?;
++		let mut logo = self.mark(owner, &selector, authority).await?;
++		logo.expires_at = logo.expires_at.min(proof_until);
++		(logo.expires_at > unix_now()).then_some(logo)
++	}
++
++	async fn policy(&self, domain: &str, organization: &str) -> Option<bool> {
++		let org = self.record(&format!("_dmarc.{organization}"), "dmarc1").await.ok()??;
++		let mut strict = enforced(&org)?;
++		let mut name = domain;
++		while name != organization {
++			if let Some(policy) = self.record(&format!("_dmarc.{name}"), "dmarc1").await.ok()? {
++				if policy.get("psd").is_some_and(|v| v.eq_ignore_ascii_case("y") || v.eq_ignore_ascii_case("n")) {
++					return None;
++				}
++				strict = enforced(&policy)?;
++				break;
++			}
++			name = name.split_once('.')?.1;
++		}
++		Some(strict)
++	}
++
++	async fn assertion<'a>(&self, domain: &'a str, organization: &'a str, selector: &str) -> Option<(&'a str, String)> {
++		let mut owner = domain;
++		let mut assertion = self.record(&format!("{selector}._bimi.{domain}"), "bimi1").await.ok()?;
++		if assertion.is_none() && domain != organization {
++			owner = organization;
++			assertion = self.record(&format!("{selector}._bimi.{organization}"), "bimi1").await.ok()?;
++		}
++		let mut assertion = assertion?;
++		if assertion.contains_key("lps") { return None; }
++		Some((owner, assertion.remove("a").filter(|a| !a.is_empty())?))
++	}
++
++	async fn record(&self, name: &str, version: &str) -> Result<Option<HashMap<String, String>>, ()> {
++		let records = self.network.txt(name).await.ok_or(())?;
++		let mut matching = records.iter().filter(|record| {
++			record.split(';').next().is_some_and(|tag| tag.trim().eq_ignore_ascii_case(&format!("v={version}")))
++		});
++		let Some(value) = matching.next() else { return Ok(None); };
++		if matching.next().is_some() { return Err(()); }
++		Ok(Some(tags(value).ok_or(())?))
++	}
++
++	async fn mark(&self, owner: &str, selector: &str, authority: String) -> Option<VerifiedBrand> {
++		let key = (owner.to_owned(), selector.to_owned(), authority);
++		let now = unix_now();
++		if let Some(cached) = self.marks.lock().ok()?.get(&key).filter(|(until, _)| *until > now) {
++			return cached.1.clone();
++		}
++		let result = match self.network.evidence(&key.2, false, 128 * 1024).await {
++			Some(pem) => mark::verify(&self.network, &pem, owner, selector, now).await,
++			None => None,
++		};
++		let until = result.as_ref().map_or(now + 60, |mark| mark.expires_at.min(now + CACHE_SECONDS));
++		let mut marks = self.marks.lock().ok()?;
++		if marks.len() >= 32 {
++			if let Some(oldest) = marks.iter().min_by_key(|(_, (until, _))| *until).map(|(key, _)| key.clone()) {
++				marks.remove(&oldest);
++			}
++		}
++		marks.insert(key, (until, result.clone()));
++		result
++	}
++}
++
++fn retain_aligned_signatures(
++	message: &mut AuthenticatedMessage<'_>, domain: &str, organization: &str, strict: bool, explicit: bool, now: u64,
++) {
++	message.dkim_headers.retain(|header| header.header.as_ref().is_ok_and(|signature| {
++		let signer = signature.d.to_ascii_lowercase();
++		valid_domain(&signer)
++			&& (signer == domain || (!strict && psl::domain_str(&signer) == Some(organization)))
++			&& label(&signature.s)
++			&& signature.a != Algorithm::RsaSha1
++			&& signature.l == 0
++			&& signature.t <= now + 60
++			&& signature.h.iter().any(|name| name.eq_ignore_ascii_case("from"))
++			&& (!explicit || signature.h.iter().any(|name| name.eq_ignore_ascii_case("bimi-selector")))
++	}));
++}
++
++fn selector(message: &AuthenticatedMessage<'_>) -> Option<(String, bool)> {
++	let mut selectors = message.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(b"bimi-selector"));
++	let Some((_, raw)) = selectors.next() else { return Some(("default".into(), false)); };
++	if selectors.next().is_some() { return None; }
++	let fields = tags(std::str::from_utf8(raw).ok()?)?;
++	let name = fields.get("s")?.to_ascii_lowercase();
++	(fields.get("v")?.eq_ignore_ascii_case("bimi1") && label(&name)).then_some((name, true))
++}
++
++fn tags(record: &str) -> Option<HashMap<String, String>> {
++	let mut fields = HashMap::new();
++	for field in record.split(';').map(str::trim).filter(|field| !field.is_empty()) {
++		let (name, value) = field.split_once('=')?;
++		let name = name.trim().to_ascii_lowercase();
++		if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
++			|| fields.insert(name, value.trim().to_owned()).is_some() { return None; }
++	}
++	Some(fields)
++}
++
++fn enforced(fields: &HashMap<String, String>) -> Option<bool> {
++	let policy = fields.get("p")?.to_ascii_lowercase();
++	let subdomain = fields.get("sp").map(|v| v.to_ascii_lowercase());
++	let percent = fields.get("pct").map_or(Some(100), |p| p.parse::<u8>().ok())?;
++	let alignment = fields.get("adkim").map_or("r", String::as_str).to_ascii_lowercase();
++	if !matches!(policy.as_str(), "reject" | "quarantine")
++		|| subdomain.as_deref().is_some_and(|v| !matches!(v, "reject" | "quarantine"))
++		|| fields.get("t").is_some_and(|v| !v.eq_ignore_ascii_case("n"))
++		|| !matches!(alignment.as_str(), "r" | "s")
++		|| percent > 100 || (percent < 100 && (policy == "quarantine" || subdomain.as_deref() == Some("quarantine"))) {
++		return None;
++	}
++	Some(alignment == "s")
++}
++
++fn label(label: &str) -> bool {
++	!label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
++		&& label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
++}
++
++fn valid_domain(domain: &str) -> bool {
++	domain.len() <= 253 && domain.split('.').count() <= 8 && domain.contains('.') && domain.split('.').all(label)
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[tokio::test]
++	async fn verifies_signed_sender_and_rejects_changed_message() {
++		use base64::{Engine as _, engine::general_purpose::STANDARD};
++		use mail_auth::common::{crypto::Ed25519Key, headers::HeaderWriter, parse::TxtRecordParser, verify::DomainKey};
++		use mail_auth::dkim::DkimSigner;
++		use mail_auth::{Parameters, ResolverCache, Txt};
++		use std::{borrow::Borrow, hash::Hash, sync::Arc, time::Instant};
++
++		struct TestDns(Txt);
++		impl ResolverCache<Box<str>, Txt> for TestDns {
++			fn get<Q: Hash + Eq + ?Sized>(&self, name: &Q) -> Option<Txt> where Box<str>: Borrow<Q> {
++				let expected: Box<str> = "test._domainkey.example.org.".into();
++				assert!(expected.borrow() == name);
++				Some(self.0.clone())
++			}
++			fn remove<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<Txt> where Box<str>: Borrow<Q> { None }
++			fn insert(&self, _: Box<str>, _: Txt, _: Instant) {}
++		}
++
++		let key_bytes = Ed25519Key::generate_pkcs8().unwrap();
++		let key = Ed25519Key::from_pkcs8_der(&key_bytes).unwrap();
++		let record = format!("v=DKIM1; k=ed25519; p={}", STANDARD.encode(key.public_key()));
++		let dns = TestDns(Txt::DomainKey(Arc::new(DomainKey::parse(record.as_bytes()).unwrap())));
++		let original = "From: Notices <news@mail.example.org>\r\nBIMI-Selector: v=BIMI1; s=alt\r\n\r\nOriginal notice\r\n";
++		let authenticator = MessageAuthenticator::new_cloudflare_tls().unwrap();
++		let signed = DkimSigner::from_key(key).domain("example.org").selector("test")
++			.headers(["From", "BIMI-Selector"]).sign(original.as_bytes()).unwrap().to_header();
++		let original_mail = format!("{signed}{original}");
++		let altered = original_mail.replace("Original notice", "Changed notice");
++		let altered_selector = original_mail.replace("s=alt", "s=other");
++		for (input, passes) in [(&original_mail, true), (&altered, false), (&altered_selector, false)] {
++			let mut message = AuthenticatedMessage::parse(input.as_bytes()).unwrap();
++			retain_aligned_signatures(&mut message, "mail.example.org", "example.org", false, true, unix_now());
++			let results = authenticator.verify_dkim(Parameters::new(&message).with_txt_cache(&dns)).await;
++			assert_eq!(results.iter().any(|result| result.result() == &DkimResult::Pass), passes);
++		}
++		let mut message = AuthenticatedMessage::parse(original_mail.as_bytes()).unwrap();
++		retain_aligned_signatures(&mut message, "mail.example.org", "example.org", true, true, unix_now());
++		assert!(message.dkim_headers.is_empty());
++
++		let unsigned_selector = DkimSigner::from_key(Ed25519Key::from_pkcs8_der(&key_bytes).unwrap())
++			.domain("example.org").selector("test").headers(["From"])
++			.sign(original.as_bytes()).unwrap().to_header();
++		let input = format!("{unsigned_selector}{original}");
++		let mut message = AuthenticatedMessage::parse(input.as_bytes()).unwrap();
++		retain_aligned_signatures(&mut message, "mail.example.org", "example.org", false, true, unix_now());
++		assert!(message.dkim_headers.is_empty());
++	}
++
++	#[test]
++	fn confirmation_checks_sender_and_selector_inputs() {
++		let parse = |raw: &'static str| AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
++		assert_eq!(selector(&parse("From: A <a@example.org>\r\n\r\nTest")), Some(("default".into(), false)));
++		assert_eq!(selector(&parse("From: a@example.org\r\nBIMI-Selector: v=BIMI1; s=alt\r\n\r\nTest")), Some(("alt".into(), true)));
++		assert_eq!(selector(&parse("From: a@example.org\r\nBIMI-Selector: v=BIMI1; s=alt\r\nBIMI-Selector: v=BIMI1; s=other\r\n\r\nTest")), None);
++		assert_eq!(enforced(&tags("v=DMARC1; p=reject; adkim=s").unwrap()), Some(true));
++		assert_eq!(enforced(&tags("v=DMARC1; p=quarantine; pct=80").unwrap()), None);
++	}
++
++	#[test]
++	fn raw_mail_cache_is_bounded_and_scoped_to_account() {
++		let mut cache = RecentMail::default();
++		cache.remember("one", "first", vec![1]);
++		cache.remember("two", "first", vec![2]);
++		cache.remember("two", "second", vec![3]);
++		assert_eq!(cache.take("one", "first"), None);
++		assert_eq!(cache.take("two", "first"), Some(vec![2]));
++		cache.forget("two");
++		assert_eq!(cache.take("two", "second"), None);
++	}
++}
+diff --git a/src/bimi/network.rs b/src/bimi/network.rs
+new file mode 100644
+index 0000000..49d38c4
+--- /dev/null
++++ b/src/bimi/network.rs
+@@ -0,0 +1,154 @@
++use std::collections::HashMap;
++use std::net::{IpAddr, SocketAddr};
++use std::sync::{Mutex, OnceLock};
++use std::time::Duration;
++
++use reqwest::{redirect, Client};
++use serde::Deserialize;
++use url::{Host, Url};
++
++use super::unix_now;
++
++#[derive(Default)]
++pub(super) struct Network {
++	dns: OnceLock<Client>,
++	records: Mutex<HashMap<String, (u64, Vec<String>)>>,
++}
++
++fn client() -> reqwest::ClientBuilder {
++	Client::builder().redirect(redirect::Policy::none()).no_proxy()
++		.connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(6))
++}
++
++impl Network {
++	pub async fn txt(&self, name: &str) -> Option<Vec<String>> {
++		let now = unix_now();
++		if let Some((_, records)) = self.records.lock().ok()?.get(name).filter(|(until, _)| *until > now) {
++			return Some(records.clone());
++		}
++		if self.dns.get().is_none() { let _ = self.dns.set(client().https_only(true).build().ok()?); }
++		let response = self.dns.get()?.get("https://cloudflare-dns.com/dns-query")
++			.query(&[("name", name), ("type", "TXT")])
++			.header("Accept", "application/dns-json").send().await.ok()?;
++		let reply: DnsReply = serde_json::from_slice(&read(response, 32 * 1024).await?).ok()?;
++		if !matches!(reply.status, 0 | 3) { return None; }
++
++		let mut owner = name.to_owned();
++		let mut ttl = 300;
++		for _ in 0..8 {
++			let Some(cname) = reply.answers.iter().find(|record| record.kind == 5 && record.matches(&owner)) else { break; };
++			owner = cname.data.trim_end_matches('.').to_ascii_lowercase();
++			ttl = ttl.min(cname.ttl);
++		}
++		let mut records = Vec::new();
++		for record in reply.answers.iter().filter(|record| record.kind == 16 && record.matches(&owner)) {
++			ttl = ttl.min(record.ttl);
++			records.push(txt_value(&record.data)?);
++		}
++		let mut cache = self.records.lock().ok()?;
++		if cache.len() >= 128 {
++			if let Some(oldest) = cache.iter().min_by_key(|(_, (until, _))| *until).map(|(key, _)| key.clone()) {
++				cache.remove(&oldest);
++			}
++		}
++		cache.insert(name.into(), (now + ttl, records.clone()));
++		Some(records)
++	}
++
++	pub async fn evidence(&self, url: &str, signed_crl: bool, limit: usize) -> Option<Vec<u8>> {
++		if url.len() > 2048 { return None; }
++		let url = Url::parse(url).ok()?;
++		if (url.scheme() != "https" && !(signed_crl && url.scheme() == "http")) || url.port().is_some()
++			|| !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
++			return None;
++		}
++		let Host::Domain(host) = url.host()? else { return None; };
++		let host = host.trim_end_matches('.');
++		if !host.contains('.') || host.ends_with(".local") || host.ends_with(".localhost") { return None; }
++		let port = url.port_or_known_default()?;
++		let addresses: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host, port)))
++			.await.ok()?.ok()?.take(17).collect();
++		if addresses.is_empty() || addresses.len() > 16 || addresses.iter().any(|address| !public(address.ip())) { return None; }
++		// Connect only to approved DNS answers. The original host still supplies
++		// Host and TLS SNI, and redirects or configured proxies cannot change it.
++		let response = client().resolve_to_addrs(url.host_str()?, &addresses).build().ok()?
++			.get(url).send().await.ok()?;
++		read(response, limit).await
++	}
++}
++
++async fn read(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
++	if !response.status().is_success() || response.content_length().is_some_and(|len| len > limit as u64) { return None; }
++	let mut bytes = Vec::new();
++	while let Some(chunk) = response.chunk().await.ok()? {
++		if chunk.len() > limit - bytes.len() { return None; }
++		bytes.extend_from_slice(&chunk);
++	}
++	Some(bytes)
++}
++
++#[derive(Deserialize)]
++struct DnsReply {
++	#[serde(rename = "Status")]
++	status: u16,
++	#[serde(rename = "Answer", default)]
++	answers: Vec<Answer>,
++}
++
++#[derive(Deserialize)]
++struct Answer {
++	name: String,
++	#[serde(rename = "type")]
++	kind: u16,
++	#[serde(rename = "TTL")]
++	ttl: u64,
++	data: String,
++}
++
++impl Answer {
++	fn matches(&self, name: &str) -> bool { self.name.trim_end_matches('.').eq_ignore_ascii_case(name) }
++}
++
++fn txt_value(data: &str) -> Option<String> {
++	let mut value = String::new();
++	let mut parts = data.trim();
++	if !parts.starts_with('"') { return Some(parts.to_owned()); }
++	while !parts.is_empty() {
++		let (chunk, rest) = parts.strip_prefix('"')?.split_once('"')?;
++		if chunk.contains('\\') { return None; }
++		value.push_str(chunk);
++		parts = rest.trim_start();
++	}
++	Some(value)
++}
++
++fn public(ip: IpAddr) -> bool {
++	match ip {
++		IpAddr::V4(ip) => {
++			let [a, b, c, _] = ip.octets();
++			!ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_documentation()
++				&& a != 0 && a < 224 && !(a == 100 && (64..=127).contains(&b))
++				&& !(a == 192 && b == 0 && c == 0) && !(a == 198 && matches!(b, 18 | 19))
++		}
++		IpAddr::V6(ip) => {
++			let [a,b,_,_,_,_,_,_] = ip.segments();
++			a & 0xe000 == 0x2000 && a != 0x2002 && a != 0x3fff
++				&& !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
++		}
++	}
++}
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++
++	#[test]
++	fn public_evidence_only() {
++		for address in ["192.168.0.1", "127.0.0.1", "100.64.0.1", "::1", "::ffff:127.0.0.1", "fe80::1"] {
++			assert!(!public(address.parse().unwrap()));
++		}
++		assert!(public("1.1.1.1".parse().unwrap()));
++		assert!(public("2606:4700::1111".parse().unwrap()));
++		assert_eq!(txt_value("\"v=BIMI1; \" \"a=https://example.org/mark\"").as_deref(), Some("v=BIMI1; a=https://example.org/mark"));
++	}
++}
+diff --git a/src/bimi/roots.pem b/src/bimi/roots.pem
+new file mode 100644
+index 0000000..c799714
+--- /dev/null
++++ b/src/bimi/roots.pem
+@@ -0,0 +1,112 @@
++-----BEGIN CERTIFICATE-----
++MIICOjCCAcCgAwIBAgIQEUfBai0/SvdnXWXlwaytjjAKBggqhkjOPQQDAzBOMQsw
++CQYDVQQGEwJVUzEYMBYGA1UECgwPU1NMIENvcnBvcmF0aW9uMSUwIwYDVQQDDBxT
++U0wuY29tIFZNQyBFQ0MgUm9vdCBDQSAyMDI0MB4XDTI0MDIxOTE2MjUzMFoXDTQ4
++MDIxMzE2MjUyOVowTjELMAkGA1UEBhMCVVMxGDAWBgNVBAoMD1NTTCBDb3Jwb3Jh
++dGlvbjElMCMGA1UEAwwcU1NMLmNvbSBWTUMgRUNDIFJvb3QgQ0EgMjAyNDB2MBAG
++ByqGSM49AgEGBSuBBAAiA2IABAlYNKIok2H2MoERpO66/tfLns/aRbbVN8HhNGbe
++znXOJhQozKiHoCOCN7bCCuMdpAXVosUptXs+8Sksd8Hluh91J1W1QQVi9KyFSwgM
++VTAynuA64X9MbrQNwkZaCQXPtKNjMGEwDwYDVR0TAQH/BAUwAwEB/zAfBgNVHSME
++GDAWgBQl8MYq5N4ipgAt8VK4J42gUeKgpTAdBgNVHQ4EFgQUJfDGKuTeIqYALfFS
++uCeNoFHioKUwDgYDVR0PAQH/BAQDAgGGMAoGCCqGSM49BAMDA2gAMGUCMHkYwAy0
++rQ/BXQCanvUeTylOOCbaIO+rbFxOY8KF+AHmv0MJI7t++BnWUE1XwYABXAIxAKbi
++1Mpz6UpoC5yWsed9Z1rhT+pMwzPwNrdsRMLAesSq2Jbv0UGQ/1uJcM/6OtDFgQ==
++-----END CERTIFICATE-----
++-----BEGIN CERTIFICATE-----
++MIIFiTCCA3GgAwIBAgIQcJRvrr6zzODYb7h2d4BhyzANBgkqhkiG9w0BAQsFADBO
++MQswCQYDVQQGEwJVUzEYMBYGA1UECgwPU1NMIENvcnBvcmF0aW9uMSUwIwYDVQQD
++DBxTU0wuY29tIFZNQyBSU0EgUm9vdCBDQSAyMDI0MB4XDTI0MDIxOTE2MjU1MVoX
++DTQ4MDIxMzE2MjU1MFowTjELMAkGA1UEBhMCVVMxGDAWBgNVBAoMD1NTTCBDb3Jw
++b3JhdGlvbjElMCMGA1UEAwwcU1NMLmNvbSBWTUMgUlNBIFJvb3QgQ0EgMjAyNDCC
++AiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAIyEglUdOfMiwwS13+Q9dho5
++swa3HbdPZByWNPwgD1tDdPYyCdox2F0bJxfrBnUFKCf46SZV7DESkn/YTKj7tMSk
++Vr4c9GzNbr7WWSMprVEsgDrwDw/RM9YcwsFNlx1PFt+gDQhitA/ezIRO0uextBp4
++0/HP7HQ7ZeOKVB0W71WoBty6TBCN+l5LVQGGDSvRGmQndf9zsmITQpddp1xAbUMA
++uxFnkS22vYCHdEWzSVuEWLakVh53qcYF7krDZY82kIurOC1wEwGNkdsfQ0HLpf8Y
++VhHMOm/JoCOXcA79nvjehykZb+7c1zgPgUjRd4d/UbwoDBy0Y4GrGw4Q+c0bscz/
++xlrxf+SYIozASUEFjNcfvOkPCLlTHj7V8yhQRm58Q36/GdnahwLgdRwhk4WP5p7W
++tkxJrHIvdsQJgIH9OVL089MHfOHQHuAcxV54+/YKr/AT6m3pgr+Zs067rQYMMc/k
++TCGial39KMnkHydy8AduW+17U1auIpqt7XOtroC46IMbL2zVQDY1lyvUfvwc+5Kt
++fjYVpnsle7g+fkEupWvbQHCWZR4iE9jFNR6ETF2damAMx+yuFP+dfyc4CAZUoGwz
++0+ZhUIYuTeEMCPSuZAvHy0ugTPEuSc5LKnJ5JK+bOeqtbRkQVmFC74fkAqhkCfzt
++vkckHbTCI5ukoeKueCRJAgMBAAGjYzBhMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0j
++BBgwFoAUwTWi9FnZB3aX/croa3fWJq56WvswHQYDVR0OBBYEFME1ovRZ2Qd2l/3K
++6Gt31iauelr7MA4GA1UdDwEB/wQEAwIBhjANBgkqhkiG9w0BAQsFAAOCAgEAIet3
+++K2+sef6SZBE+5cFsnKYtagi50I1iECJQziusyw1wK9Keman4TZshwio4Z/nvaq2
++ed3s3YYFL6BGksJTJPImrEaQI3aqHa16AEzw6F2k3gz78wbcpjygGJMekVrhyF5l
++E+ErRcY9JGo1IGscBYlZcXkHJThNO9gEyoH+os73KIsY4120CBe3jbfOhRpDZioF
++wUxepdzEzx8ZRXGsz58m+0NS0cBcvkqpIpnI2TFDT/lK0s2ys65h2YLhDsUnhtJ2
++Kd8boP+ImazgpfpjgVEeCCpoPzWmmlMzxr083f0Mya4uSPidk/FkVYo3l+NAUcfH
++WcfH6ca7Xrm5DXsOaP0cDWaYphbEKVVi164V03fNClW3p7xzLCDUfzdAaQs1JY1G
++h0GgH4dNdp+BgGjjUPZ86IZhCuOq0rm3czfxb25l6WuAf7A0gq4oVgMNbbIepap8
++YRbbU3nGl4A+s6qjtIhy6QGVWYqwQVElP7ba1sbhqLu5Uu/QyI/B5uEBO3oTvNgc
++pld8jFKTqIO9yFgzvIO6XhfwW5VvLHozlzb7fM8hPKnrdd5HT3XnFTkKl/y4zLrw
++OnvNhh5QMQe+HEnpScufX/cFPh568bVicV061IvLoGr84rlgxO+RjWuILOiXCVi0
++7JsQLmpgD+ebpTit7HrVpCJa1SZXeHlzkc/yI74=
++-----END CERTIFICATE-----
++-----BEGIN CERTIFICATE-----
++MIIF3jCCA8agAwIBAgIQBsFnz+v0jTXWJBAYXhHF6zANBgkqhkiG9w0BAQsFADCB
++iDELMAkGA1UEBhMCVVMxDTALBgNVBAgTBFV0YWgxDTALBgNVBAcTBExlaGkxFzAV
++BgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29t
++MScwJQYDVQQDEx5EaWdpQ2VydCBWZXJpZmllZCBNYXJrIFJvb3QgQ0EwHhcNMTkw
++OTIzMTIxMjA2WhcNNDkwOTIzMTIxMjA2WjCBiDELMAkGA1UEBhMCVVMxDTALBgNV
++BAgTBFV0YWgxDTALBgNVBAcTBExlaGkxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMu
++MRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMScwJQYDVQQDEx5EaWdpQ2VydCBW
++ZXJpZmllZCBNYXJrIFJvb3QgQ0EwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIK
++AoICAQDawvvIO7cL04ptZxgLw/YwqDuluiFsMvGsr+vZcfq5c3hKuX0uMrslza91
++OFB6SPmbkG2hLErOcaVH0nMnG0RE3AM6dpfhw7qU+n3c6XPS7HlO9ZC57GJeaOXy
++b0cmcK2G96WC/VRuB1ZgjqYoq6PP4yjn/DB/Pc+7kjwJ2EDH5BFEnywVq4rH1a+Q
++AbVDpxJfCfQZV1VKW+JNtO/KKKX+NlPrtHroSgKiRZ019oWptImyfgpg7j6FNNAT
++R8uPsvU5zYJyCDOxKv4MqllMJmUVwGUHF61WnbiZeJsxzb5H5wMpikX4mfdKaIm0
++ym2QsHVRazST1bIVvAZThcKPd2EnysQi6XpYpMcpiSRo58ENXZW47M/Ocu7mBCLP
++TJEPEC9YG2aCfHxFSz/n6xZR+1rvNPUxcLZ+FNOwZRnHqcqe5TDNQewoC8/AWR0O
++dKqu2WgBF40ncXmtm5QnYhlTmBcoPUWfR40bCLJsm4fV2B4hkC5ZCHV/91jpsv7j
++hsGkpQpY6n9XWBABW6ZGQWM4jXxybbNmb3u21xx8rEkaIh22is08i41xeV9iLYec
++Pup6npZnZbiKSOEFQ3WAwzi3TtABmRknOMybFJKSlJQXMfHqENfwKpNvMMRVO8Pl
++J+Oh6AN8l75vZaFF27gqBhbmjJ2Y9ioqTI7g+Dg4qClUQqXPCQIDAQABo0IwQDAd
++BgNVHQ4EFgQU7G8ipLME4sFjh+Z3Y+pGaU7u/OswDgYDVR0PAQH/BAQDAgGGMA8G
++A1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggIBAC832YLVevVWINnr3vWC
++XNvLPtmPOPLKO5cHupQpkcug+IOli2FAxnC8JDlbOT6hiMK7MYaurag9QvDI/As0
++4cNOa+4sqKCxQR3aLEyyqeLA4WdA6UFIHdMSIzLHZylzjuwciI706x83Ib17DMKO
++cpO2QVB7Beqv240TWxKxH21pFZsl44OgI+HcAPDbfJe3PEzwEZKNcKRkMWa/FFu2
++ckQxpTcfZABrarnuRLcSINiodSW7VfxctzegXWM4WmQeutPBOicceV3J4ZVkhthB
++m784vES1DIuDTqT9/iqStBGN8eOGx9qKvjaXT8SdcrP58FpXrtm/xKgtILptxfVT
++042oogQfb2cNahKRSvs0xH3jyhO944t0zMH/bEpRdU36wR1/Fo56zXy2Zv4czMwg
++3Hg7mbAalJvcnBvH+NHPgucQI432XX11K29vz7HuNC7P9yKhxns+MbOQDMDPOhtS
++LUpBmzRNG4+2BZJZyKGqYd+STHisEGYeYCi3MVrwSe2UqcDi9f2UAWVbkDE/YB6/
++e7+C7o6UWkXSU7dzR7FwFsfBHi6EqgIb2e9pINAxdvlc/3E19Ld/GJEtlw7nSdzp
++71eMp5Z48iY54fV2lM/rXogS1R4r3p2oPe9efG0XaJMd0v1gom5Da/khJA7+wjRB
++0wberd/tg3N0dJsSSznZjwYB
++-----END CERTIFICATE-----
++-----BEGIN CERTIFICATE-----
++MIIFdDCCA1ygAwIBAgIQf+UwA4GYp199F8APJCyr8zANBgkqhkiG9w0BAQwFADBU
++MQswCQYDVQQGEwJCRTEZMBcGA1UEChMQR2xvYmFsU2lnbiBudi1zYTEqMCgGA1UE
++AxMhR2xvYmFsU2lnbiBWZXJpZmllZCBNYXJrIFJvb3QgUjQyMB4XDTIzMTExNTAz
++NDA1MloXDTQyMTExNTAwMDAwMFowVDELMAkGA1UEBhMCQkUxGTAXBgNVBAoTEEds
++b2JhbFNpZ24gbnYtc2ExKjAoBgNVBAMTIUdsb2JhbFNpZ24gVmVyaWZpZWQgTWFy
++ayBSb290IFI0MjCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBANzqTcvu
++bRbqX0CzP7sZbHfd1usqWOPrHzoLvbZTnJqt9WgBwQwcGEFl8rmIcOss7XmewAqj
++oCx7PQp1FJ+/o/yGezMbnPCglAVwWptUOMIa7UJ/8qrV50/qQSRN8s8MAcnhj3Ab
++Ja/mVjlMHzjYCo0O+jc24uHlEHcIo3vJPsP2Sy9HwcMH4wB2rQ4xDN7kAn5NmqXI
++xAvSnJ2KGrZsoNx8MGAfX5dl0ACOpaaqbonBGtawvRGAE6f747E+pUamjGjisQ8y
++ZC0X5Ht1s53sliy9AHDpOUWVcCLOoQCP/Y8yDjkjE1VWiL1Y7LlCnYfAVfY87DRD
++81toIOLjFNACxeG02Qvgzg0JMKh81seiZfSLbq8DgepDABUTs8WYpN/u52/kdM+/
++UeaQEn+q2HDDI8OMmBqwVo98k+dCQ0QgKLkHaLxpm5EjacSkNZFeqp1ttDZsGKQt
++9REPJxpY6OO9KSYuFNFpnmLfaDNA/VngLw+Z4hYH59RnE2p3s95CfUa+CT4BUvDy
++Wefc9RNiJVppbQNiZ4DKKpixVfXptgukbnh5l7vyDVonKGdgNEZeN5YjopM5V2+J
++eIrsC3u0OmDV41cSFfe/1dmoUhy5EfTgWXqLOOgoUxqy62Yl7DDwoyXerEzDzZAq
++nSBE/HAra3/d5pdj8/5WXoybjbXYM/bsKALLAgMBAAGjQjBAMA4GA1UdDwEB/wQE
++AwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBQ9s+P1IK6506ybFLxwJe4P
++Cn6VyTANBgkqhkiG9w0BAQwFAAOCAgEA24nHkncSyqeuk1lkpRq/MLVHdVONJnZ6
++t8OZEu3nr6DHAuImAonIqO8HcBcgwydDIAeD7GOafOZ47mRkYOFIa+tkJ21pfmJv
++KUt3ASW1uLAHCJNYHVLXs7txnq1mRKuwyuaeb6JdTazzjXgNDLZQgvOfM7mkDf6f
++S2Z+dbKOZBYwo6zspqoQc1s6k0Xg9h7oEiJCC+3FUfJQSYyi2bynZSEn2c67OSFT
++fqXVr9nhlaawLGEKUaFlYeQspUO5MUFYmGWqnf38M8ZM0rPx5R00jZ/E5sKcSqFH
++CaVghDPiVv9Jzs8gNllwDbi7rXwMstaKATJJXiWgSdsxrfQr7+FRyXQJmRVXKxZ6
++6uNe1ZgAzgNbjCvGmwF1StBtr1DrdOSk7sOMBMuJftB2g9/K67VUfz+jkylIbv5y
++bvnCqBoAvq2DSQ76O5WyWiTBkPYp2Fh/WMHkXVIQpT6Q7FMTiGxtAxv69sq1CeJ9
++i9g/iAJBdToQwJwH80Ah3hSPg1DQ8LTIjTtOxxkJ6Aeh/XU1/w9lW91XGLgXye1U
++fjUIWKsoe1rE2RK+RSP6BZWcRNhJOyqi40gdTRLJkbc0Itq/62NFV4mIWcWKafhb
++4ZOU1rvk1woeteJJZHd7cLakW6ONJAEtWGe43ZVx/lqFXQH4kOMPuR/7h2G1Aie6
++Fk6hsIjUv20=
++-----END CERTIFICATE-----
 diff --git a/src/device.rs b/src/device.rs
 index fecbe05..65c3b8d 100644
 --- a/src/device.rs
@@ -1410,7 +3363,7 @@ index b27e6aa..6a07d73 100644
  	async fn xoauth2_login_sends_the_bearer_response() {
  		let (port, server) = fake_server(false).await;
 diff --git a/src/imap/sync.rs b/src/imap/sync.rs
-index d98fb2d..e4ae07e 100644
+index d98fb2d..bc561b2 100644
 --- a/src/imap/sync.rs
 +++ b/src/imap/sync.rs
 @@ -18,7 +18,7 @@ use crate::error::{CoreError, Result};
@@ -1616,30 +3569,45 @@ index d98fb2d..e4ae07e 100644
  		.find_map(|f| f.body().map(<[u8]>::to_vec))
  		.ok_or_else(|| CoreError::not_found("This message no longer exists"))
  }
-@@ -653,7 +671,46 @@ fn inline_cids(html: String, message: &mail_parser::Message<'_>) -> (String, Has
+@@ -651,9 +669,60 @@ fn inline_cids(html: String, message: &mail_parser::Message<'_>) -> (String, Has
+ 	(html, inlined)
+ }
  
- pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDetail> {
+-pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDetail> {
++pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<(MessageDetail, Vec<u8>)> {
  	let raw = fetch_raw(ctx, id).await?;
 -	let message = MessageParser::default().parse(&raw).ok_or_else(|| CoreError::server("Couldn't read this message"))?;
-+	cache_message(ctx, id, &raw)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++	let detail = cache_message(ctx, id, &raw)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
++	Ok((detail, raw))
 +}
 +
-+pub async fn prefetch_message(ctx: &ImapContext<'_>, id: &str) -> Result<Option<MessageDetail>> {
++pub async fn prefetch_message(ctx: &ImapContext<'_>, id: &str) -> Result<Option<(MessageDetail, Vec<u8>)>> {
 +	let Some(size) = ctx.store.message_size(&ctx.account_id, id)? else { return Ok(None) };
 +	if size > PREFETCH_BODY_MAX_BYTES as i64 { return Ok(None); }
 +	let known_size = usize::try_from(size).ok().filter(|size| *size > 0);
 +	let (mailbox, validity, uid) = split_message_id(id).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
 +	let path = mailbox_path(mailbox).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
 +	let mut session = ctx.connect().await?;
-+	let raw = fetch_prefetch_raw(&mut session, path, validity, uid, known_size).await?;
++	let raw = fetch_bounded_raw(&mut session, path, validity, uid, known_size, PREFETCH_BODY_MAX_BYTES).await?;
 +	drop(session);
 +	match raw {
-+		Some(raw) => cache_message(ctx, id, &raw),
++		Some(raw) => Ok(cache_message(ctx, id, &raw)?.map(|detail| (detail, raw))),
 +		None => Ok(None),
 +	}
 +}
 +
-+async fn fetch_prefetch_raw(session: &mut ImapSession, path: &str, validity: u32, uid: u32, known_size: Option<usize>) -> Result<Option<Vec<u8>>> {
++/// A previously cached reader body may no longer have its signed bytes in memory.
++pub async fn fetch_bimi_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Option<Vec<u8>>> {
++	let size = ctx.store.message_size(&ctx.account_id, id)?;
++	if size.is_some_and(|bytes| bytes > crate::bimi::MAX_MESSAGE as i64) { return Ok(None); }
++	let (mailbox, validity, uid) = split_message_id(id).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
++	let path = mailbox_path(mailbox).ok_or_else(|| CoreError::not_found("This message no longer exists"))?;
++	let mut session = ctx.connect().await?;
++	let size = size.and_then(|bytes| usize::try_from(bytes).ok()).filter(|bytes| *bytes > 0);
++	fetch_bounded_raw(&mut session, path, validity, uid, size, crate::bimi::MAX_MESSAGE).await
++}
++
++async fn fetch_bounded_raw(session: &mut ImapSession, path: &str, validity: u32, uid: u32, known_size: Option<usize>, limit: usize) -> Result<Option<Vec<u8>>> {
 +	let selected = with_timeout(session.examine(path)).await?.map_err(CoreError::from)?;
 +	if selected.uid_validity != Some(validity) { return Ok(None); }
 +	// Whole-message PEEK includes MIME attachments. The list usually already has its exact size.
@@ -1654,7 +3622,7 @@ index d98fb2d..e4ae07e 100644
 +		.map_err(CoreError::from)?;
 +		sizes.iter().filter(|f| f.uid == Some(uid)).find_map(|f| f.size).map(|size| size as usize)
 +	};
-+	let Some(size) = size.filter(|size| *size <= PREFETCH_BODY_MAX_BYTES) else { return Ok(None) };
++	let Some(size) = size.filter(|size| *size <= limit) else { return Ok(None) };
 +	let raw = fetch_selected_raw(session, uid).await?;
 +	Ok((raw.len() == size).then_some(raw))
 +}
@@ -1664,7 +3632,7 @@ index d98fb2d..e4ae07e 100644
  	let body = message
  		.body_html(0)
  		.map(|h| h.to_string())
-@@ -686,7 +743,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
+@@ -686,7 +755,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
  		references: message.references().as_text_list().map(|l| l.iter().map(|s| strip_brackets(s)).collect()).unwrap_or_default(),
  	};
  	ctx.store.save_body(&ctx.account_id, id, &stored)?;
@@ -1673,7 +3641,7 @@ index d98fb2d..e4ae07e 100644
  }
  
  /// Bytes of an attachment named by a `<message id>#<index>` blob id.
-@@ -703,6 +760,44 @@ pub async fn download_attachment(ctx: &ImapContext<'_>, blob_id: &str) -> Result
+@@ -703,6 +772,44 @@ pub async fn download_attachment(ctx: &ImapContext<'_>, blob_id: &str) -> Result
  mod tests {
  	use super::*;
  
@@ -1706,7 +3674,7 @@ index d98fb2d..e4ae07e 100644
 +			});
 +			let client = async_imap::Client::new(Box::new(client) as Box<dyn imap::Stream>);
 +			let mut session = client.login("fixture", "password").await.unwrap();
-+			let raw = fetch_prefetch_raw(&mut session, "INBOX", validity, 42, known_size).await.unwrap();
++			let raw = fetch_bounded_raw(&mut session, "INBOX", validity, 42, known_size, PREFETCH_BODY_MAX_BYTES).await.unwrap();
 +			assert_eq!(raw.as_deref(), sends_body.then_some(&b"body\r\n"[..]));
 +			drop(session);
 +			let commands = fixture.await.unwrap();
@@ -1718,7 +3686,7 @@ index d98fb2d..e4ae07e 100644
  	#[test]
  	fn roles_come_from_special_use_then_names() {
  		assert_eq!(role_for("INBOX", &[]), Some("inbox"));
-@@ -734,9 +829,9 @@ mod tests {
+@@ -734,9 +841,9 @@ mod tests {
  		assert!(bytes.len() > SUMMARY_BYTES);
  		let cut = &bytes[..SUMMARY_BYTES];
  		assert!(!headers_complete(cut));
@@ -1730,7 +3698,7 @@ index d98fb2d..e4ae07e 100644
  		assert_eq!((row.from_email.as_str(), row.subject.as_str()), ("no-reply@google.com", "Review your settings"));
  		assert_eq!(row.preview, "Hello");
  	}
-@@ -744,16 +839,18 @@ mod tests {
+@@ -744,16 +851,18 @@ mod tests {
  	#[test]
  	fn ids_round_trip() {
  		let mailbox = mailbox_id("INBOX.Work: 2025");
@@ -1840,18 +3808,28 @@ index 1651822..b1bb798 100644
  
  	#[test]
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ad1678..c04441a 100644
+index 5ad1678..207ee2e 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
+@@ -3,6 +3,7 @@
+ //! [`CoreEvent`]s.
+ 
+ mod actions;
++mod bimi;
+ mod compose;
+ mod device;
+ mod error;
+@@ -21,7 +22,9 @@ use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
  use std::time::Duration;
  
++pub use bimi::VerifiedBrand;
  pub use error::CoreError;
 +pub use imap::idle::{GmailIdle, GmailIdleEvent, GmailIdleListener};
  pub use types::*;
  
  use error::Result;
-@@ -49,6 +50,8 @@ pub fn html_to_plain_text(html: String) -> String {
+@@ -49,6 +52,8 @@ pub fn html_to_plain_text(html: String) -> String {
  #[uniffi::export(with_foreign)]
  pub trait CredentialStore: Send + Sync {
  	fn load(&self, account_id: String) -> Option<String>;
@@ -1860,7 +3838,7 @@ index 5ad1678..c04441a 100644
  	fn save(&self, account_id: String, secret: String) -> bool;
  	fn delete(&self, account_id: String);
  }
-@@ -58,17 +61,92 @@ pub trait CoreListener: Send + Sync {
+@@ -58,17 +63,96 @@ pub trait CoreListener: Send + Sync {
  	fn on_event(&self, event: CoreEvent);
  }
  
@@ -1891,6 +3869,8 @@ index 5ad1678..c04441a 100644
  	data_dir: PathBuf,
  	store: Store,
  	http: reqwest::Client,
++	brand_resolver: bimi::Resolver,
++	recent_signed_mail: Mutex<bimi::RecentMail>,
  	credentials: Arc<dyn CredentialStore>,
  	listener: Mutex<Option<Arc<dyn CoreListener>>>,
 +	authorizations: Mutex<HashMap<String, AccountAuthorization>>,
@@ -1929,6 +3909,7 @@ index 5ad1678..c04441a 100644
 +			}
 +		}
 +		auth.locked = true;
++		if let Ok(mut cache) = self.recent_signed_mail.lock() { cache.forget(account_id); }
 +		drop(states);
 +		self.emit(CoreEvent::AuthenticationRequired { account_id: account_id.into() });
 +	}
@@ -1946,6 +3927,7 @@ index 5ad1678..c04441a 100644
 +		let auth = states.entry(account_id.into()).or_default();
 +		auth.generation += 1;
 +		auth.locked = false;
++		if let Ok(mut cache) = self.recent_signed_mail.lock() { cache.forget(account_id); }
 +		auth.keychain_unavailable = false;
 +		Ok(())
 +	}
@@ -1953,7 +3935,7 @@ index 5ad1678..c04441a 100644
  	fn emit(&self, event: CoreEvent) {
  		let listener = self.listener.lock().unwrap_or_else(|e| e.into_inner()).clone();
  		if let Some(listener) = listener {
-@@ -81,10 +159,15 @@ impl Inner {
+@@ -81,10 +165,15 @@ impl Inner {
  	}
  
  	fn context(&self, account_id: &str) -> Result<sync::Context<'_>> {
@@ -1970,7 +3952,7 @@ index 5ad1678..c04441a 100644
  			.ok_or_else(|| CoreError::Auth { message: "Sign in again to continue.".into() })?;
  		Ok(sync::Context {
  			account_id: account_id.to_string(),
-@@ -103,10 +186,11 @@ impl Inner {
+@@ -103,10 +192,11 @@ impl Inner {
  	/// refreshed here when it is about to expire, so every connection starts
  	/// with a valid one.
  	async fn imap_context(&self, account_id: &str) -> Result<imap::sync::ImapContext<'_>> {
@@ -1983,7 +3965,26 @@ index 5ad1678..c04441a 100644
  			.ok_or_else(|| CoreError::Auth { message: "Sign in again to continue.".into() })?;
  		let auth = if self.store.auth_kind(account_id)? == "oauth" {
  			imap::Auth::Bearer(self.fresh_access_token(account_id, &secret).await?)
-@@ -140,13 +224,36 @@ impl Inner {
+@@ -116,6 +206,18 @@ impl Inner {
+ 		Ok(imap::sync::ImapContext { account_id: account_id.to_string(), store: &self.store, email, config, auth })
+ 	}
+ 
++	fn remember_signed_mail(&self, ctx: &imap::sync::ImapContext<'_>, generation: u64, id: &str, raw: Vec<u8>) {
++		if raw.len() > bimi::MAX_MESSAGE || !imap::is_gmail_host(&ctx.config.incoming.host) { return; }
++		let _ = self.with_authorization(&ctx.account_id, |current| {
++			if current != generation { return Ok(()); }
++			let Ok(mut cache) = self.recent_signed_mail.lock() else { return Ok(()); };
++			if self.store.message_size(&ctx.account_id, id)?.is_some() {
++				cache.remember(&ctx.account_id, id, raw);
++			}
++			Ok(())
++		});
++	}
++
+ 	async fn fresh_access_token(&self, account_id: &str, raw: &str) -> Result<String> {
+ 		let secret = oauth::OAuthSecret::parse(raw)?;
+ 		if secret.is_fresh(chrono::Utc::now().timestamp()) {
+@@ -140,13 +242,36 @@ impl Inner {
  		let mut session = imap::connect(&config, &auth).await?;
  		let _ = session.logout().await;
  		smtp::verify(&config, &auth).await?;
@@ -2026,7 +4027,7 @@ index 5ad1678..c04441a 100644
  		Ok(Account { id, email: email.to_string(), display_name: email.to_string(), server_url: server })
  	}
  
-@@ -156,9 +263,10 @@ impl Inner {
+@@ -156,9 +281,10 @@ impl Inner {
  		let ctx = self.imap_context(account_id).await?;
  		self.emit(CoreEvent::SyncStarted { account_id: account_id.to_string() });
  		let result = async {
@@ -2040,7 +4041,7 @@ index 5ad1678..c04441a 100644
  			let mut session = ctx.connect().await?;
  			let mailboxes = imap::sync::sync_mailboxes(&ctx, &mut session).await?;
  			self.emit(CoreEvent::MailboxesChanged { account_id: account_id.to_string() });
-@@ -187,7 +295,8 @@ impl Inner {
+@@ -187,7 +313,8 @@ impl Inner {
  		// An account that was never fully synced (added but not yet opened) has
  		// no inbox to look at; do the full sync once so it is not skipped forever.
  		let has_inbox = self.store.mailboxes(account_id)?.iter().any(|m| m.role.as_deref() == Some("inbox"));
@@ -2050,7 +4051,7 @@ index 5ad1678..c04441a 100644
  			return self.sync_imap(account_id).await;
  		}
  		let lock = self.lock_for(account_id);
-@@ -203,18 +312,29 @@ impl Inner {
+@@ -203,18 +330,29 @@ impl Inner {
  	}
  
  	async fn sync(&self, account_id: &str) -> Result<()> {
@@ -2083,7 +4084,7 @@ index 5ad1678..c04441a 100644
  			let mailboxes = sync::sync_mailboxes(&ctx, account_id).await?;
  			self.emit(CoreEvent::MailboxesChanged { account_id: account_id.to_string() });
  			// Deltas when the server keeps a change log; otherwise (or when the
-@@ -246,6 +366,59 @@ impl Inner {
+@@ -246,6 +384,59 @@ impl Inner {
  	}
  
  	/// Verifies `secret` against the first session URL that answers and stores the account.
@@ -2143,7 +4144,7 @@ index 5ad1678..c04441a 100644
  	async fn add_account(&self, email: &str, secret: &str, candidates: Vec<String>, auth_kind: &str) -> Result<Account> {
  		let credentials = Credentials { username: email.to_string(), secret: secret.to_string() };
  		let mut last_error = None;
-@@ -269,21 +442,36 @@ impl Inner {
+@@ -269,21 +460,36 @@ impl Inner {
  			});
  		};
  		let server = url::Url::parse(&candidate).map(|u| u.origin().ascii_serialization()).unwrap_or(candidate);
@@ -2187,7 +4188,7 @@ index 5ad1678..c04441a 100644
  			id: &id,
  			email,
  			display_name: &display_name,
-@@ -293,29 +481,40 @@ impl Inner {
+@@ -293,29 +499,40 @@ impl Inner {
  			download_url: &session.download_url,
  			upload_url: &session.upload_url,
  			jmap_account_id: &session.account_id,
@@ -2239,7 +4240,7 @@ index 5ad1678..c04441a 100644
  		}
  		if report.outbox_changed {
  			self.emit(CoreEvent::OutboxChanged { account_id: account_id.to_string() });
-@@ -327,6 +526,8 @@ impl Inner {
+@@ -327,6 +544,8 @@ impl Inner {
  pub struct MailCore {
  	inner: Arc<Inner>,
  	runtime: tokio::runtime::Runtime,
@@ -2248,7 +4249,7 @@ index 5ad1678..c04441a 100644
  }
  
  impl MailCore {
-@@ -341,15 +542,33 @@ impl MailCore {
+@@ -341,15 +560,33 @@ impl MailCore {
  		self.runtime.spawn(future).await.map_err(|e| CoreError::server(format!("Task failed: {e}")))?
  	}
  
@@ -2286,7 +4287,7 @@ index 5ad1678..c04441a 100644
  			}
  		});
  	}
-@@ -363,10 +582,24 @@ impl MailCore {
+@@ -363,10 +600,24 @@ impl MailCore {
  		let dir = PathBuf::from(data_dir);
  		std::fs::create_dir_all(&dir).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  		let store = Store::open(&dir.join("mailflare.sqlite"))?;
@@ -2311,7 +4312,7 @@ index 5ad1678..c04441a 100644
  			.https_only(false) // enforced per URL by jmap::require_secure (loopback may be http)
  			.build()
  			.map_err(|e| CoreError::Network { message: e.to_string() })?;
-@@ -376,17 +609,23 @@ impl MailCore {
+@@ -376,17 +627,25 @@ impl MailCore {
  			.enable_all()
  			.build()
  			.map_err(|e| CoreError::Storage { message: e.to_string() })?;
@@ -2322,6 +4323,8 @@ index 5ad1678..c04441a 100644
  				data_dir: dir,
  				store,
  				http,
++				brand_resolver: bimi::Resolver::default(),
++				recent_signed_mail: Mutex::default(),
  				credentials,
  				listener: Mutex::new(None),
 +				authorizations: Mutex::new(authorizations),
@@ -2337,7 +4340,7 @@ index 5ad1678..c04441a 100644
  	}
  
  	pub fn set_listener(&self, listener: Option<Arc<dyn CoreListener>>) {
-@@ -397,6 +636,37 @@ impl MailCore {
+@@ -397,6 +656,37 @@ impl MailCore {
  		self.inner.store.accounts()
  	}
  
@@ -2375,7 +4378,7 @@ index 5ad1678..c04441a 100644
  	/// Discovers the JMAP session for `email` (or `server_url`), verifies the
  	/// app password and stores the account. Signing in again to the same
  	/// account replaces its secret.
-@@ -483,7 +753,7 @@ impl MailCore {
+@@ -483,7 +773,7 @@ impl MailCore {
  			for origin in device::origins(&email, server_url.as_deref())? {
  				match device::login(&inner.http, &origin, body.clone()).await {
  					Ok(Some(device::DeviceLogin::Key { key, session_url })) => {
@@ -2384,7 +4387,7 @@ index 5ad1678..c04441a 100644
  						return Ok(PasswordSignIn::SignedIn { account });
  					}
  					Ok(Some(device::DeviceLogin::Mfa { challenge_token })) => {
-@@ -519,7 +789,7 @@ impl MailCore {
+@@ -519,7 +809,7 @@ impl MailCore {
  		self.run(move |inner| async move {
  			let body = device::mfa_body(&challenge_token, code.trim(), &device_name);
  			match device::login(&inner.http, &server_url, body).await? {
@@ -2393,7 +4396,7 @@ index 5ad1678..c04441a 100644
  				Some(device::DeviceLogin::Mfa { .. }) => Err(CoreError::Auth { message: "The code was not accepted.".into() }),
  				None => Err(CoreError::Discovery { message: "The server stopped answering this sign-in. Start again.".into() }),
  			}
-@@ -527,35 +797,37 @@ impl MailCore {
+@@ -527,35 +817,38 @@ impl MailCore {
  		.await
  	}
  
@@ -2432,6 +4435,7 @@ index 5ad1678..c04441a 100644
 +			let device = inner.store.auth_kind(&account_id)? == "device";
 +			let pending = inner.store.pending_actions(&account_id)?;
 +			inner.store.delete_account(&account_id)?;
++			if let Ok(mut cache) = inner.recent_signed_mail.lock() { cache.forget(&account_id); }
 +			let _ = std::fs::remove_file(authorization_lock_file(&inner.data_dir, &account_id));
 +			for action in pending {
 +				let _ = std::fs::remove_dir_all(actions::outbox_dir(&inner.data_dir, &action.client_id));
@@ -2453,7 +4457,7 @@ index 5ad1678..c04441a 100644
  			// IMAP servers have no push to forward; those accounts announce new
  			// mail from sync instead (`CoreEvent::NewMail`).
  			if inner.is_imap(&account_id)? {
-@@ -579,7 +851,7 @@ impl MailCore {
+@@ -579,7 +872,7 @@ impl MailCore {
  	}
  
  	pub async fn unregister_push(&self, account_id: String) -> Result<()> {
@@ -2462,7 +4466,7 @@ index 5ad1678..c04441a 100644
  			if inner.is_imap(&account_id)? {
  				return Ok(());
  			}
-@@ -599,9 +871,30 @@ impl MailCore {
+@@ -599,9 +892,30 @@ impl MailCore {
  		Ok(folders::support(true, &config.incoming.host))
  	}
  
@@ -2494,7 +4498,7 @@ index 5ad1678..c04441a 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -618,7 +911,7 @@ impl MailCore {
+@@ -618,7 +932,7 @@ impl MailCore {
  
  	/// Renames a folder. IMAP ids carry the path, so mail in a renamed folder is read again from the server.
  	pub async fn rename_folder(&self, account_id: String, mailbox_id: String, name: String) -> Result<()> {
@@ -2503,7 +4507,7 @@ index 5ad1678..c04441a 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -635,7 +928,7 @@ impl MailCore {
+@@ -635,7 +949,7 @@ impl MailCore {
  
  	/// Deletes a folder. See `FolderSupport::delete_note` for what happens to its mail.
  	pub async fn delete_folder(&self, account_id: String, mailbox_id: String) -> Result<()> {
@@ -2512,7 +4516,7 @@ index 5ad1678..c04441a 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -651,50 +944,140 @@ impl MailCore {
+@@ -651,50 +965,140 @@ impl MailCore {
  	}
  
  	pub fn mailboxes(&self, account_id: String) -> Result<Vec<Mailbox>> {
@@ -2657,7 +4661,7 @@ index 5ad1678..c04441a 100644
  			let lock = inner.lock_for(&account_id);
  			let _guard = lock.lock().await;
  			let count = if inner.is_imap(&account_id)? {
-@@ -713,26 +1096,37 @@ impl MailCore {
+@@ -713,28 +1117,43 @@ impl MailCore {
  
  	/// The message with its body if the body is cached, without touching the network.
  	pub fn cached_message(&self, account_id: String, message_id: String) -> Result<Option<MessageDetail>> {
@@ -2695,9 +4699,16 @@ index 5ad1678..c04441a 100644
 -		self.run(move |inner| async move {
 +		self.run_for_account(account_id, move |inner, account_id| async move {
  			if inner.is_imap(&account_id)? {
- 				return imap::sync::load_message(&inner.imap_context(&account_id).await?, &message_id).await;
+-				return imap::sync::load_message(&inner.imap_context(&account_id).await?, &message_id).await;
++				let generation = inner.usable_generation(&account_id)?;
++				let ctx = inner.imap_context(&account_id).await?;
++				let (detail, raw) = imap::sync::load_message(&ctx, &message_id).await?;
++				inner.remember_signed_mail(&ctx, generation, &message_id, raw);
++				return Ok(detail);
  			}
-@@ -742,6 +1136,26 @@ impl MailCore {
+ 			let ctx = inner.context(&account_id)?;
+ 			sync::load_message(&ctx, &account_id, &message_id).await
+@@ -742,6 +1161,55 @@ impl MailCore {
  		.await
  	}
  
@@ -2710,7 +4721,12 @@ index 5ad1678..c04441a 100644
 +			}
 +			tokio::time::timeout(std::time::Duration::from_secs(6), async {
 +				if inner.is_imap(&account_id)? {
-+					return imap::sync::prefetch_message(&inner.imap_context(&account_id).await?, &message_id).await;
++					let generation = inner.usable_generation(&account_id)?;
++					let ctx = inner.imap_context(&account_id).await?;
++					return Ok(imap::sync::prefetch_message(&ctx, &message_id).await?.map(|(detail, raw)| {
++						inner.remember_signed_mail(&ctx, generation, &message_id, raw);
++						detail
++					}));
 +				}
 +				let ctx = inner.context(&account_id)?;
 +				sync::prefetch_message(&ctx, &account_id, &message_id).await
@@ -2721,10 +4737,34 @@ index 5ad1678..c04441a 100644
 +		.await
 +	}
 +
++	/// Validate one opened Gmail message and return only its verified brand image.
++	pub async fn gmail_message_brand(&self, account_id: String, message_id: String) -> Result<Option<VerifiedBrand>> {
++		self.run_for_account(account_id, move |inner, account_id| async move {
++			let generation = inner.usable_generation(&account_id)?;
++			if !inner.is_imap(&account_id)? { return Ok(None); }
++			let (_, config) = inner.store.mail_config(&account_id)?;
++			if !imap::is_gmail_host(&config.incoming.host) { return Ok(None); }
++			let Some(message) = inner.store.summary(&account_id, &message_id)? else { return Ok(None); };
++			let previous = inner.recent_signed_mail.lock().ok().and_then(|mut cache| cache.take(&account_id, &message_id));
++			tokio::time::timeout(Duration::from_secs(25), async {
++				let raw = match previous {
++					Some(raw) => raw,
++					None => {
++						let Ok(ctx) = inner.imap_context(&account_id).await else { return Ok(None); };
++						let Some(raw) = imap::sync::fetch_bimi_raw(&ctx, &message_id).await? else { return Ok(None); };
++						raw
++					}
++				};
++				let logo = inner.brand_resolver.logo(&raw, &message.from_email).await;
++				Ok(logo.filter(|_| inner.usable_generation(&account_id).ok() == Some(generation)))
++			}).await.unwrap_or(Ok(None))
++		}).await
++	}
++
  	pub fn set_seen(&self, account_id: String, message_ids: Vec<String>, seen: bool) -> Result<()> {
  		self.set_keyword(account_id, message_ids, "$seen", seen)
  	}
-@@ -750,6 +1164,11 @@ impl MailCore {
+@@ -750,6 +1218,11 @@ impl MailCore {
  		self.set_keyword(account_id, message_ids, "$flagged", flagged)
  	}
  
@@ -2736,7 +4776,7 @@ index 5ad1678..c04441a 100644
  	pub fn pending_action_count(&self, account_id: String) -> Result<u32> {
  		Ok(self.inner.store.pending_actions(&account_id)?.len() as u32)
  	}
-@@ -761,7 +1180,16 @@ impl MailCore {
+@@ -761,7 +1234,16 @@ impl MailCore {
  }
  
  impl MailCore {
@@ -2753,7 +4793,7 @@ index 5ad1678..c04441a 100644
  		let client_id = uuid::Uuid::new_v4().to_string();
  		let payload = serde_json::to_string(&actions::KeywordAction { ids: message_ids.clone(), keyword: keyword.into(), value })?;
  		let changed = self.inner.store.apply_keyword(&account_id, &message_ids, keyword, value, &client_id, &payload)?;
-@@ -776,6 +1204,7 @@ impl MailCore {
+@@ -776,6 +1258,7 @@ impl MailCore {
  	}
  
  	fn enqueue_outgoing(&self, account_id: String, mut message: OutgoingMessage, send: bool) -> Result<String> {
@@ -2761,7 +4801,7 @@ index 5ad1678..c04441a 100644
  		if send && message.to.is_empty() && message.cc.is_empty() && message.bcc.is_empty() {
  			return Err(CoreError::invalid("Add at least one recipient"));
  		}
-@@ -799,6 +1228,8 @@ impl MailCore {
+@@ -799,6 +1282,8 @@ impl MailCore {
  			send,
  			uploaded: vec![],
  			draft_id: None,
@@ -2770,7 +4810,7 @@ index 5ad1678..c04441a 100644
  			submit_attempted: false,
  		})?;
  		self.inner.store.enqueue(&account_id, &client_id, if send { "send" } else { "draft" }, &payload, &summary)?;
-@@ -808,6 +1239,7 @@ impl MailCore {
+@@ -808,6 +1293,7 @@ impl MailCore {
  	}
  
  	async fn detail_for(&self, account_id: String, message_id: String) -> Result<MessageDetail> {
@@ -2778,7 +4818,7 @@ index 5ad1678..c04441a 100644
  		if let Some(detail) = self.inner.store.detail(&account_id, &message_id)? {
  			let is_draft = self.inner.store.mailbox_role(&account_id, &detail.summary.mailbox_id)?.as_deref() == Some("drafts");
  			if detail.message_id.is_some() || is_draft {
-@@ -823,11 +1255,13 @@ impl MailCore {
+@@ -823,11 +1309,13 @@ impl MailCore {
  impl MailCore {
  	/// Known correspondents matching `prefix`, for the recipient fields.
  	pub fn suggest_contacts(&self, account_id: String, prefix: String, limit: u32) -> Result<Vec<EmailAddress>> {
@@ -2792,7 +4832,7 @@ index 5ad1678..c04441a 100644
  		self.inner.store.identities(&account_id)
  	}
  
-@@ -855,11 +1289,13 @@ impl MailCore {
+@@ -855,11 +1343,13 @@ impl MailCore {
  	}
  
  	pub fn outbox(&self, account_id: String) -> Result<Vec<OutboxItem>> {
@@ -2806,7 +4846,7 @@ index 5ad1678..c04441a 100644
  		self.inner.store.reset_action(&account_id, &client_id)?;
  		self.inner.emit(CoreEvent::OutboxChanged { account_id: account_id.clone() });
  		self.schedule_flush(account_id);
-@@ -869,7 +1305,8 @@ impl MailCore {
+@@ -869,7 +1359,8 @@ impl MailCore {
  	/// Drops an outbox item that has not been sent. A partially stored draft
  	/// on the server is left for the user to delete.
  	pub fn discard_outbox_item(&self, account_id: String, client_id: String) -> Result<()> {
@@ -2816,7 +4856,7 @@ index 5ad1678..c04441a 100644
  		let _ = std::fs::remove_dir_all(actions::outbox_dir(&self.inner.data_dir, &client_id));
  		self.inner.emit(CoreEvent::OutboxChanged { account_id });
  		Ok(())
-@@ -878,6 +1315,7 @@ impl MailCore {
+@@ -878,6 +1369,7 @@ impl MailCore {
  	/// Moves messages. A role target resolves per message to that role's
  	/// mailbox for the same address; messages already there are skipped.
  	pub fn move_messages(&self, account_id: String, message_ids: Vec<String>, target: MoveTarget) -> Result<u32> {
@@ -2824,7 +4864,7 @@ index 5ad1678..c04441a 100644
  		let mut moves = std::collections::BTreeMap::new();
  		for id in &message_ids {
  			let Some(summary) = self.inner.store.summary(&account_id, id)? else { continue };
-@@ -907,6 +1345,7 @@ impl MailCore {
+@@ -907,6 +1399,7 @@ impl MailCore {
  	/// Moves messages to Trash; messages already in Trash or Drafts are
  	/// deleted permanently. Returns how many were deleted permanently.
  	pub fn delete_messages(&self, account_id: String, message_ids: Vec<String>) -> Result<u32> {
@@ -2832,7 +4872,7 @@ index 5ad1678..c04441a 100644
  		let mut permanent = Vec::new();
  		let mut to_trash = Vec::new();
  		for id in message_ids {
-@@ -936,7 +1375,7 @@ impl MailCore {
+@@ -936,7 +1429,7 @@ impl MailCore {
  	/// Searches the server (mail outside the synced windows). Results are
  	/// cached, so local search finds them afterwards.
  	pub async fn search_server(&self, account_id: String, query: String, limit: u32) -> Result<Vec<MessageSummary>> {
@@ -2841,7 +4881,7 @@ index 5ad1678..c04441a 100644
  			if query.trim().is_empty() {
  				return Ok(vec![]);
  			}
-@@ -952,22 +1391,28 @@ impl MailCore {
+@@ -952,22 +1445,28 @@ impl MailCore {
  	/// Downloads an attachment into the core's cache and returns the file
  	/// path. A cached file is returned without the network.
  	pub async fn download_attachment(&self, account_id: String, attachment: Attachment) -> Result<String> {
@@ -2882,7 +4922,7 @@ index 5ad1678..c04441a 100644
  				let ctx = inner.imap_context(&account_id).await?;
  				match raw_of {
  					Some(id) => imap::sync::fetch_raw(&ctx, id).await?,
-@@ -976,10 +1421,17 @@ impl MailCore {
+@@ -976,10 +1475,17 @@ impl MailCore {
  			} else {
  				let ctx = inner.context(&account_id)?;
  				let blob_id = raw_of.map(|id| format!("msg~{id}")).unwrap_or_else(|| attachment.blob_id.clone());
@@ -2902,7 +4942,7 @@ index 5ad1678..c04441a 100644
  			std::fs::write(&partial, bytes).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  			std::fs::rename(&partial, &path).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  			Ok(path.to_string_lossy().into_owned())
-@@ -987,3 +1439,404 @@ impl MailCore {
+@@ -987,3 +1493,404 @@ impl MailCore {
  		.await
  	}
  }

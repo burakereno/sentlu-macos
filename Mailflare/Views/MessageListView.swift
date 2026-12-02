@@ -286,7 +286,8 @@ struct MessageListView: View {
 			}
 			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menu?.id == message.id,
 					   showsDivider: showsDivider, height: height,
-					   brandLookup: isVisible && showAvatars ? store.messageBrandLookup(for: message, role: role) : nil)
+					   brandLookup: isVisible && showAvatars ? store.messageBrandLookup(for: message, role: role) : nil,
+					   gmailBrandImage: isVisible && showAvatars ? store.cachedGmailBrand(for: message, role: role) : nil)
 				.background(AppTheme.mailBackground)
 				.onTapGesture {
 					listFocused = true
@@ -511,6 +512,7 @@ struct MessageRow: View {
 	/// From `RowMetrics`: shorter than `MessageListView.rowHeight` when the preview is short or absent.
 	var height: CGFloat = MessageListView.rowHeight
 	var brandLookup: MessageBrandCache.Lookup?
+	var gmailBrandImage: NSImage?
 
 	@State private var isHovering = false
 
@@ -586,7 +588,7 @@ struct MessageRow: View {
 		)
 		.overlay(alignment: .topLeading) {
 			if showAvatars {
-				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize, usesProjectLogo: !isDraft, brandLookup: brandLookup)
+				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize, usesProjectLogo: !isDraft, brandLookup: brandLookup, gmailBrandImage: gmailBrandImage)
 					.padding(.leading, MessageRow.avatarInset).padding(.top, MessageRow.avatarTop)
 			}
 		}
@@ -612,6 +614,7 @@ struct SenderAvatar: View {
 	var size: CGFloat = 32
 	var usesProjectLogo = false
 	var brandLookup: MessageBrandCache.Lookup?
+	var gmailBrandImage: NSImage?
 	@State private var brand: (lookup: MessageBrandCache.Lookup, image: NSImage)?
 
 	private var identity: String {
@@ -626,9 +629,10 @@ struct SenderAvatar: View {
 
 	var body: some View {
 		let projectImage = usesProjectLogo ? messageAvatars.senderKey(for: email).flatMap { store.avatars.images[$0] } : nil
+		let workspaceBrand = brand.flatMap { $0.lookup == brandLookup ? $0.image : nil }
 		Group {
-			if let brandLookup, let brand, brand.lookup == brandLookup {
-				Image(nsImage: brand.image).resizable().scaledToFit()
+			if let verifiedImage = workspaceBrand ?? gmailBrandImage {
+				Image(nsImage: verifiedImage).resizable().scaledToFit()
 					.frame(width: size, height: size)
 					.background(.white)
 			} else if let image = projectImage ?? store.avatars.images[AvatarCache.contactKey(email)] {

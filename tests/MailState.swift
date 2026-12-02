@@ -30,7 +30,41 @@ private final class TestCredentials: CredentialStore, @unchecked Sendable {
 
 @main
 enum MailStateTests {
+	@MainActor private static func checkGmailSenderBrands() async {
+		let cache = GmailSenderBrands()
+		let first = GmailSenderBrands.Key(account: "gmail-one", message: "same-uid")
+		let second = GmailSenderBrands.Key(account: "gmail-two", message: "same-uid")
+		let other = GmailSenderBrands.Key(account: "gmail-one", message: "other-uid")
+		let svg = Data("""
+			<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" baseProfile="tiny-ps">
+				<title>Test brand</title><rect width="16" height="16" fill="orange"/>
+			</svg>
+			""".utf8)
+		let expiry = UInt64(Date().timeIntervalSince1970) + 60
+		var calls = 0
+		precondition(cache.image(for: first) == nil && calls == 0)
+		await cache.verify(first, isCurrent: { false }) { preconditionFailure("A superseded selection fetched a logo") }
+		await cache.verify(first) {
+			calls += 1
+			return VerifiedBrand(svg: svg, expiresAt: expiry)
+		}
+		precondition(cache.image(for: first)?.size == NSSize(width: 16, height: 16))
+		precondition(cache.image(for: second) == nil && cache.image(for: other) == nil)
+		await cache.verify(first) { preconditionFailure("Positive cache fetched again") }
+		await cache.verify(second) {
+			calls += 1
+			return VerifiedBrand(svg: svg, expiresAt: expiry - 120)
+		}
+		await cache.verify(second) { preconditionFailure("Negative cache fetched again") }
+		precondition(cache.image(for: second) == nil && calls == 2)
+		cache.forget(account: first.account)
+		precondition(cache.image(for: first) == nil)
+		await cache.verify(second) { preconditionFailure("Another account's cache was cleared") }
+	}
+
 	@MainActor static func main() async throws {
+		await checkGmailSenderBrands()
+
 		var requests = [(Int, Int)]()
 		let result = MailPaging.scan(stored: 2413, retain: 2, read: { offset, size in
 			requests.append((Int(offset), Int(size)))

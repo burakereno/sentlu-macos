@@ -134,6 +134,7 @@ final class MailStore {
 	/// The rewrite prompts offered in the reply box: built in, and the user's own.
 	let aiPrompts = AIPromptLibrary()
 	@ObservationIgnored private let messageBrands = MessageBrandCache()
+	@ObservationIgnored private let gmailSenderBrands = GmailSenderBrands()
 	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-avatars", isDirectory: true))
 
 	var sidebar: SidebarItem = .allInboxes
@@ -563,6 +564,7 @@ final class MailStore {
 
 	private func finishSignIn(_ signedIn: Account) {
 		messageBrands.forget(account: signedIn.id)
+		gmailSenderBrands.forget(account: signedIn.id)
 		unavailableKeychains.remove(signedIn.id)
 		let wasLocked = lockedAccounts.remove(signedIn.id) != nil
 		pollBackoff.removeValue(forKey: signedIn.id)
@@ -859,6 +861,7 @@ final class MailStore {
 		quickReplies.forget(account: target.id)
 		avatars.forget(account: target.id)
 		messageBrands.forget(account: target.id)
+		gmailSenderBrands.forget(account: target.id)
 		do { try draftShelf?.forget(target.id) } catch { cleanupNotice = "Could not remove the saved drafts for \(target.email): \(error.localizedDescription)" }
 		outboxes[target.id] = nil
 		heldDrafts.removeAll { $0.accountID == target.id || $0.senderAccountID == target.id }
@@ -917,6 +920,32 @@ final class MailStore {
 			guard !lockedAccounts.contains(lookup.accountID), !removingAccounts.contains(lookup.accountID),
 				  accountList.contains(where: { $0.id == lookup.accountID }) else { return nil }
 			return credentials.load(accountId: lookup.accountID)
+		}
+	}
+
+	func gmailBrandKey(for message: MessageSummary, role: String?) -> GmailSenderBrands.Key? {
+		guard !message.fromEmail.isEmpty, role != "drafts", role != "sent", role != "junk", role != "trash" else { return nil }
+		let source = owner(of: message.id)
+		guard !lockedAccounts.contains(source.account), !removingAccounts.contains(source.account),
+			  let account = accountList.first(where: { $0.id == source.account }),
+			  MailRealtime.Account(id: account.id, email: account.email, serverURL: account.serverUrl)?.transport == .gmail else { return nil }
+		return GmailSenderBrands.Key(account: account.id, message: source.message)
+	}
+
+	func cachedGmailBrand(for message: MessageSummary, role: String?) -> NSImage? {
+		guard let key = gmailBrandKey(for: message, role: role) else { return nil }
+		return gmailSenderBrands.image(for: key)
+	}
+
+	func verifyOpenedGmailBrand(_ key: GmailSenderBrands.Key) async {
+		guard let core else { return }
+		// Avoid starting an IMAP fetch for messages passed over with the arrow keys.
+		do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+		await gmailSenderBrands.verify(key, isCurrent: {
+			guard let message = selectedMessage else { return false }
+			return gmailBrandKey(for: message, role: role(of: message)) == key
+		}) {
+			return try? await core.gmailMessageBrand(accountId: key.account, messageId: key.message)
 		}
 	}
 
@@ -1182,6 +1211,7 @@ final class MailStore {
 			  !removingAccounts.contains(id), core?.accountRequiresSignIn(accountId: id) == true,
 			  lockedAccounts.insert(id).inserted else { return }
 		messageBrands.forget(account: id)
+		gmailSenderBrands.forget(account: id)
 		liveTimers.removeValue(forKey: id)?.cancel()
 		trailingLiveSync.remove(id)
 		outboxes[id] = nil
