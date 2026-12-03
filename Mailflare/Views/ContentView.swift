@@ -101,8 +101,7 @@ private struct MailPanes: View {
 	/// Dark Glass: the columns stay light inside the dark window.
 	private var columnScheme: ColorScheme? { (AppAppearance(rawValue: appearance) ?? .system).lightColumns ? .light : nil }
 
-	var body: some View {
-		@Bindable var store = store
+	private var columns: some View {
 		let inset = WindowChromeMetrics.cardInset
 		let total = windowWidth
 		let expanded = store.chatFillsWindow && layout.chatDocked
@@ -114,7 +113,7 @@ private struct MailPanes: View {
 		let mailWidth = max(0, total - (store.chatVisible && layout.chatDocked ? AIChatPanel.width + inset : 0))
 		// Expanded, the assistant takes the whole window, less the same inset on its left as on its right.
 		let chatWidth = expanded ? max(AIChatPanel.width, total - inset * 2 - (keptSidebar ? sideW : 0)) : AIChatPanel.width
-		HStack(spacing: 0) {
+		return HStack(spacing: 0) {
 			HStack(spacing: 0) {
 				if sideDocked {
 					SidebarView()
@@ -151,6 +150,10 @@ private struct MailPanes: View {
 		}
 		.padding(.top, WindowChromeMetrics.titlebarHeight)
 		.frame(maxWidth: .infinity, maxHeight: .infinity)
+	}
+
+	private var windowChrome: some View {
+		columns
 		.background { ZStack { WindowVibrancy(); AppTheme.chrome } }
 		.overlay(alignment: .topLeading) { sidebarDrawer }
 		.overlay(alignment: .topTrailing) { floatingChat }
@@ -173,6 +176,10 @@ private struct MailPanes: View {
 		.animation(.easeInOut(duration: 0.28), value: store.chatExpanded)
 		.animation(.easeInOut(duration: 0.2), value: isSidebarVisible)
 
+	}
+
+	private var navigation: some View {
+		windowChrome
 		.onChange(of: undoManager, initial: true) { _, manager in store.mailUndoManager = manager }
 		.onChange(of: store.chatFillsWindow) { _, fills in
 			// Expanding pushes every column aside, the sidebar too; the toggle can bring it back.
@@ -210,21 +217,33 @@ private struct MailPanes: View {
 			}
 		}
 		.toolbarBackground(.hidden, for: .windowToolbar)
+	}
+
+	private var sheets: some View {
+		@Bindable var store = store
+		return navigation
 		.overlay { if let session = store.imageEditor { ImageEditorView(session: session) { store.imageEditor = nil }.id(session.id).transition(.opacity) } }
 		.sheet(isPresented: $store.showAddAccount, onDismiss: { store.reauthenticationAccount = nil }) {
 			SignInView(isPopup: true).id(store.reauthenticationAccount?.id)
 		}
 		.sheet(item: $store.original) { message in OriginalMessageView(message: message) }
-	.sheet(item: $store.inboxViewEditor) { view in
-		InboxViewEditor(view: view, isNew: !store.inboxViews.contains { $0.id == view.id })
-	}
+		.sheet(item: $store.inboxViewEditor) { view in
+			InboxViewEditor(view: view, isNew: !store.inboxViews.contains { $0.id == view.id })
+		}
 		.sheet(item: $store.folderRequest) { request in FolderEditor(request: request) }
 		.sheet(item: $store.customTabEditor) { tab in
 			CustomTabEditor(tab: tab, isNew: !store.customTabs.contains { $0.id == tab.id })
 		}
-		.alert(store.cleanupConfirmation.map { "\($0.action.label)?" } ?? "",
-			   isPresented: Binding(get: { store.cleanupConfirmation != nil }, set: { if !$0 { store.cleanupConfirmation = nil } }),
-			   presenting: store.cleanupConfirmation) { confirmation in
+	}
+
+	private var cleanupDialog: some View {
+		let pending = store.cleanupConfirmation
+		let title: String = pending.map { $0.action.label + "?" } ?? ""
+		let isPresented = Binding<Bool>(
+			get: { store.cleanupConfirmation != nil },
+			set: { if !$0 { store.cleanupConfirmation = nil } }
+		)
+		return sheets.alert(Text(verbatim: title), isPresented: isPresented, presenting: pending) { confirmation in
 			Button("Cancel", role: .cancel) {}
 			Button(confirmation.confirmationLabel, role: .destructive) {
 				store.confirmFolderCleanup(confirmation)
@@ -232,6 +251,10 @@ private struct MailPanes: View {
 		} message: { confirmation in
 			Text("\(confirmation.folderNames)\n\n\(confirmation.explanation)")
 		}
+	}
+
+	var body: some View {
+		cleanupDialog
 		.onChange(of: store.sidebar) { _, _ in store.sidebarChanged() }
 		.onChange(of: store.unreadOnly) { _, _ in store.reload() }
 		.onChange(of: store.searchText) { _, text in
