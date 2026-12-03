@@ -9,8 +9,6 @@ struct CustomTabEditor: View {
 	@State private var tab: CustomTab
 	@FocusState private var nameFocused: Bool
 	private let isNew: Bool
-	/// The footer's height, which a dropdown must not open under.
-	private static let footerRoom: CGFloat = 70
 
 	init(tab: CustomTab, isNew: Bool) {
 		_tab = State(initialValue: tab)
@@ -41,7 +39,6 @@ struct CustomTabEditor: View {
 					.buttonStyle(.pill)
 					preview
 				}
-				.raisedWhileDropdownOpen()
 			}
 		} footer: {
 			HStack(spacing: 8) {
@@ -125,23 +122,28 @@ struct CustomTabEditor: View {
 				.buttonStyle(.pill)
 			}
 		}
-		.raisedWhileDropdownOpen()
 	}
 
 	/// "and" / "or" between two lines. Every connector of a list is the same choice.
 	private func connector(_ matchAll: Binding<Bool>) -> some View {
 		HStack {
-			DropdownPicker(options: [("and", true), ("or", false)], selection: matchAll, width: 100, style: .compact, reservedBelow: Self.footerRoom)
+			Picker("Match", selection: matchAll) {
+				Text("and").tag(true)
+				Text("or").tag(false)
+			}
+			.pickerStyle(.menu).labelsHidden()
 			Spacer(minLength: 0)
 		}
-		.raisedWhileDropdownOpen()
 	}
 
 	/// One rule on one line: a field cut into the kind, the value and a remove button by dividers.
 	private func ruleLine(_ rule: Binding<CustomTab.Rule>, remove: @escaping () -> Void) -> some View {
 		let kind = rule.wrappedValue.kind
 		return HStack(spacing: 0) {
-			DropdownPicker(options: CustomTab.Rule.Kind.allCases.map { ($0.title, $0) }, selection: rule.kind, style: .bare, reservedBelow: Self.footerRoom)
+			Picker("Rule", selection: rule.kind) {
+				ForEach(CustomTab.Rule.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
+			}
+			.pickerStyle(.menu).labelsHidden()
 				.frame(width: 190)
 			divider
 			Group {
@@ -150,7 +152,10 @@ struct CustomTabEditor: View {
 						.textFieldStyle(.plain).font(Typography.body)
 						.padding(.horizontal, 12).padding(.vertical, 10)
 				} else if kind == .received {
-					DropdownPicker(options: CustomTab.Rule.dayChoices.map { ($0.label, $0.days) }, selection: rule.days, style: .bare, reservedBelow: Self.footerRoom)
+					Picker("Received", selection: rule.days) {
+						ForEach(CustomTab.Rule.dayChoices, id: \.days) { Text($0.label).tag($0.days) }
+					}
+					.pickerStyle(.menu).labelsHidden()
 				} else {
 					Text(kind.hint ?? "").font(Typography.body).foregroundStyle(.tertiary)
 						.padding(.horizontal, 12).padding(.vertical, 10)
@@ -165,7 +170,6 @@ struct CustomTabEditor: View {
 		}
 		.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.composerStroke, lineWidth: 1))
-		.raisedWhileDropdownOpen()
 	}
 
 	private var divider: some View {

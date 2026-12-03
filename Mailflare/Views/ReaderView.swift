@@ -21,6 +21,7 @@ struct ReaderView: View {
 
 private struct MessageDetail: View {
 	@Environment(MailStore.self) private var store
+	@Environment(\.scenePhase) private var scenePhase
 	let message: MessageSummary
 	let source: String
 	@Environment(\.colorScheme) private var colorScheme
@@ -33,8 +34,7 @@ private struct MessageDetail: View {
 	/// The Settings default; changing it re-derives `adapts` for the open message.
 	@AppStorage(MessageAppearance.adaptKey) private var adaptByDefault = MessageAppearance.defaultAdaptation
 
-	/// The message body's height once laid out; the web view is sized to it so the header, the body
-	/// and the attachments scroll together as one page.
+	/// The web view reports its height so the message body and sent replies can scroll together.
 	@State private var webHeight: CGFloat = 0
 	/// Remote content the user allowed for this message alone, where the settings would block it.
 	@State private var loadRemoteOnce = false
@@ -49,19 +49,9 @@ private struct MessageDetail: View {
 		self.source = source
 	}
 
-	/// The dark-only toggle shows when the body has no dark styles of its own to defer to.
-	private func needsAdapting(_ html: String) -> Bool {
-		colorScheme == .dark && !MessageAppearance.supportsDark(html)
-	}
-
-	private func mode(for html: String) -> MessageWebView.Mode {
-		guard needsAdapting(html) else { return .asIs }
-		return adapts ? .adapted : .original
-	}
-
-	private var gmailBrandKey: GmailSenderBrands.Key? {
+	private var imapBrandKey: IMAPSenderBrands.Key? {
 		guard store.detail?.summary.id == message.id else { return nil }
-		return store.gmailBrandKey(for: message, role: store.role(of: message))
+		return store.imapBrandKey(for: message, role: store.role(of: message))
 	}
 
 	private var isJunk: Bool { store.role(of: message) == "junk" }
@@ -70,14 +60,25 @@ private struct MessageDetail: View {
 	private var allowsRemote: Bool { (loadRemoteContent && !isJunk) || loadRemoteOnce }
 
 	var body: some View {
-		// The message scrolls under the reply bar. Drafts open in the composer instead.
-		content
-			.safeAreaInset(edge: .bottom, spacing: 0) {
-				if store.role(of: message) != "drafts" {
-					QuickReplyBox(message: message, source: source, attachments: $replyAttachments, error: $dropError)
-						.background(AppTheme.mailBackground)
-				}
+		let html = colorScheme == .dark ? store.detail?.html : nil
+		let brands = store.imapSenderBrands
+		let displayedKey = scenePhase == .active ? imapBrandKey : nil
+		let lookupKey = brands.online ? displayedKey : nil
+		let deadline = displayedKey.flatMap { brands.nextDisplayDeadline(for: [$0]) }
+		return VStack(spacing: 0) {
+			header
+				.padding(.horizontal, 20)
+				.frame(height: PaneHeader.height)
+			Rectangle().fill(AppTheme.cardStroke).frame(height: 1)
+			content
+			if let attachments = store.detail?.attachments, !attachments.isEmpty {
+				Divider().overlay(AppTheme.cardStroke)
+				ReceivedAttachmentsView(attachments: attachments, source: source)
 			}
+			if store.role(of: message) != "drafts" {
+				QuickReplyBox(message: message, source: source, attachments: $replyAttachments, error: $dropError)
+			}
+		}
 		.background(AppTheme.mailBackground)
 		.overlay { if isDropTarget && store.role(of: message) != "drafts" { Rectangle().stroke(Color.accentColor, lineWidth: 2).allowsHitTesting(false) } }
 		.attachmentDrop(enabled: store.role(of: message) != "drafts", isTargeted: $isDropTarget) { urls in
@@ -85,58 +86,49 @@ private struct MessageDetail: View {
 			replyAttachments += result.attachments
 			dropError = result.error
 		}
+		.task(id: html) { await store.readerPalette.prepare(html) }
 		.task { store.loadSavedSummary(for: message.id) }
-		.task(id: gmailBrandKey, priority: .utility) {
-			if let gmailBrandKey { await store.verifyOpenedGmailBrand(gmailBrandKey) }
+		.task(id: lookupKey, priority: .utility) {
+			if let lookupKey { await store.verifyOpenedIMAPBrand(lookupKey) }
 		}
+		.task(id: deadline, priority: .utility) { if let deadline { await brands.maintainDisplay(deadline) } }
 		.onChange(of: adaptByDefault) { _, _ in store.refreshAdaptColors() }
 	}
 
 	private var content: some View {
 		ScrollViewReader { scroller in
-		ScrollView {
-			VStack(alignment: .leading, spacing: 0) {
-				VStack(alignment: .leading, spacing: 12) {
-					header
-					if let summary { summaryCard(summary) }
-					if let error = store.summaryError { Text(error).font(Typography.meta).foregroundStyle(.orange) }
-				}
-				.padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
-
-				if store.detail == nil { bodySkeleton }
-				if let body = store.detail {
-					if body.hasRemoteContent && !allowsRemote {
-						remoteContentNotice
-					}
-					MessageWebView(html: body.html, mode: mode(for: body.html), allowsRemote: allowsRemote, contentHeight: $webHeight)
-						.frame(height: max(webHeight, 40))
-					if !body.attachments.isEmpty {
-						Divider().overlay(AppTheme.cardStroke)
-						ScrollView(.horizontal) {
-							HStack(spacing: 8) {
-								ForEach(body.attachments) { attachment in
-									ReceivedAttachmentView(attachment: attachment, source: source)
-								}
-							}
-							.padding(12)
+			ScrollView {
+				VStack(alignment: .leading, spacing: 0) {
+					if summary != nil || store.summaryError != nil {
+						VStack(alignment: .leading, spacing: 12) {
+							if let summary { summaryCard(summary) }
+							if let error = store.summaryError { Text(error).font(Typography.meta).foregroundStyle(.orange) }
 						}
+						.padding(.horizontal, 20).padding(.vertical, 8)
 					}
-				}
-				// Replies sent from the reply box slide in at the end, like the rest of the conversation.
-				ForEach(store.sentReplies[store.quickReplyKey(source)] ?? []) { reply in
-					SentReplyView(reply: reply) {
-						// Its text is measured after it appears, so follow the growth to the bottom.
-						withAnimation(.snappy(duration: 0.3)) { scroller.scrollTo("end", anchor: .bottom) }
+					if let body = store.detail {
+						if body.hasRemoteContent && !allowsRemote { remoteContentNotice }
+						if let choice = colorScheme == .dark ? store.readerPalette.choice(for: body.html) : false {
+							MessageWebView(html: body.html, mode: .reading(choice, in: colorScheme, adapt: adapts), allowsRemote: allowsRemote, contentHeight: $webHeight)
+								.frame(height: max(webHeight, 40))
+						} else { bodySkeleton }
+					} else {
+						bodySkeleton
 					}
-					.transition(.move(edge: .bottom).combined(with: .opacity))
+					ForEach(store.sentReplies[store.quickReplyKey(source)] ?? []) { reply in
+						SentReplyView(reply: reply) {
+							// Follow the reply to the bottom when WebKit measures its text.
+							withAnimation(.snappy(duration: 0.3)) { scroller.scrollTo("end", anchor: .bottom) }
+						}
+						.transition(.move(edge: .bottom).combined(with: .opacity))
+					}
+					Color.clear.frame(height: 1).id("end")
 				}
-				Color.clear.frame(height: 1).id("end")
+				.frame(maxWidth: .infinity, alignment: .leading)
 			}
-			.frame(maxWidth: .infinity, alignment: .leading)
-		}
-		.onChange(of: store.sentReplies[store.quickReplyKey(source)]?.count ?? 0) { _, _ in
-			DispatchQueue.main.async { withAnimation(.snappy(duration: 0.35)) { scroller.scrollTo("end", anchor: .bottom) } }
-		}
+			.onChange(of: store.sentReplies[store.quickReplyKey(source)]?.count ?? 0) { _, _ in
+				DispatchQueue.main.async { withAnimation(.snappy(duration: 0.35)) { scroller.scrollTo("end", anchor: .bottom) } }
+			}
 		}
 	}
 
@@ -182,12 +174,16 @@ private struct MessageDetail: View {
 	private var header: some View {
 		let to = store.detail?.to ?? []
 		let cc = store.detail?.cc ?? []
-		return HStack(alignment: .top, spacing: 10) {
+		let recipients = [
+			to.isEmpty && !cc.isEmpty ? nil : recipientLine("To", to),
+			cc.isEmpty ? nil : recipientLine("Cc", cc)
+		].compactMap { $0 }.joined(separator: "   ")
+		return HStack(spacing: 10) {
 			// Opens the sender's profile: picture, name and description.
 			Button { editingContact = true } label: {
 				SenderAvatar(email: message.fromEmail, name: message.senderDisplay, size: 36, usesProjectLogo: true,
 							 brandLookup: store.messageBrandLookup(for: message, role: store.role(of: message)),
-							 gmailBrandImage: store.cachedGmailBrand(for: message, role: store.role(of: message)))
+							 imapBrandImage: store.cachedIMAPBrand(for: message, role: store.role(of: message)))
 			}
 			.buttonStyle(.plain).help("Edit contact")
 			.popover(isPresented: $editingContact, arrowEdge: .bottom) { ContactEditor(contact: message.sender) }
@@ -199,7 +195,7 @@ private struct MessageDetail: View {
 						Button("Edit Draft") { store.editDraft(message.id) }.buttonStyle(.pill)
 					}
 					if message.hasAttachment { HIcon(.attachment, size: 13).foregroundStyle(.secondary) }
-					if message.flagged { HIcon(.flag, size: 13).foregroundStyle(.orange) }
+					if message.flagged { HIcon(.flagged, size: 13).foregroundStyle(.orange) }
 					Text(MailDate.full(message.date))
 						.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
 				}
@@ -208,33 +204,40 @@ private struct MessageDetail: View {
 						// Recipients arrive with the body.
 						SkeletonBar(width: 220, height: 10).padding(.vertical, 3)
 					} else {
-						Text(recipientLine("To", to))
+						Text(recipients)
 							.font(Typography.notice).foregroundStyle(.secondary)
-							.lineLimit(showDetails ? nil : 1).truncationMode(.tail)
+							.lineLimit(1).truncationMode(.tail)
 							.textSelection(.enabled)
-						// Right after the last recipient, not at the far edge.
-						Button(showDetails ? "Hide" : "Details") { showDetails.toggle() }
+						Button("Details") { showDetails = true }
 							.buttonStyle(.light).font(Typography.notice).foregroundStyle(Color.accentColor)
 							.fixedSize()
+							.popover(isPresented: $showDetails, arrowEdge: .bottom) { messageDetails(to: to, cc: cc) }
 					}
 					Spacer(minLength: 0)
 				}
-				// Cc has its own line. (The core does not return Bcc for received mail.)
-				if !cc.isEmpty {
-					Text(recipientLine("Cc", cc))
-						.font(Typography.notice).foregroundStyle(.secondary)
-						.lineLimit(showDetails ? nil : 1).truncationMode(.tail)
-						.textSelection(.enabled)
-				}
-				if showDetails {
-					VStack(alignment: .leading, spacing: 2) {
-						Text("From: \(message.sender.formatted)")
-						Text("Date: \(message.date.formatted(date: .complete, time: .shortened))")
-					}
-					.font(Typography.meta).foregroundStyle(.secondary).textSelection(.enabled)
-				}
 			}
 		}
+	}
+
+	private func messageDetails(to: [EmailAddress], cc: [EmailAddress]) -> some View {
+		let fields = VStack(alignment: .leading, spacing: 6) {
+			Text("From: \(message.sender.formatted)")
+			Text(recipientLine("To", to))
+			if !cc.isEmpty { Text(recipientLine("Cc", cc)) }
+			Text("Date: \(message.date.formatted(date: .complete, time: .shortened))")
+		}
+		.font(Typography.notice)
+		.textSelection(.enabled)
+		.frame(maxWidth: .infinity, alignment: .leading)
+		.fixedSize(horizontal: false, vertical: true)
+
+		return ViewThatFits(in: .vertical) {
+			fields
+			ScrollView { fields }
+		}
+		.frame(width: 320)
+		.frame(maxHeight: 260)
+		.padding(14)
 	}
 
 	/// "Name  address", the name bold and the address quieter; just the address when there is no name.
@@ -317,7 +320,16 @@ private final class PassthroughWebView: WKWebView {
 struct MessageWebView: NSViewRepresentable {
 	/// `asIs` follows the app theme (light mode, or mail with its own dark styles); `adapted` runs
 	/// `MessageAppearance`'s re-coloring; `original` shows the sender's light design on a white page.
-	enum Mode { case asIs, adapted, original }
+	enum Mode {
+		case asIs, adapted, original
+
+		static func reading(_ requiresChoice: Bool, in scheme: ColorScheme, adapt: Bool) -> Self {
+			guard scheme == .dark, requiresChoice else { return .asIs }
+			return adapt ? .adapted : .original
+		}
+	}
+
+	@Environment(\.colorScheme) private var colorScheme
 
 	let html: String
 	let mode: Mode
@@ -345,9 +357,12 @@ struct MessageWebView: NSViewRepresentable {
 	}
 
 	func updateNSView(_ view: WKWebView, context: Context) {
+		// Dark Glass uses a light reader inside a dark window.
+		let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
+		if view.appearance?.name != appearance { view.appearance = NSAppearance(named: appearance) }
 		let height = $contentHeight
 		context.coordinator.onHeight = { h in if abs(height.wrappedValue - h) > 0.5 { height.wrappedValue = h } }
-		let key = "\(mode)\u{0}\(allowsRemote)\u{0}\(html)"
+		let key = Document(mode: mode, allowsRemote: allowsRemote, html: html)
 		guard context.coordinator.loaded != key else { return }
 		context.coordinator.loaded = key
 		let csp = allowsRemote
@@ -370,8 +385,16 @@ struct MessageWebView: NSViewRepresentable {
 
 	func makeCoordinator() -> Coordinator { Coordinator() }
 
+	struct Document: Equatable {
+		let mode: Mode
+		let allowsRemote: Bool
+		let html: String
+	}
+
 	final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-		var loaded = ""
+		var loaded: Document?
+		private var measuring = false
+		private var measureAgain = false
 		var onHeight: (CGFloat) -> Void = { _ in }
 		private var lastWidth: CGFloat = 0
 		private var observer: NSObjectProtocol?
@@ -412,9 +435,20 @@ struct MessageWebView: NSViewRepresentable {
 		"""
 
 		func measure(_ view: WKWebView) {
-			view.evaluateJavaScript(Self.fitScript) { [weak self] result, _ in
-				guard let height = (result as? NSNumber)?.doubleValue, height > 0 else { return }
-				DispatchQueue.main.async { self?.onHeight(CGFloat(height.rounded(.up))) }
+			// Bound live-resize work to one WebKit request and one trailing measurement.
+			if measuring { measureAgain = true; return }
+			guard let document = loaded else { return }
+			measuring = true
+			view.evaluateJavaScript(Self.fitScript) { [weak self, weak view] result, _ in
+				guard let self, let view else { return }
+				self.measuring = false
+				if self.loaded == document, let height = (result as? NSNumber)?.doubleValue, height > 0 {
+					self.onHeight(CGFloat(height.rounded(.up)))
+				}
+				if self.measureAgain {
+					self.measureAgain = false
+					self.measure(view)
+				}
 			}
 		}
 

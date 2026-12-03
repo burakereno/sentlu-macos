@@ -116,7 +116,7 @@ enum NativeTransferTests {
 			preconditionFailure("A drag preview must not save the account order")
 		}, row: { Text($0.id) })
 		let coordinator = list.makeCoordinator()
-		let table = AccountOrderList<Text>.DragTable(frame: NSRect(x: 0, y: 0, width: 400, height: 116))
+		let table = AccountOrderList<Account, Text>.DragTable(frame: NSRect(x: 0, y: 0, width: 400, height: 116))
 		table.rowHeight = 58
 		table.intercellSpacing = .zero
 		table.addTableColumn(NSTableColumn(identifier: .init("accounts")))

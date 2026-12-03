@@ -2,18 +2,26 @@ import SwiftUI
 import MailflareCore
 
 struct SidebarView: View {
+	var onOpenItem: () -> Void = {}
+
 	@Environment(MailStore.self) private var store
 	@Environment(AppUpdater.self) private var updater
 	@State private var switcherOpen = false
+	@State private var editingInboxOrder = false
+	@State private var headerHeight: CGFloat = 54
 	#if DEBUG
 	@State private var showingUpdatePreview = false
 	#endif
 
 	var body: some View {
 		content.overlay(alignment: .top) {
-			// The dropdown covers the header's place, its top edge level with the main body's.
-			if switcherOpen, store.settingsPage == nil {
-				dropdown.transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+			if store.settingsPage == nil {
+				ZStack(alignment: .top) {
+					if switcherOpen {
+						Color.clear.contentShape(Rectangle()).onTapGesture { closeSwitcher() }
+					}
+					switcherCard
+				}
 			}
 		}
 	}
@@ -52,7 +60,7 @@ struct SidebarView: View {
 				Text(group.title).font(Typography.meta.weight(.medium)).foregroundStyle(.secondary)
 					.padding(.horizontal, 10).padding(.top, group == .general ? 6 : 14).padding(.bottom, 4)
 				ForEach(group.pages) { page in
-					SidebarRow(icon: page.icon, title: page.title, badge: 0, tint: nil, isSelected: store.settingsPage == page) {
+					SidebarRow(leading: .icon(page.icon), title: page.title, badge: 0, isSelected: store.settingsPage == page) {
 						store.settingsPage = page
 					}
 				}
@@ -65,23 +73,23 @@ struct SidebarView: View {
 
 	private var mailMenu: some View {
 		VStack(spacing: 0) {
-			header
-				.opacity(switcherOpen ? 0 : 1)
-				.allowsHitTesting(!switcherOpen)
+			// The card floats above this column, so opening it doesn't push Compose down.
+			Color.clear.frame(height: headerHeight).accessibilityHidden(true)
 			composeButton
 				.padding(.horizontal, Self.gutter)
 				.padding(.vertical, 8)
 			ScrollView {
 				VStack(alignment: .leading, spacing: 2) {
 					topList
-					if store.showsAllInboxes { accountsSection } else { singleSections }
+					if editingInboxOrder || store.showsAllInboxes { inboxesSection } else { singleSections }
 				}
 				.padding(.horizontal, Self.gutter)
 				.padding(.bottom, 12)
 			}
 		}
-		.overlay {
-			if switcherOpen { Color.clear.contentShape(Rectangle()).onTapGesture { closeSwitcher() } }
+		.onDisappear { editingInboxOrder = false }
+		.onChange(of: switcherOpen) { _, open in
+			if open { editingInboxOrder = false }
 		}
 	}
 
@@ -98,7 +106,7 @@ struct SidebarView: View {
 		let inbox = activeView != nil ? nil : (store.currentInbox ?? (multipleInboxes ? nil : inboxes.first))
 		let accountSubtitle = multipleInboxes ? inboxCountText(inboxes.count) : (store.account?.email ?? "")
 		return Button {
-			withAnimation(.snappy(duration: 0.22)) { switcherOpen.toggle() }
+			switcherOpen.toggle()
 		} label: {
 			HStack(spacing: 10) {
 				if let activeView {
@@ -119,30 +127,38 @@ struct SidebarView: View {
 				Spacer(minLength: 0)
 				HIcon(.chevronDown, size: 13).foregroundStyle(.secondary)
 					.rotationEffect(.degrees(switcherOpen ? 180 : 0))
+					.animation(.snappy(duration: 0.22), value: switcherOpen)
 			}
 			.padding(.horizontal, Self.gutter)
 			.padding(.vertical, 10)
 			.contentShape(Rectangle())
 		}
-		.buttonStyle(.plain)
+		.buttonStyle(SwitcherHeaderButtonStyle())
 		.help("Inboxes, accounts and sign-out")
 	}
 
-	/// The header is always a bordered card, its top edge level with the main body's; opening the
-	/// dropdown grows this same card downward.
-	private var header: some View {
-		headerButton
-			.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-			.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.outline, lineWidth: 1))
-			.padding(.horizontal, Self.gutter)
+	/// The same header stays on screen while the account rows appear underneath it.
+	private var switcherCard: some View {
+		VStack(spacing: 0) {
+			headerButton
+				.fixedSize(horizontal: false, vertical: true)
+				.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+			if switcherOpen { dropdown }
+		}
+		.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+			.stroke(switcherOpen ? AppTheme.cardStroke : AppTheme.outline, lineWidth: 1))
+		.padding(.horizontal, Self.gutter)
 	}
 
-	/// The open dropdown: the header card extended with the accounts, inboxes and account actions.
+	// The plain macOS button style dims the whole avatar stack on mouse-down.
+	private struct SwitcherHeaderButtonStyle: ButtonStyle {
+		func makeBody(configuration: Configuration) -> some View { configuration.label }
+	}
+
 	private var dropdown: some View {
 		let rows = switcher
 		return VStack(spacing: 0) {
-			headerButton
-				.fixedSize(horizontal: false, vertical: true)
 			Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.horizontal, 10)
 			ViewThatFits(in: .vertical) {
 				rows.frame(minHeight: 280, alignment: .top)
@@ -153,9 +169,6 @@ struct SidebarView: View {
 				.padding(.vertical, 6)
 				.fixedSize(horizontal: false, vertical: true)
 		}
-		.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
-		.padding(.horizontal, Self.gutter)
 	}
 
 	private func inboxCountText(_ count: Int) -> String {
@@ -263,6 +276,13 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		let inboxes = store.inboxAddresses(of: account.id)
 		let isCurrent = account.id == store.account?.id
 		let showInboxes = inboxes.count > 1
+		let title = if locked {
+			MailProviders.name(for: account)
+		} else if showInboxes {
+			MailStore.allInboxesTitle
+		} else {
+			inboxes.first.map(store.label) ?? store.accountName(account)
+		}
 		SwitcherRow(
 			isSelected: store.activeViewID == nil && isCurrent && (store.currentInbox == nil || !showInboxes),
 			unread: store.unreadCount(accountID: account.id, inbox: nil),
@@ -273,15 +293,14 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 			}
 		) {
 			if locked {
-				Image(systemName: "lock").foregroundStyle(.secondary).frame(width: 32)
+				HIcon(.lock).foregroundStyle(.secondary).frame(width: 32)
 			} else if showInboxes {
 				avatarStack(inboxes, accountID: account.id, size: 26, step: 14)
 			} else {
 				ProfileAvatar(key: AvatarCache.key(account: account.id), name: store.accountName(account), size: 32)
 			}
 		} text: {
-			Text(locked ? MailProviders.name(for: account) : (showInboxes ? MailStore.allInboxesTitle : store.switcherName(account)))
-				.font(.system(size: 14, weight: .semibold)).lineLimit(1)
+			Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
 			Text(locked ? (store.unavailableKeychains.contains(account.id) ? "Keychain unavailable" : "Sign in again") : (showInboxes ? inboxCountText(inboxes.count) : account.email))
 				.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 		}
@@ -302,7 +321,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		}
 	}
 
-	private func closeSwitcher() { withAnimation(.snappy(duration: 0.22)) { switcherOpen = false } }
+	private func closeSwitcher() { switcherOpen = false }
 
 	// MARK: Items and sections
 
@@ -326,17 +345,21 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		.help(collapsed(id) ? "Show \(title)" : "Hide \(title)")
 	}
 
+	private func openTopItem(_ item: SidebarItem) {
+		store.openTopItem(item)
+		onOpenItem()
+	}
+
 	/// Everything Organize has on, directly below Today, over the whole scope the dropdown chose. The
 	/// custom tabs follow Today (or lead, when Today is turned off), each with its unread count.
 	private var topList: some View {
 		VStack(alignment: .leading, spacing: 2) {
 			if !store.unifiedShows(.today) { customTabRows }
 			ForEach(UnifiedViewKind.allCases.filter { store.unifiedShows($0) }) { kind in
-				let title = kind == .inbox ? (store.showsAllInboxes ? "Inboxes" : "Inbox") : kind.title
-				let badge = kind == .inbox || kind == .today ? store.unreadCount(for: kind.item) : 0
-				SidebarRow(icon: kind.icon, title: title, badge: badge, tint: nil,
+				let badge = kind == .inbox || kind == .today || kind == .spam ? store.unreadCount(for: kind.item) : 0
+				SidebarRow(leading: .icon(kind.icon), title: kind.title, badge: badge,
 						   isSelected: store.settingsPage == nil && store.focus == nil && store.sidebar == kind.item) {
-					store.openTopItem(kind.item)
+					openTopItem(kind.item)
 				}
 				.modifier(SidebarMailDrop(target: kind == .archive ? .archive(account: nil, inbox: nil) : nil))
 				if kind == .today { customTabRows }
@@ -349,49 +372,50 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 	private var customTabRows: some View {
 		ForEach(store.customTabs) { tab in
 			let item = SidebarItem.customTab(tab.id)
-			SidebarRow(icon: tab.appIcon, title: tab.name, badge: store.unreadCount(for: item), tint: nil,
+			SidebarRow(leading: .icon(tab.appIcon), title: tab.name, badge: store.unreadCount(for: item),
 					   isSelected: store.settingsPage == nil && store.focus == nil && store.sidebar == item) {
-				store.openTopItem(item)
+				openTopItem(item)
 			}
 		}
 	}
 
-	/// The views Organize has off, as rows of one group or of the one inbox in view.
+	/// Views hidden in Organize are still available when the picker shows one inbox.
 	@ViewBuilder
-	private func offRows(group: MailStore.SidebarGroup?) -> some View {
-		let accountID = group?.account.id ?? store.account?.id ?? ""
-		let inbox = group != nil ? group?.inbox : store.scopeInbox
-		let selectedFocus = group?.focus
-		ForEach(UnifiedViewKind.allCases.filter { !store.unifiedShows($0) || ($0 == .inbox && group != nil) }) { kind in
+	private var offRows: some View {
+		let accountID = store.account?.id ?? ""
+		let inbox = store.scopeInbox
+		ForEach(UnifiedViewKind.allCases.filter { !store.unifiedShows($0) }) { kind in
 			if kind != .archive || store.hasRole("archive", accountID: accountID, inbox: inbox) {
+				let badge = switch kind {
+				case .inbox: store.unreadCount(accountID: accountID, inbox: inbox)
+				case .spam: store.unreadCount(accountID: accountID, inbox: inbox, role: "junk")
+				default: 0
+				}
 				SidebarRow(
-					icon: kind.icon, title: kind == .inbox ? "Inbox" : kind.title,
-					badge: kind == .inbox ? store.unreadCount(accountID: accountID, inbox: inbox) : 0, tint: nil,
-					isSelected: store.settingsPage == nil && store.focus == selectedFocus && store.sidebar == kind.item
+					leading: .icon(kind.icon), title: kind.title,
+					badge: badge,
+					isSelected: store.settingsPage == nil && store.focus == nil && store.sidebar == kind.item
 				) {
-					if let group { store.openGroupItem(kind.item, in: group) } else { store.openTopItem(kind.item) }
+					openTopItem(kind.item)
 				}
 				.modifier(SidebarMailDrop(target: kind == .archive ? .archive(account: accountID, inbox: inbox?.id) : nil))
 			}
 		}
 	}
 
-	/// A folder or label row: of a group (any account in view) or of the one inbox in view.
-	private func folderRow(_ box: Mailbox, group: MailStore.SidebarGroup?) -> some View {
-		let item: SidebarItem = group != nil && store.activeViewID != nil
-			? .mailbox(ViewMessageID.make(account: group!.account.id, message: box.id)) : .mailbox(box.id)
-		let gmail = (group?.account ?? store.account).map(store.isGmailAccount) ?? false
+	private func folderRow(_ box: Mailbox) -> some View {
+		let item = SidebarItem.mailbox(box.id)
 		return SidebarRow(
-			icon: gmail ? .label : .folder, title: box.name, badge: Int(box.unreadEmails), tint: nil,
-			isSelected: store.settingsPage == nil && store.focus == group?.focus && store.sidebar == item
+			leading: .icon(store.isGmail ? .label : .folder), title: box.name, badge: Int(box.unreadEmails),
+			isSelected: store.settingsPage == nil && store.focus == nil && store.sidebar == item
 		) {
-			if let group { store.openGroupItem(item, in: group) } else { store.openTopItem(item) }
+			openTopItem(item)
 		}
 		.modifier(SidebarMailDrop(target: MailStore.isPending(box) ? nil : .folder(box)))
 		// Shown before the server has made it.
 		.opacity(MailStore.isPending(box) ? 0.5 : 1)
 		.contextMenu {
-			if !MailStore.isPending(box), let account = group?.account ?? store.account, let support = store.folderSupport(accountID: account.id) {
+			if !MailStore.isPending(box), let account = store.account, let support = store.folderSupport(accountID: account.id) {
 				if support.canRename {
 					Button("Rename \(support.noun.capitalized)…") { store.folderRequest = .init(accountID: account.id, kind: .rename(box)) }
 				}
@@ -409,14 +433,16 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		let folders = store.scopeFolders
 		if hasOff {
 			let id = "inbox-off"
-			heading(id, store.scopeTitle)
-			if !collapsed(id) { offRows(group: nil) }
+			orderHeading(id, store.scopeTitle)
+			if !collapsed(id) { offRows }
+		} else if store.allSidebarGroups.count > 1 {
+			orderHeading(nil, store.scopeTitle)
 		}
 		let canCreate = store.account.map { store.canCreateFolders(accountID: $0.id) } ?? false
 		if folders.isEmpty && canCreate {
 			// Nothing to list yet: a button stands in for the section until one is made.
 			let noun = store.isGmail ? "Label" : "Folder"
-			SidebarRow(icon: .add, title: "Add \(noun)", badge: 0, tint: nil, isSelected: false) {
+			SidebarRow(leading: .icon(.add), title: "Add \(noun)", badge: 0, isSelected: false) {
 				guard let account = store.account else { return }
 				store.folderRequest = .init(accountID: account.id, kind: .create(parentID: (store.scopeInbox ?? store.inboxAddresses.first)?.id))
 			}
@@ -429,49 +455,83 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 				guard let account = store.account else { return }
 				store.folderRequest = .init(accountID: account.id, kind: .create(parentID: (store.scopeInbox ?? store.inboxAddresses.first)?.id))
 			} : nil) { store.toggleSection(subID) }
-			if open { ForEach(folders) { box in folderRow(box, group: nil) } }
+			if open { ForEach(folders) { box in folderRow(box) } }
 		}
 	}
 
-	/// Several inboxes in view: one level of groups, each an account or an inbox of one.
-	private var accountsSection: some View {
+	/// Inbox shortcuts within the scope selected in the account picker.
+	private var inboxesSection: some View {
 		VStack(alignment: .leading, spacing: 2) {
-			// One account's own inboxes are just "Inboxes"; across accounts they are "Accounts".
-			let own = store.activeViewID == nil
-			heading(own ? "inboxes" : "accounts", own ? "Inboxes" : "Accounts")
-			if !collapsed(own ? "inboxes" : "accounts") {
-				ForEach(store.sidebarGroups) { group in groupView(group) }
+			let id = store.activeViewID == nil ? "inboxes" : "accounts"
+			orderHeading(editingInboxOrder ? nil : id, "Inboxes")
+			if editingInboxOrder {
+				let rows = store.allSidebarGroups.map(OrderRow.init)
+				AccountOrderList(accounts: rows, rowHeight: 36, showsSeparators: false,
+								 name: \.title, move: store.moveSidebarGroup(_:relativeTo:before:)) { row in
+					HStack(spacing: 8) {
+						ProfileAvatar(key: row.avatarKey, name: row.title, size: 20)
+						Text(row.title).font(Typography.body.weight(.medium)).lineLimit(1)
+						Spacer(minLength: 0)
+					}
+					.padding(.trailing, 10)
+					.help(row.address)
+					.environment(store)
+				}
+			} else if !collapsed(id) {
+				ForEach(store.sidebarGroups) { group in
+					SidebarRow(leading: .avatar(group.avatarKey), title: group.title,
+							   badge: store.unreadCount(accountID: group.account.id, inbox: group.inbox),
+							   isSelected: store.focus == group.focus && store.sidebar == .allInboxes) {
+						store.openGroupItem(.allInboxes, in: group)
+						onOpenItem()
+					}
+					.help(group.help)
+				}
 			}
 		}
 	}
 
-	private func groupView(_ group: MailStore.SidebarGroup) -> some View {
-		let id = "grp:" + group.id
-		return VStack(alignment: .leading, spacing: 2) {
-			groupHeader(id, avatarKey: group.avatarKey, name: group.title, help: group.help,
-						unread: store.unreadCount(accountID: group.account.id, inbox: group.inbox))
-			if !collapsed(id) {
-				// Rows line up under the avatar: chevron column (12) + gap (8) past the header's inset.
-				VStack(alignment: .leading, spacing: 2) {
-					offRows(group: group)
-					let folders = store.customFolders(of: group.account.id, inbox: group.inbox)
-					let canCreate = store.canCreateFolders(accountID: group.account.id)
-					if folders.isEmpty && canCreate {
-						SidebarRow(icon: .add, title: store.isGmailAccount(group.account) ? "Add Label" : "Add Folder", badge: 0, tint: nil, isSelected: false) {
-							let parent = group.inbox ?? store.inboxAddresses(of: group.account.id).first
-							store.folderRequest = .init(accountID: group.account.id, kind: .create(parentID: parent?.id))
-						}
-					} else if !folders.isEmpty {
-						let subID = "open:" + id + "-folders"
-						let open = store.collapsedSections.contains(subID)
-						subHeading(store.isGmailAccount(group.account) ? "Labels" : "Folders", isOpen: open, onAdd: canCreate ? {
-							let parent = group.inbox ?? store.inboxAddresses(of: group.account.id).first
-							store.folderRequest = .init(accountID: group.account.id, kind: .create(parentID: parent?.id))
-						} : nil) { store.toggleSection(subID) }
-						if open { ForEach(folders) { box in folderRow(box, group: group) } }
-					}
+	private struct OrderRow: Identifiable, Equatable {
+		let id: String
+		let title: String
+		let address: String
+		let avatarKey: String
+
+		init(_ group: MailStore.SidebarGroup) {
+			id = group.id
+			title = group.title
+			address = group.help
+			avatarKey = group.avatarKey
+		}
+	}
+
+	private func orderHeading(_ id: String?, _ title: String) -> some View {
+		HStack(spacing: 0) {
+			if let id {
+				heading(id, title)
+			} else {
+				Text(title).font(Typography.meta.weight(.medium)).foregroundStyle(.secondary)
+					.padding(.leading, 10).padding(.top, 14).padding(.bottom, 4)
+				Spacer(minLength: 4)
+			}
+			if editingInboxOrder {
+				Button("Done") { editingInboxOrder = false }
+					.buttonStyle(.plain)
+					.font(Typography.meta.weight(.semibold))
+					.foregroundStyle(Color.accentColor)
+					.keyboardShortcut(.cancelAction)
+					.padding(.top, 10).padding(.trailing, 10)
+			} else if store.allSidebarGroups.count > 1 {
+				Menu {
+					Button("Edit Order") { editingInboxOrder = true }
+				} label: {
+					HIcon(.more, size: 15).frame(width: 24, height: 20).contentShape(Rectangle())
 				}
-				.padding(.leading, 20)
+				.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+				.fixedSize()
+				.accessibilityLabel("Inbox options")
+				.help("Inbox options")
+				.padding(.top, 10).padding(.trailing, 6)
 			}
 		}
 	}
@@ -498,28 +558,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		.padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 4)
 	}
 
-	/// A folded sub-section heading inside a group; the group keeps its state under an `open:` key,
-	/// so it starts closed.
-	private func subHeading(_ title: String, isOpen: Bool, onAdd: (() -> Void)? = nil, toggle: @escaping () -> Void) -> some View {
-		HStack(spacing: 0) {
-			Button {
-				withAnimation(.snappy(duration: 0.2)) { toggle() }
-			} label: {
-				HStack(spacing: 8) {
-					HIcon(.chevronRight, size: 10).rotationEffect(.degrees(isOpen ? 90 : 0)).frame(width: 16)
-					Text(title).font(Typography.meta.weight(.medium))
-					Spacer(minLength: 0)
-				}
-				.foregroundStyle(.secondary)
-				.contentShape(Rectangle())
-			}
-			.buttonStyle(.plain)
-			.help(isOpen ? "Hide \(title)" : "Show \(title)")
-			if let onAdd { addButton(title: title, action: onAdd) }
-		}
-		.padding(.horizontal, 10).padding(.vertical, 6)
-	}
-
 	private func addButton(title: String, action: @escaping () -> Void) -> some View {
 		let noun = title.hasSuffix("s") ? String(title.dropLast()) : title
 		return Button(action: action) {
@@ -527,26 +565,6 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 		}
 		.buttonStyle(.plain)
 		.help("New \(noun)")
-	}
-
-	/// A collapsible heading for an account, or for one of its inboxes.
-	private func groupHeader(_ id: String, avatarKey: String, name: String, help: String, unread: Int, size: CGFloat = 20) -> some View {
-		Button {
-			withAnimation(.snappy(duration: 0.2)) { store.toggleSection(id) }
-		} label: {
-			HStack(spacing: 8) {
-				HIcon(.chevronRight, size: 10).rotationEffect(.degrees(collapsed(id) ? 0 : 90)).frame(width: 12)
-				ProfileAvatar(key: avatarKey, name: name, size: size)
-				Text(name).font(Typography.body.weight(.medium)).lineLimit(1)
-				Spacer(minLength: 4)
-				if collapsed(id) && unread > 0 { CountBadge(count: unread) }
-			}
-			.foregroundStyle(.primary.opacity(0.94))
-			.padding(.horizontal, 10).padding(.vertical, 7)
-			.contentShape(Rectangle())
-		}
-		.buttonStyle(.plain)
-		.help(help)
 	}
 
 	// MARK: Footer
@@ -607,7 +625,7 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 						}
 					}
 				} label: {
-					Image(systemName: "doc.on.doc")
+					HIcon(.copy)
 				}
 				.fixedSize()
 				.accessibilityLabel("Local Drafts")
@@ -656,7 +674,11 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 
 	private func updateButton(_ title: LocalizedStringKey = "Update and Restart", action: @escaping () -> Void) -> some View {
 		Button(action: action) {
-			Label(title, systemImage: "arrow.down.circle")
+			Label {
+				Text(title)
+			} icon: {
+				HIcon(.downloadCircle, size: 13)
+			}
 				.font(Typography.meta.weight(.semibold))
 				.foregroundStyle(Color(white: 0.08))
 				.frame(maxWidth: .infinity)
@@ -667,12 +689,16 @@ private func actionRow(_ icon: AppIcon, _ title: String, action: @escaping () ->
 	}
 }
 
-/// One sidebar line: glyph, name, unread count. Selected rows fill like PiCode's, hovered rows lift faintly.
+/// A selectable sidebar row with an icon or inbox avatar and an optional unread count.
 private struct SidebarRow: View {
-	var icon: AppIcon
+	enum Leading {
+		case icon(AppIcon)
+		case avatar(String)
+	}
+
+	var leading: Leading
 	var title: String
 	var badge: Int
-	var tint: Color?
 	var isSelected: Bool
 	var action: () -> Void
 
@@ -681,7 +707,12 @@ private struct SidebarRow: View {
 	var body: some View {
 		Button(action: action) {
 			HStack(spacing: 10) {
-				HIcon(icon, size: 16).foregroundStyle(tint ?? (isSelected ? Color.primary : Color.secondary))
+				switch leading {
+				case .icon(let icon):
+					HIcon(icon, size: 16).foregroundStyle(isSelected ? Color.primary : Color.secondary)
+				case .avatar(let key):
+					ProfileAvatar(key: key, name: title, size: 20).accessibilityHidden(true)
+				}
 				Text(title).font(Typography.body).lineLimit(1).foregroundStyle(.primary.opacity(0.94))
 				Spacer(minLength: 4)
 				if badge > 0 { CountBadge(count: badge) }
@@ -695,6 +726,7 @@ private struct SidebarRow: View {
 			.contentShape(Rectangle())
 		}
 		.buttonStyle(.plain)
+		.accessibilityAddTraits(isSelected ? .isSelected : [])
 		.onHover { isHovering = $0 }
 	}
 }
@@ -730,8 +762,7 @@ private struct SwitcherRow<Leading: View, Text_: View>: View {
 	}
 }
 
-/// A round profile picture, or the initials on a hashed-color circle when there is none (the cache
-/// tries the server's picture, then Gravatar, before this).
+/// A round profile picture with the Sentlu mark for Workspace accounts and initials elsewhere.
 struct ProfileAvatar: View {
 	@Environment(MailStore.self) private var store
 	var key: String
@@ -740,7 +771,7 @@ struct ProfileAvatar: View {
 
 	var body: some View {
 		Group {
-			if let image = store.avatars.images[key] {
+			if let image = store.avatars.displayImage(for: key, accounts: store.accountList) {
 				Image(nsImage: image).resizable().scaledToFill()
 			} else {
 				Text(initials)

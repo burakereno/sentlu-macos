@@ -15,6 +15,12 @@ enum PreviewText {
 		"ndash": "–", "mdash": "—", "hellip": "…", "rsquo": "’", "lsquo": "‘", "rdquo": "”", "ldquo": "“", "copy": "©", "reg": "®",
 	]
 
+	static func forMessageList(_ text: String, attachmentName: String?) -> String {
+		let body = plain(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+		let hasText = body.unicodeScalars.contains { !$0.properties.isWhitespace && $0.properties.generalCategory != .format }
+		return hasText ? body : attachmentName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+	}
+
 	static func plain(_ text: String) -> String {
 		guard text.contains("<") || text.contains("&") else { return text }
 		if let hit = cache.object(forKey: text as NSString) { return hit as String }

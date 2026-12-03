@@ -30,30 +30,79 @@ enum ReceivedFile {
 	}
 }
 
-struct ReceivedAttachmentView: View {
+struct ReceivedAttachmentsView: View {
+	@Environment(MailStore.self) private var store
+	let attachments: [Attachment]
+	let source: String
+	@State private var pendingPreview: Attachment?
+	@State private var previewURL: URL?
+
+	var body: some View {
+		ScrollView(.horizontal) {
+			HStack(spacing: 8) {
+				ForEach(attachments, id: \.self) { attachment in
+					ReceivedAttachmentView(attachment: attachment, source: source, pendingPreview: $pendingPreview)
+				}
+			}
+			.padding(12)
+		}
+		.fixedSize(horizontal: false, vertical: true)
+		.quickLookPreview($previewURL)
+		.task(id: pendingPreview) { [request = pendingPreview] in
+			guard let request else { return }
+			do {
+				let file = try await store.attachmentURL(request, source: source)
+				guard !Task.isCancelled, pendingPreview == request else { return }
+				previewURL = file
+			} catch {
+				guard !Task.isCancelled, pendingPreview == request else { return }
+				store.banner = describe(error)
+			}
+			pendingPreview = nil
+		}
+		.onDisappear {
+			pendingPreview = nil
+			previewURL = nil
+		}
+	}
+}
+
+private struct ReceivedAttachmentView: View {
 	@Environment(MailStore.self) private var store
 	let attachment: Attachment
 	let source: String
+	@Binding var pendingPreview: Attachment?
 	@State private var focused = false
-	@State private var previewURL: URL?
-	@State private var previewTask: Task<Void, Never>?
 
 	var body: some View {
-		HStack(spacing: 6) {
+		let loading = pendingPreview == attachment
+		return HStack(spacing: 6) {
 			HStack(spacing: 6) {
-				HIcon(.attachment, size: 14)
+				Group {
+					if loading { ProgressView().controlSize(.mini) }
+					else { HIcon(.attachment, size: 14) }
+				}
+				.frame(width: 14, height: 14)
 				Text(attachment.displayName).font(Typography.notice).lineLimit(1)
 				Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: attachment.size), countStyle: .file))
 					.font(Typography.meta).foregroundStyle(.secondary)
 			}
 			.accessibilityHidden(true)
 			.overlay {
-				AttachmentHandle(attachment: attachment, onFocus: { focused = $0 }, preview: showPreview,
-								 save: { store.save(attachment, source: source) },
-								 file: { try await store.attachmentURL(attachment, source: source) })
+				AttachmentHandle(
+					attachment: attachment,
+					loading: loading,
+					onFocus: { active in
+						focused = active
+						if active, let pendingPreview, pendingPreview != attachment { self.pendingPreview = nil }
+					},
+					preview: { pendingPreview = attachment },
+					save: { store.save(attachment, source: source) },
+					file: { try await store.attachmentURL(attachment, source: source) }
+				)
 			}
 			Button { store.save(attachment, source: source) } label: {
-				Image(systemName: "arrow.down.to.line").imageScale(.small)
+				HIcon(.download, size: 13)
 			}
 			.buttonStyle(.borderless)
 			.accessibilityLabel("Save \(attachment.displayName)")
@@ -61,18 +110,6 @@ struct ReceivedAttachmentView: View {
 		}
 		.noticeSurface(radius: 10)
 		.overlay { RoundedRectangle(cornerRadius: 10).stroke(focused ? Color.accentColor : .clear, lineWidth: 2).allowsHitTesting(false) }
-		.quickLookPreview($previewURL)
-		.onDisappear { previewTask?.cancel(); previewURL = nil }
-	}
-
-	private func showPreview() {
-		previewTask?.cancel()
-		previewTask = Task {
-			do {
-				let file = try await store.attachmentURL(attachment, source: source)
-				if !Task.isCancelled { previewURL = file }
-			} catch { if !Task.isCancelled { store.banner = describe(error) } }
-		}
 	}
 }
 
@@ -104,6 +141,7 @@ final class AttachmentFilePromise: NSFilePromiseProvider, NSFilePromiseProviderD
 
 private struct AttachmentHandle: NSViewRepresentable {
 	let attachment: Attachment
+	let loading: Bool
 	let onFocus: (Bool) -> Void
 	let preview: () -> Void
 	let save: () -> Void
@@ -116,6 +154,7 @@ private struct AttachmentHandle: NSViewRepresentable {
 		view.setAccessibilityElement(true)
 		view.setAccessibilityRole(.button)
 		view.setAccessibilityLabel(attachment.displayName)
+		view.setAccessibilityValue(loading ? "Loading preview" : nil)
 		view.toolTip = "Press Space to preview. Drag to Finder to save."
 	}
 

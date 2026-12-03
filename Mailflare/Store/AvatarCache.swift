@@ -62,14 +62,19 @@ extension EnvironmentValues {
 	@Entry var messageAvatars = MessageAvatarDirectory()
 }
 
-/// Profile pictures for accounts and inboxes: the Mailflare server's own picture when it has one,
-/// Gravatar for other servers. Cached on disk so they show at launch; a 404 keeps the initials.
+/// Profile pictures for accounts and inboxes, cached on disk so they appear at launch.
 @MainActor
 @Observable
 final class AvatarCache {
+	enum WorkspaceUpdateError: Error { case invalidPicture, unavailable }
+
 	private(set) var images: [String: NSImage] = [:]
 	@ObservationIgnored private var requested: Set<String> = []
+	@ObservationIgnored private var workspaceRefreshes: [String: Date] = [:]
+	@ObservationIgnored private var accountReads: [String: UUID] = [:]
+	private var workspaceWrites: [String: UUID] = [:]
 	@ObservationIgnored private let directory: URL
+	private static let sentluDefault = NSImage(named: "SentluAccountAvatar")
 
 	init(directory: URL) {
 		self.directory = directory
@@ -78,15 +83,33 @@ final class AvatarCache {
 
 	static func key(account: String, mailbox: String? = nil) -> String { mailbox.map { "\(account)/\($0)" } ?? "account/\(account)" }
 
-	/// Starts loading once per launch for `key`; the cached picture appears immediately.
-	func load(key: String, account: Account, mailboxID: String?, email: String) {
-		guard requested.insert(key).inserted else { return }
-		let file = directory.appendingPathComponent(key.replacingOccurrences(of: "/", with: "_") + ".img")
+	func displayImage(for key: String, accounts: [Account]) -> NSImage? {
+		if let image = images[key] { return image }
+		guard key.hasPrefix("account/"), let account = accounts.first(where: { Self.key(account: $0.id) == key }),
+			  WorkspaceAccountAvatar.supports(account) else { return nil }
+		return Self.sentluDefault
+	}
+
+	func isUpdatingWorkspacePicture(_ key: String) -> Bool { workspaceWrites[key] != nil }
+
+	/// Loads once per launch, with an on-demand refresh when Accounts settings opens.
+	func load(key: String, account: Account, mailboxID: String?, email: String, refresh: Bool = false) {
+		guard accountReads[key] == nil, workspaceWrites[key] == nil else { return }
+		let isWorkspaceProfile = mailboxID == nil && WorkspaceAccountAvatar.supports(account)
+		let canRefresh = refresh && isWorkspaceProfile && Date().timeIntervalSince(workspaceRefreshes[key] ?? .distantPast) >= 30
+		guard requested.insert(key).inserted || canRefresh else { return }
+		let file = accountFile(key, workspace: isWorkspaceProfile)
 		// A picture chosen on this Mac is never replaced by the server's.
 		if let image = NSImage(contentsOf: localFile(key)) { images[key] = image; return }
 		if let data = try? Data(contentsOf: file), let image = NSImage(data: data) { images[key] = image }
+		if isWorkspaceProfile { workspaceRefreshes[key] = Date() }
+		let readID = UUID()
+		accountReads[key] = readID
 		Task {
-			guard let result = await Self.fetch(account: account, mailboxID: mailboxID, email: email), requested.contains(key), !hasLocal(key) else { return }
+			let result = await Self.fetch(account: account, mailboxID: mailboxID, email: email, isWorkspaceProfile: isWorkspaceProfile)
+			guard accountReads[key] == readID else { return }
+			accountReads[key] = nil
+			guard let result, !hasLocal(key) else { return }
 			switch result {
 			case .none:
 				try? FileManager.default.removeItem(at: file)
@@ -99,6 +122,11 @@ final class AvatarCache {
 		}
 	}
 
+	private func accountFile(_ key: String, workspace: Bool) -> URL {
+		// Older caches can hold a Gravatar from before Workspace got a dedicated default.
+		directory.appendingPathComponent(key.replacingOccurrences(of: "/", with: "_") + (workspace ? ".workspace" : ".img"))
+	}
+
 	private func localFile(_ key: String) -> URL {
 		directory.appendingPathComponent(key.replacingOccurrences(of: "/", with: "_") + ".local")
 	}
@@ -106,31 +134,75 @@ final class AvatarCache {
 	func hasLocal(_ key: String) -> Bool { FileManager.default.fileExists(atPath: localFile(key).path) }
 
 	/// Uses a picture chosen on this Mac, shrunk to 256 px.
-	func setLocal(key: String, from source: URL) -> Bool {
-		guard let original = NSImage(contentsOf: source), original.size.width > 0, original.size.height > 0 else { return false }
-		let side: CGFloat = 256, scale = max(side / original.size.width, side / original.size.height)
-		let size = NSSize(width: original.size.width * scale, height: original.size.height * scale)
-		let shrunk = NSImage(size: NSSize(width: side, height: side))
-		shrunk.lockFocus()
-		original.draw(in: NSRect(x: (side - size.width) / 2, y: (side - size.height) / 2, width: size.width, height: size.height))
-		shrunk.unlockFocus()
-		guard let tiff = shrunk.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]),
-			  (try? png.write(to: localFile(key), options: .atomic)) != nil else { return false }
-		images[key] = shrunk
+	func setLocal(key: String, from source: URL) async -> Bool {
+		let id = UUID()
+		workspaceWrites[key] = id
+		defer { if workspaceWrites[key] == id { workspaceWrites[key] = nil } }
+		let data = await Task.detached(priority: .userInitiated) {
+			WorkspaceAccountAvatar.thumbnail(source).flatMap { WorkspaceAccountAvatar.squarePNG($0, side: 256) }
+		}.value
+		guard workspaceWrites[key] == id, let data, let image = NSImage(data: data),
+			  (try? data.write(to: localFile(key), options: .atomic)) != nil else { return false }
+		images[key] = image
 		return true
+	}
+
+	func updateWorkspacePicture(for account: Account, source: URL?) async throws {
+		let key = Self.key(account: account.id)
+		guard WorkspaceAccountAvatar.supports(account), workspaceWrites[key] == nil,
+			  var request = WorkspaceAccountAvatar.request(account: account) else { throw WorkspaceUpdateError.unavailable }
+		let writeID = UUID()
+		workspaceWrites[key] = writeID
+		defer { if workspaceWrites[key] == writeID { workspaceWrites[key] = nil } }
+		let picture: Data?
+		if let source {
+			let prepared = await Task.detached(priority: .userInitiated) { [request] in
+				var upload = request
+				let png = WorkspaceAccountAvatar.upload(source, into: &upload)
+				return (upload, png)
+			}.value
+			guard let png = prepared.1 else { throw WorkspaceUpdateError.invalidPicture }
+			request = prepared.0
+			picture = png
+		} else {
+			request.httpMethod = "DELETE"
+			picture = nil
+		}
+		guard workspaceWrites[key] == writeID, !Task.isCancelled else { throw CancellationError() }
+		let (_, response) = try await MailOrigin.session.data(for: request)
+		guard workspaceWrites[key] == writeID else { throw CancellationError() }
+		guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw WorkspaceUpdateError.unavailable }
+
+		accountReads[key] = nil
+		requested.insert(key)
+		workspaceRefreshes[key] = Date()
+		try? FileManager.default.removeItem(at: localFile(key))
+		let file = accountFile(key, workspace: true)
+		if let picture {
+			try? picture.write(to: file, options: .atomic)
+			images[key] = NSImage(data: picture)
+		} else {
+			try? FileManager.default.removeItem(at: file)
+			images[key] = nil
+		}
 	}
 
 	/// Drops the chosen picture; the server's (or Gravatar's) comes back at the next launch.
 	func removeLocal(key: String) {
+		workspaceWrites[key] = nil
 		try? FileManager.default.removeItem(at: localFile(key))
 		images[key] = nil
 		requested.remove(key)
+		accountReads[key] = nil
 	}
 
 	func forget(account id: String) {
 		let owns: (String) -> Bool = { $0 == Self.key(account: id) || $0.hasPrefix(id + "/") }
 		images = images.filter { !owns($0.key) }
 		requested = requested.filter { !owns($0) }
+		workspaceRefreshes = workspaceRefreshes.filter { !owns($0.key) }
+		accountReads = accountReads.filter { !owns($0.key) }
+		workspaceWrites = workspaceWrites.filter { !owns($0.key) }
 		for file in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
 			let base = file.deletingPathExtension().lastPathComponent
 			if base == "account_" + id || base.hasPrefix(id + "_") { try? FileManager.default.removeItem(at: file) }
@@ -138,20 +210,15 @@ final class AvatarCache {
 	}
 
 	/// `.some(data)` is a picture, `.none` means the server has none, nil means try again later.
-	private static func fetch(account: Account, mailboxID: String?, email: String) async -> Data??  {
-		var web = MailOrigin.server(account.serverUrl).flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
-		guard let host = web?.host, !host.isEmpty, ["http", "https"].contains(web?.scheme ?? "") else {
+	private static func fetch(account: Account, mailboxID: String?, email: String, isWorkspaceProfile: Bool) async -> Data?? {
+		guard MailOrigin.server(account.serverUrl) != nil else { return await gravatar(email) }
+		guard var request = WorkspaceAccountAvatar.request(account: account, mailboxID: mailboxID) else { return nil }
+		if isWorkspaceProfile { request.cachePolicy = .reloadIgnoringLocalCacheData }
+		guard let (data, response) = try? await MailOrigin.session.data(for: request), let http = response as? HTTPURLResponse else { return nil }
+		if http.statusCode == 404 {
+			if isWorkspaceProfile { return .some(nil) }
 			return await gravatar(email)
 		}
-		guard let secret = KeychainCredentialStore().load(accountId: account.id) else { return nil }
-		web?.path = "/api/mobile/avatar"; web?.fragment = nil
-		web?.queryItems = mailboxID.map { [URLQueryItem(name: "mailbox", value: $0)] }
-		guard let url = web?.url else { return nil }
-		var request = URLRequest(url: url)
-		request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-		guard let (data, response) = try? await MailOrigin.session.data(for: request), let http = response as? HTTPURLResponse else { return nil }
-		// Nothing on the server: the address's Gravatar, then (in the view) a colored initial.
-		if http.statusCode == 404 { return await gravatar(email) }
 		return http.statusCode == 200 ? .some(data) : nil
 	}
 

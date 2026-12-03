@@ -121,7 +121,7 @@ final class AISettings {
 	}
 
 	/// A provider and one of its models, as picked for a feature.
-	struct ModelChoice: Codable, Equatable {
+	struct ModelChoice: Codable, Hashable {
 		var providerID: String
 		var model: String
 	}

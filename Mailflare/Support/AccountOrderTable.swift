@@ -1,13 +1,13 @@
 import SwiftUI
-import MailflareCore
 
-struct AccountOrderList<Row: View>: NSViewRepresentable {
-	let accounts: [Account]
-	let name: (Account) -> String
+struct AccountOrderList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable where Item.ID == String {
+	let accounts: [Item]
+	var rowHeight: CGFloat = 58
+	var showsSeparators = true
+	let name: (Item) -> String
 	let move: (String, String, Bool) -> Bool
-	@ViewBuilder var row: (Account) -> Row
+	@ViewBuilder var row: (Item) -> Row
 
-	private static var rowHeight: CGFloat { 58 }
 	private static var pasteboardType: NSPasteboard.PasteboardType { .init("com.sentlu.account-order") }
 
 	func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -19,9 +19,9 @@ struct AccountOrderList<Row: View>: NSViewRepresentable {
 		table.backgroundColor = .clear
 		table.selectionHighlightStyle = .none
 		table.draggingDestinationFeedbackStyle = .none
-		table.rowHeight = Self.rowHeight
+		table.rowHeight = rowHeight
 		table.intercellSpacing = .zero
-		table.gridStyleMask = .solidHorizontalGridLineMask
+		table.gridStyleMask = showsSeparators ? .solidHorizontalGridLineMask : []
 		table.gridColor = .separatorColor
 		table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
 		table.autoresizingMask = [.width]
@@ -52,13 +52,13 @@ struct AccountOrderList<Row: View>: NSViewRepresentable {
 
 	func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
 		guard let width = proposal.width else { return nil }
-		return CGSize(width: width, height: CGFloat(accounts.count) * Self.rowHeight)
+		return CGSize(width: width, height: CGFloat(accounts.count) * rowHeight)
 	}
 
 	final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 		var parent: AccountOrderList
 		// AppKit displays this temporary order until the drop succeeds or is cancelled.
-		private var rows: [Account]
+		private var rows: [Item]
 		private var drag: (id: String, token: String, firstRowTop: CGFloat)?
 		private let cellID = NSUserInterfaceItemIdentifier("account-cell")
 
@@ -134,7 +134,7 @@ struct AccountOrderList<Row: View>: NSViewRepresentable {
 
 		func previewDrag(in tableView: NSTableView, at point: NSPoint) {
 			guard let drag, let current = rows.firstIndex(where: { $0.id == drag.id }) else { return }
-			let hovered = Int(floor((point.y - drag.firstRowTop) / AccountOrderList.rowHeight))
+			let hovered = Int(floor((point.y - drag.firstRowTop) / tableView.rowHeight))
 			let slot = min(max(hovered, 0), rows.count - 1)
 			guard current != slot else { return }
 			let account = rows.remove(at: current)
@@ -258,7 +258,7 @@ private final class AccountDragGrip: NSView {
 	override init(frame frameRect: NSRect) {
 		super.init(frame: frameRect)
 		let icon = NSImageView()
-		icon.image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: nil)
+		icon.image = AppIcon.reorder.appKitImage
 		icon.contentTintColor = .secondaryLabelColor
 		icon.translatesAutoresizingMaskIntoConstraints = false
 		addSubview(icon)
@@ -279,7 +279,7 @@ private final class AccountDragGrip: NSView {
 	}
 }
 
-/// The outer Settings view scrolls the card. The table displays every row.
+/// The enclosing view handles scrolling. The table displays every row.
 private final class AccountScrollView: NSScrollView {
 	override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
 }

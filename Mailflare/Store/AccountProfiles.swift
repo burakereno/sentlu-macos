@@ -11,6 +11,7 @@ final class AccountProfiles {
 	private struct Entry: Codable {
 		var name: String?
 		var signature: String?
+		var workspaceProfileName: String?
 	}
 
 	/// What the server reported for an account.
@@ -54,8 +55,14 @@ final class AccountProfiles {
 
 	// MARK: Reading
 
-	/// The name set on this Mac, if any.
-	func localName(_ accountID: String) -> String? { entries[accountID]?.name }
+	func workspaceManagesName(_ account: Account) -> Bool {
+		MailProviders.provider(for: account).kind == .sentlu || entries[account.id]?.workspaceProfileName != nil || senders[account.id] != nil
+	}
+
+	func name(for account: Account) -> String? {
+		let entry = entries[account.id]
+		return workspaceManagesName(account) ? entry?.workspaceProfileName : entry?.name
+	}
 
 	/// The signature in effect: set here, else the server's, else the default.
 	func signature(_ accountID: String) -> String {
@@ -92,7 +99,12 @@ final class AccountProfiles {
 		let before = generation[account.id, default: 0]
 		let task = Task { @MainActor in
 			guard let session = await Self.session(for: account, secret: credentials.load(accountId: account.id)),
-				  let result = await Self.call(session, "Identity/get", ["ids": NSNull()]),
+				  generation[account.id, default: 0] == before else { return }
+			if let name = session.workspaceProfileName, !name.isEmpty, entries[account.id]?.workspaceProfileName != name {
+				entries[account.id, default: Entry()].workspaceProfileName = name
+				persist()
+			}
+			guard let result = await Self.call(session, "Identity/get", ["ids": NSNull()]),
 				  let list = result["list"] as? [[String: Any]], generation[account.id, default: 0] == before else { return }
 			fetched.insert(account.id)
 			let addresses = list.compactMap { row -> Sender? in
@@ -144,24 +156,27 @@ final class AccountProfiles {
 		let serverName = remote[account.id]?.name ?? ""
 		let serverSignature = remote[account.id]?.signature ?? ""
 		let wantedSignature = signature == Self.defaultSignature ? "" : signature
+		let nameIsManaged = workspaceManagesName(account)
+		let nameChanged = !nameIsManaged && name != serverName
 
 		let before = generation[account.id, default: 0]
 		var note: String?
-		if let id = remote[account.id]?.identityID, name != serverName || wantedSignature != serverSignature {
-			let accepted = await Self.updateIdentity(account, secret: credentials.load(accountId: account.id), id: id, name: name, signature: wantedSignature)
+		if let id = remote[account.id]?.identityID, nameChanged || wantedSignature != serverSignature {
+			let accepted = await Self.updateIdentity(account, secret: credentials.load(accountId: account.id), id: id, name: nameIsManaged ? nil : name, signature: wantedSignature)
 			guard generation[account.id, default: 0] == before else { return nil }
 			remote[account.id]?.editable = accepted
 			if accepted {
-				remote[account.id]?.name = name; remote[account.id]?.signature = wantedSignature
+				if !nameIsManaged { remote[account.id]?.name = name }
+				remote[account.id]?.signature = wantedSignature
 			} else {
 				note = "Your server doesn't allow changes here, so they are kept on this Mac."
 			}
 		}
 		let accepted = remote[account.id]?.editable == true
 		var entry = entries[account.id] ?? Entry()
-		entry.name = accepted || name.isEmpty || name == serverName ? nil : name
+		if !nameIsManaged { entry.name = accepted || name.isEmpty || name == serverName ? nil : name }
 		entry.signature = accepted || wantedSignature.isEmpty || wantedSignature == serverSignature ? nil : wantedSignature
-		entries[account.id] = entry.name == nil && entry.signature == nil ? nil : entry
+		entries[account.id] = entry.name == nil && entry.signature == nil && entry.workspaceProfileName == nil ? nil : entry
 		persist()
 		return note
 	}
@@ -187,6 +202,7 @@ final class AccountProfiles {
 		var api: URL
 		var accountID: String
 		var secret: String
+		var workspaceProfileName: String?
 	}
 
 	private nonisolated static func session(for account: Account, secret: String?) async -> Session? {
@@ -205,7 +221,8 @@ final class AccountProfiles {
 			  let api = (json["apiUrl"] as? String).flatMap({ URL(string: $0, relativeTo: url)?.absoluteURL }), MailOrigin.same(url, api) else { return nil }
 		let primary = json["primaryAccounts"] as? [String: String]
 		guard let accountID = primary?["urn:ietf:params:jmap:mail"] ?? (json["accounts"] as? [String: Any])?.keys.first else { return nil }
-		return Session(api: api, accountID: accountID, secret: secret)
+		return Session(api: api, accountID: accountID, secret: secret,
+					   workspaceProfileName: (json["sentluProfileName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
 	}
 
 	private nonisolated static func call(_ session: Session, _ method: String, _ args: [String: Any]) async -> [String: Any]? {
@@ -229,9 +246,11 @@ final class AccountProfiles {
 	}
 
 	/// Whether the server applied the change.
-	private nonisolated static func updateIdentity(_ account: Account, secret: String?, id: String, name: String, signature: String) async -> Bool {
+	private nonisolated static func updateIdentity(_ account: Account, secret: String?, id: String, name: String?, signature: String) async -> Bool {
+		var patch = ["textSignature": signature]
+		patch["name"] = name
 		guard let session = await session(for: account, secret: secret),
-			  let result = await call(session, "Identity/set", ["update": [id: ["name": name, "textSignature": signature]]]) else { return false }
+			  let result = await call(session, "Identity/set", ["update": [id: patch]]) else { return false }
 		return (result["updated"] as? [String: Any])?[id] != nil
 	}
 }

@@ -42,17 +42,10 @@ struct SettingsView: View {
 
 /// A titled card of rows. Rows are separated with `SettingsDivider`, and each brings its own
 /// vertical padding, so a single row and a long list both sit evenly.
-/// Set by an open dropdown so its group is drawn above the groups after it.
-private struct OpenDropdownKey: PreferenceKey {
-	static let defaultValue = false
-	static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
-}
-
 struct SettingsGroup<Content: View>: View {
 	var title: String
 	var footer: String?
 	@ViewBuilder var content: Content
-	@State private var hasOpenDropdown = false
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 8) {
@@ -65,8 +58,6 @@ struct SettingsGroup<Content: View>: View {
 				Text(footer).font(Typography.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 			}
 		}
-		.onPreferenceChange(OpenDropdownKey.self) { hasOpenDropdown = $0 }
-		.zIndex(hasOpenDropdown ? 10 : 0)
 	}
 }
 
@@ -105,187 +96,128 @@ private struct SettingsToggle: View {
 	}
 }
 
-/// A choice drawn as its current value and a chevron; opening it drops a card like the account
-/// dropdown's, with a check on the chosen row.
 struct SettingsPicker<Value: Hashable>: View {
 	var title: String
 	var options: [(label: String, value: Value)]
 	@Binding var selection: Value
-	/// For lists fetched on demand: shown instead of the options, as skeleton rows, while they load.
-	var isLoading = false
-	/// Called each time the dropdown opens, so a list can start loading then.
-	var onOpen: (() -> Void)?
-	var maxHeight: CGFloat = 280
-	/// The label when `selection` is not among the options (yet).
-	var fallbackLabel: String?
-	var dropdownWidth: CGFloat = 190
-	@State private var isOpen = false
-	@State private var isHovering = false
-	@State private var query = ""
-
-	/// The options whose label contains what was typed, all of them when nothing was.
-	private var matches: [Int] {
-		let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-		guard !q.isEmpty else { return Array(options.indices) }
-		return options.indices.filter { options[$0].label.lowercased().contains(q) }
-	}
-
-	private var selectedIndex: Int? { options.firstIndex { $0.value == selection } }
-
-	private var currentLabel: String { options.first { $0.value == selection }?.label ?? fallbackLabel ?? "" }
+	@State private var searching = false
 
 	var body: some View {
 		SettingsRow {
 			Text(title).font(Typography.body)
 			Spacer(minLength: 12)
-			Button {
-				withAnimation(.snappy(duration: 0.2)) { isOpen.toggle() }
-				if isOpen { onOpen?() }
-			} label: {
-				HStack(spacing: 6) {
-					Text(currentLabel).font(Typography.body).lineLimit(1).truncationMode(.middle)
-					HIcon(.chevronDown, size: 12).foregroundStyle(.secondary)
-						.rotationEffect(.degrees(isOpen ? 180 : 0))
+			if options.count > 8 {
+				Button { searching = true } label: { HIcon(.search, size: 14) }
+					.buttonStyle(.borderless).accessibilityLabel("Search").help("Search \(title)")
+			}
+			Picker(title, selection: $selection) {
+				ForEach(options, id: \.value) { option in
+					Text(option.label).tag(option.value)
 				}
-				.padding(.horizontal, 8).padding(.vertical, 4)
-				.background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(isHovering || isOpen ? AppTheme.rowHighlight : .clear))
-				.contentShape(Rectangle())
 			}
-			.buttonStyle(.plain)
-			.onHover { isHovering = $0 }
-			.overlay(alignment: .topTrailing) {
-				if isOpen { dropdown.offset(y: 32) }
-			}
-			// A click anywhere else closes it.
-			.clickAway(isActive: isOpen) { withAnimation(.snappy(duration: 0.2)) { isOpen = false } }
+			.pickerStyle(.menu)
+			.labelsHidden()
 		}
-		.zIndex(isOpen ? 10 : 0)
-		.preference(key: OpenDropdownKey.self, value: isOpen)
-		.onChange(of: isOpen) { _, _ in query = "" }
-	}
-
-	private var dropdown: some View {
-		DropdownCard(width: dropdownWidth) {
-			if isLoading {
-				DropdownScroll(maxHeight: maxHeight) {
-					ForEach(0..<5, id: \.self) { _ in
-						SkeletonBar(height: 12).padding(.horizontal, 10).padding(.vertical, 9)
-					}
-				}
-			} else {
-				// Worked out once here: asking per row would scan the whole list for every row.
-				let shown = matches
-				if options.count > 8 {
-					DropdownSearchField(text: $query) {
-						if let first = shown.first { selection = options[first].value; withAnimation(.snappy(duration: 0.2)) { isOpen = false } }
-					}
-				}
-				DropdownScroll(maxHeight: maxHeight, target: query.isEmpty ? selectedIndex.map(String.init) : nil) {
-					if shown.isEmpty { DropdownNoResults() }
-					ForEach(shown, id: \.self) { index in
-						DropdownRow(label: options[index].label, isSelected: options[index].value == selection) {
-							selection = options[index].value
-							withAnimation(.snappy(duration: 0.2)) { isOpen = false }
-						}
-						.id(String(index))
-					}
-				}
-			}
+		.sheet(isPresented: $searching) {
+			ChoiceSearch(title: title, options: options) { selection = $0; searching = false }
 		}
 	}
 }
 
-/// A model choice. With one provider the dropdown lists its models; with several it lists the
-/// providers first, and choosing one swaps the list for that provider's models.
-private struct ModelPickerRow: View {
+private struct ChoiceSearch<Value: Hashable>: View {
 	var title: String
-	var providers: [AIProviderConfig]
-	var selection: AISettings.ModelChoice?
-	/// When set, a first row that clears the choice (nil), labelled with this.
-	var defaultLabel: String?
-	var onSelect: (AISettings.ModelChoice?) -> Void
+	var options: [(label: String, value: Value)]
+	var choose: (Value) -> Void
 
-	@State private var isOpen = false
-	@State private var isHovering = false
-	@State private var drilled: String?
+	@Environment(\.dismiss) private var dismiss
 	@State private var query = ""
+	@FocusState private var focused: Bool
 
-	private var multiple: Bool { providers.count > 1 }
-
-	private var currentLabel: String {
-		guard let selection else { return defaultLabel ?? "" }
-		let name = providers.first { $0.id == selection.providerID }?.name
-		return multiple ? "\(name.map { $0 + " · " } ?? "")\(selection.model)" : selection.model
+	private var matches: [(label: String, value: Value)] {
+		options.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) }
 	}
 
 	var body: some View {
-		SettingsRow {
-			Text(title).font(Typography.body)
-			Spacer(minLength: 12)
-			Button {
-				withAnimation(.snappy(duration: 0.2)) { isOpen.toggle() }
-			} label: {
-				HStack(spacing: 6) {
-					Text(currentLabel).font(Typography.body).lineLimit(1).truncationMode(.middle)
-						.frame(maxWidth: 300, alignment: .trailing).fixedSize(horizontal: true, vertical: false)
-					HIcon(.chevronDown, size: 12).foregroundStyle(.secondary).rotationEffect(.degrees(isOpen ? 180 : 0))
+		VStack(alignment: .leading, spacing: 10) {
+			TextField("Search \(title)", text: $query)
+				.focused($focused)
+				.onSubmit { if let first = matches.first { choose(first.value) } }
+			List(matches, id: \.value) { item in
+				Button { choose(item.value) } label: {
+					Text(item.label).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
 				}
-				.padding(.horizontal, 8).padding(.vertical, 4)
-				.background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(isHovering || isOpen ? AppTheme.rowHighlight : .clear))
-				.contentShape(Rectangle())
+				.buttonStyle(.plain)
 			}
-			.buttonStyle(.plain)
-			.onHover { isHovering = $0 }
-			.overlay(alignment: .topTrailing) {
-				if isOpen { dropdown.offset(y: 32) }
-			}
-			.clickAway(isActive: isOpen) { close() }
+			HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction) }
 		}
-		.zIndex(isOpen ? 10 : 0)
-		.preference(key: OpenDropdownKey.self, value: isOpen)
-		.onChange(of: isOpen) { _, _ in drilled = nil; query = "" }
+		.padding().frame(width: 380, height: 340)
+		.onAppear { focused = true }
+	}
+}
+
+struct ModelChoiceMenu: View {
+	var title: String
+	var providers: [AIProviderConfig]
+	var selection: AISettings.ModelChoice?
+	var defaultLabel: String?
+	var manage: (() -> Void)?
+	var onSelect: (AISettings.ModelChoice?) -> Void
+
+	@State private var searching = false
+
+	private var currentLabel: String {
+		guard let selection else { return defaultLabel ?? title }
+		guard providers.count > 1, let provider = providers.first(where: { $0.id == selection.providerID }) else { return selection.model }
+		return "\(provider.name) · \(selection.model)"
 	}
 
-	private func close() { withAnimation(.snappy(duration: 0.2)) { isOpen = false } }
-
-	private func choose(_ choice: AISettings.ModelChoice?) {
-		onSelect(choice)
-		close()
+	var body: some View {
+		Menu {
+			if let defaultLabel {
+				Toggle(defaultLabel, isOn: Binding(get: { selection == nil }, set: { _ in onSelect(nil) }))
+				Divider()
+			}
+			ForEach(providers) { provider in
+				if providers.count > 1 {
+					Menu(provider.name) { models(provider) }
+				} else {
+					models(provider)
+				}
+			}
+			if providers.count > 1 || (providers.first?.choices.count ?? 0) > 8 {
+				Divider()
+				Button("Search Models…") { searching = true }
+			}
+			if let manage {
+				Divider()
+				Button("Manage Providers…", action: manage)
+			}
+		} label: {
+			Text(currentLabel).lineLimit(1).truncationMode(.middle)
+		}
+		.accessibilityLabel(title)
+		.accessibilityValue(currentLabel)
+		.sheet(isPresented: $searching) {
+			let options = providers.flatMap { provider in
+				provider.choices.map { model in
+					(label: providers.count > 1 ? "\(provider.name) · \(model)" : model,
+					 value: AISettings.ModelChoice(providerID: provider.id, model: model))
+				}
+			}
+			ChoiceSearch(title: "Models", options: options) { onSelect($0); searching = false }
+		}
 	}
 
-	private var dropdown: some View {
-		DropdownCard(width: 240) {
-			if let defaultLabel, drilled == nil {
-				DropdownRow(label: defaultLabel, isSelected: selection == nil) { choose(nil) }
-			}
-			if multiple && drilled == nil {
-				ForEach(providers) { provider in
-					DropdownRow(label: provider.name, isSelected: selection?.providerID == provider.id, trailing: .chevronRight) {
-						withAnimation(.snappy(duration: 0.2)) { query = ""; drilled = provider.id }
-					}
-				}
-			} else if let provider = providers.first(where: { $0.id == drilled }) ?? (multiple ? nil : providers.first) {
-				let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-				let models = q.isEmpty ? provider.choices : provider.choices.filter { $0.lowercased().contains(q) }
-				if multiple {
-					DropdownRow(label: provider.name, icon: .arrowLeft) { withAnimation(.snappy(duration: 0.2)) { drilled = nil } }
-					DropdownDivider()
-				}
-				if provider.choices.count > 8 {
-					DropdownSearchField(text: $query) {
-						if let first = models.first { choose(.init(providerID: provider.id, model: first)) }
-					}
-				}
-				let current = selection?.providerID == provider.id ? selection?.model : nil
-				DropdownScroll(maxHeight: 220, target: q.isEmpty ? current : nil) {
-					if models.isEmpty { DropdownNoResults() }
-					ForEach(models, id: \.self) { model in
-						DropdownRow(label: model, isSelected: model == current) { choose(.init(providerID: provider.id, model: model)) }
-							.id(model)
-					}
-				}
-			}
+	private func models(_ provider: AIProviderConfig) -> some View {
+		ForEach(provider.choices, id: \.self) { model in
+			Toggle(model, isOn: Binding(
+				get: { selection?.providerID == provider.id && selection?.model == model },
+				set: { _ in select(provider, model) }))
 		}
+	}
+
+	private func select(_ provider: AIProviderConfig, _ model: String) {
+		onSelect(.init(providerID: provider.id, model: model))
 	}
 }
 
@@ -469,7 +401,7 @@ private struct OrganizeTab: View {
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 22) {
-			SettingsGroup(title: "Views", footer: "On: listed below Today for everything in the account dropdown. Off: listed in the section of each inbox instead.") {
+			SettingsGroup(title: "Views", footer: "Choose which views appear at the top of the sidebar. To see a hidden view, select an inbox in the account menu.") {
 				ForEach(Array(UnifiedViewKind.allCases.enumerated()), id: \.element.id) { index, kind in
 					if index > 0 { SettingsDivider() }
 					SettingsRow {
@@ -674,6 +606,10 @@ private struct AccountSettingsRow: View {
 			}
 		}
 		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+		.task(id: locked) {
+			guard !locked, WorkspaceAccountAvatar.supports(account) else { return }
+			store.avatars.load(key: AvatarCache.key(account: account.id), account: account, mailboxID: nil, email: account.email, refresh: true)
+		}
 	}
 }
 
@@ -700,15 +636,22 @@ private struct AccountDetail: View {
 	@State private var loaded = false
 	@State private var saving = false
 	@State private var note: String?
+	@State private var pictureNote: String?
 
 	private var profiles: AccountProfiles { store.profiles }
 	private var key: String { AvatarCache.key(account: account.id) }
+	private var workspacePicture: Bool { WorkspaceAccountAvatar.supports(account) }
+	private var updatingPicture: Bool { store.avatars.isUpdatingWorkspacePicture(key) }
+	private var canRemovePicture: Bool {
+		store.avatars.images[key] != nil && (workspacePicture || store.avatars.hasLocal(key))
+	}
 	private var remote: AccountProfiles.Remote? { profiles.remote[account.id] }
 	private var savedName: String { store.accountName(account) }
+	private var workspaceManagesName: Bool { profiles.workspaceManagesName(account) }
 	private var savedSignature: String { profiles.signature(account.id) }
 
 	private var isDirty: Bool {
-		name.trimmingCharacters(in: .whitespacesAndNewlines) != savedName
+		(!workspaceManagesName && name.trimmingCharacters(in: .whitespacesAndNewlines) != savedName)
 			|| (sender != nil ? editedValue != sender?.value : signature.trimmingCharacters(in: .whitespacesAndNewlines) != savedSignature)
 	}
 
@@ -725,25 +668,31 @@ private struct AccountDetail: View {
 			.buttonStyle(.plain)
 
 			HStack(spacing: 16) {
-				ProfileAvatar(key: key, name: name.isEmpty ? savedName : name, size: 72)
+				ProfileAvatar(key: key, name: workspaceManagesName || name.isEmpty ? savedName : name, size: 72)
 				VStack(alignment: .leading, spacing: 8) {
 					Text(account.email).font(Typography.meta).foregroundStyle(.secondary).lineLimit(1)
 					HStack(spacing: 8) {
 						Button("Choose Picture…", action: choosePicture).buttonStyle(.pill)
-						if store.avatars.hasLocal(key) {
-							Button("Remove") { store.avatars.removeLocal(key: key); store.loadAvatars(for: account) }.buttonStyle(.pill)
+						if canRemovePicture {
+							Button("Remove Picture", action: removePicture).buttonStyle(.pill)
 						}
+						if updatingPicture { ProgressView().controlSize(.small) }
+					}
+					.disabled(updatingPicture)
+					if let pictureNote {
+						Text(pictureNote).font(Typography.meta).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
 					}
 				}
 				Spacer(minLength: 0)
 			}
 
-			SettingsGroup(title: "Profile") {
+			SettingsGroup(title: "Profile", footer: workspaceManagesName ? "A Workspace administrator can change your profile name under Accounts." : nil) {
 				SettingsRow {
 					Text("Name").font(Typography.body)
 					Spacer(minLength: 12)
-					TextField("Your name", text: $name)
+					TextField("Your name", text: workspaceManagesName ? .constant(savedName) : $name)
 						.textFieldStyle(.plain).multilineTextAlignment(.trailing).font(Typography.body)
+						.disabled(workspaceManagesName)
 				}
 				SettingsDivider()
 				SettingsRow {
@@ -764,15 +713,13 @@ private struct AccountDetail: View {
 					SettingsPicker(
 						title: "Sender",
 						options: senders.map { ($0.email, $0.id) },
-						selection: Binding(get: { sender.id }, set: { id in senderID = id; fillSignature() }),
-						dropdownWidth: 300)
+						selection: Binding(get: { sender.id }, set: { id in senderID = id; fillSignature() }))
 						.disabled(saving)
 					SettingsDivider()
 					SettingsPicker(
 						title: "Signature",
 						options: [("Use mailbox signature", "inherit"), ("Custom signature", "custom"), ("No signature", "none")],
-						selection: $signatureMode,
-						dropdownWidth: 220)
+						selection: $signatureMode)
 						.disabled(!sender.editable || saving)
 					if signatureMode == "inherit" {
 						let preview = PreviewText.plain(sender.inherited).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -853,7 +800,7 @@ private struct AccountDetail: View {
 					return
 				}
 			}
-			let result = sender == nil || name != savedName
+			let result = sender == nil || (!workspaceManagesName && name != savedName)
 				? await profiles.save(account, name: name, signature: sender == nil ? signature : savedSignature) : nil
 			fill()
 			note = result
@@ -866,7 +813,36 @@ private struct AccountDetail: View {
 		panel.allowsMultipleSelection = false
 		panel.message = "Choose a picture for \(savedName)"
 		guard panel.runModal() == .OK, let url = panel.url else { return }
-		if !store.avatars.setLocal(key: key, from: url) { note = "That file couldn't be read as a picture." }
+		pictureNote = nil
+		if workspacePicture {
+			updateWorkspacePicture(url)
+		} else {
+			Task { if !(await store.avatars.setLocal(key: key, from: url)) { pictureNote = "Couldn’t open this picture." } }
+		}
+	}
+
+	private func removePicture() {
+		pictureNote = nil
+		if workspacePicture {
+			updateWorkspacePicture(nil)
+		} else {
+			store.avatars.removeLocal(key: key)
+			store.loadAvatars(for: account)
+		}
+	}
+
+	private func updateWorkspacePicture(_ source: URL?) {
+		Task {
+			do {
+				try await store.avatars.updateWorkspacePicture(for: account, source: source)
+			} catch AvatarCache.WorkspaceUpdateError.invalidPicture {
+				pictureNote = "Couldn’t open this picture."
+			} catch is CancellationError {
+				return
+			} catch {
+				pictureNote = source == nil ? "Couldn’t remove your picture from Workspace." : "Couldn’t save your picture to Workspace."
+			}
+		}
 	}
 }
 
@@ -924,16 +900,23 @@ private struct AISettingsPage: View {
 	private var modelsGroup: some View {
 		let activeChoice = ai.active.map { AISettings.ModelChoice(providerID: $0.id, model: $0.model) }
 		return SettingsGroup(title: "Models", footer: "AI Writer follows the assistant's model unless you pick one for it. Each custom prompt is added to that feature's instructions.") {
-			ModelPickerRow(
-				title: "AI Chat", providers: ai.readyProviders, selection: activeChoice,
-				onSelect: { if let c = $0 { ai.select(providerID: c.providerID, model: c.model) } })
+			SettingsRow {
+				Text("AI Chat").font(Typography.body)
+				Spacer(minLength: 12)
+				ModelChoiceMenu(title: "AI Chat", providers: ai.readyProviders, selection: activeChoice) { choice in
+					if let choice { ai.select(providerID: choice.providerID, model: choice.model) }
+				}
+			}
 			SettingsDivider()
 			promptField("Custom prompt for AI Chat, such as “Be concise and sign off with Thanks, Sam”",
 						text: Binding(get: { ai.instructions }, set: { ai.instructions = $0 }))
 			SettingsDivider()
-			ModelPickerRow(
-				title: "AI Writer", providers: ai.readyProviders, selection: ai.writerChoice,
-				defaultLabel: "Same as AI Chat", onSelect: { ai.selectWriter($0) })
+			SettingsRow {
+				Text("AI Writer").font(Typography.body)
+				Spacer(minLength: 12)
+				ModelChoiceMenu(title: "AI Writer", providers: ai.readyProviders, selection: ai.writerChoice,
+								defaultLabel: "Same as AI Chat", onSelect: { ai.selectWriter($0) })
+			}
 			SettingsDivider()
 			promptField("Custom prompt for AI Writer, such as “Friendly, short paragraphs, no jargon”",
 						text: Binding(get: { ai.writerInstructions }, set: { ai.writerInstructions = $0 }))
@@ -965,9 +948,6 @@ private struct ProviderEditor: View {
 	var save: () -> Void
 	var cancel: () -> Void
 
-	/// The Model dropdown's list height before it scrolls.
-	private static let modelListHeight: CGFloat = 180
-
 	@State private var loading = false
 	@State private var error: String?
 	/// Listing failed, so the model is typed by hand.
@@ -992,10 +972,7 @@ private struct ProviderEditor: View {
 						Text("\(config.models.count) models available.").font(Typography.meta).foregroundStyle(.secondary)
 					}
 				}
-				// Room for the dropdowns to open downward inside the sheet. The Model dropdown opens from
-				// the form's last row, so it needs its list, search field and padding below the
-				// form, however many rows the service adds above it. That also covers the Service list.
-				.frame(maxWidth: .infinity, minHeight: Self.modelListHeight + 50, alignment: .topLeading)
+				.frame(maxWidth: .infinity, alignment: .leading)
 			}
 		} footer: {
 			HStack(spacing: 8) {
@@ -1060,13 +1037,15 @@ private struct ProviderEditor: View {
 					TextField(config.preset.defaultModel.isEmpty ? "Model name" : config.preset.defaultModel, text: $config.model)
 						.textFieldStyle(.plain).multilineTextAlignment(.trailing).font(Typography.body)
 				}
+			} else if config.models.isEmpty {
+				SettingsRow {
+					Text("Model").font(Typography.body)
+					Spacer()
+					Button(config.model.isEmpty ? "Choose Model…" : config.model) { Task { await loadIfNeeded() } }
+						.disabled(loading)
+				}
 			} else {
-				// Opening it fetches the list the first time; later opens reuse what was fetched.
-				SettingsPicker(
-					title: "Model", options: config.choices.map { ($0, $0) }, selection: $config.model,
-					isLoading: config.models.isEmpty, onOpen: { Task { await loadIfNeeded() } },
-					maxHeight: Self.modelListHeight, fallbackLabel: config.model
-				)
+				SettingsPicker(title: "Model", options: config.choices.map { ($0, $0) }, selection: $config.model)
 			}
 		}
 	}
@@ -1163,6 +1142,15 @@ private struct AboutSettings: View {
 				Spacer(minLength: 16)
 				Text(MailStore.dataDirectoryDescription).font(Typography.meta).foregroundStyle(.secondary)
 					.lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+			}
+			if let license = Bundle.main.url(forResource: "Solar-LICENSE", withExtension: "txt") {
+				SettingsDivider()
+				SettingsRow {
+					Text("Interface icons").font(Typography.body)
+					Spacer(minLength: 16)
+					Button("Solar Linear by 480 Design") { NSWorkspace.shared.open(license) }
+						.buttonStyle(.link)
+				}
 			}
 		}
 		if let release = updater.available {

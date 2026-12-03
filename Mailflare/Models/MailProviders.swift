@@ -85,7 +85,7 @@ struct MailProvider: Identifiable, Hashable {
 
 enum MailProviders {
 	static let workspaceHost = "workspace.sentlu.com"
-	static let sentlu = MailProvider(id: "sentlu", name: "Sentlu Workspace", color: 0x285ED7, kind: .sentlu, username: .email, domains: [])
+	static let sentlu = MailProvider(id: "sentlu", name: "Sentlu Workspace", color: 0x2240FC, kind: .sentlu, username: .email, domains: [])
 	static let custom = MailProvider(id: "custom", name: "Other mail server", color: 0x757575, kind: .custom, username: .email, domains: [])
 
 	/// Common providers with their published IMAP and SMTP settings.
@@ -130,14 +130,16 @@ enum MailProviders {
 	}
 }
 
-/// A coloured letter badge standing in for a provider's logo.
+/// Sentlu's mark or a letter badge for other providers.
 struct ProviderBadge: View {
 	let provider: MailProvider
 	var size: CGFloat = 26
 
 	var body: some View {
 		Group {
-			if provider.id == "custom" {
+			if provider.kind == .sentlu {
+				Image("SentluAccountAvatar").resizable().scaledToFit()
+			} else if provider.id == "custom" {
 				Text("···").font(.system(size: size * 0.5, weight: .bold))
 			} else {
 				Text(provider.initial).font(.system(size: size * 0.5, weight: .semibold))

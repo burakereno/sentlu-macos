@@ -16,7 +16,7 @@ exec 9>>build/.sentlu-build.lock
 ./script/prepare_core.sh --locked 9>&-
 ./script/build_core.sh release 9>&-
 derived="$PWD/.build/ReleaseDerivedData"
-xcodebuild -project Mailflare.xcodeproj -scheme Mailflare -configuration Release \
+xcodebuild -project Sentlu.xcodeproj -scheme Sentlu -configuration Release \
     -destination "generic/platform=macOS" -derivedDataPath "$derived" \
     "ARCHS=arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
     "MARKETING_VERSION=$APP_VERSION" "CURRENT_PROJECT_VERSION=$APP_BUILD_NUMBER" \

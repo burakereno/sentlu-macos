@@ -59,7 +59,13 @@ enum MarkAlign: String, CaseIterable, Identifiable {
 	case left, center, right
 	var id: String { rawValue }
 	var alignment: TextAlignment { switch self { case .left: .leading; case .center: .center; case .right: .trailing } }
-	var symbol: String { "text.align\(rawValue)" }
+	var icon: AppIcon {
+		switch self {
+		case .left: .alignLeft
+		case .center: .alignCenter
+		case .right: .alignRight
+		}
+	}
 	var frameAlignment: Alignment { switch self { case .left: .leading; case .center: .center; case .right: .trailing } }
 }
 
@@ -429,17 +435,17 @@ struct ImageEditorView: View {
 	private var toolbar: some View {
 		HStack(spacing: 8) {
 			if let model {
-				iconButton("arrow.uturn.backward", "Undo", active: false) { model.undo(); cropRect = nil }
+				iconButton(.undo, "Undo", active: false) { model.undo(); cropRect = nil }
 					.opacity(model.canUndo ? 1 : 0.35).disabled(!model.canUndo)
 				Divider().frame(height: 22).padding(.horizontal, 4)
-				toolButton(.crop, "crop", "Crop", model)
-				toolButton(.arrow, "arrow.up.right", "Arrow", model)
-				toolButton(.text, "textformat", "Text", model)
+				toolButton(.crop, .crop, "Crop", model)
+				toolButton(.arrow, .arrowUpRight, "Arrow", model)
+				toolButton(.text, .text, "Text", model)
 				Spacer(minLength: 12)
 				if model.tool == .crop {
-					frameButton(.square, "square", "Square (1:1)", model)
-					frameButton(.portrait, "rectangle.portrait", "Portrait (3:4)", model)
-					frameButton(.landscape, "rectangle", "Landscape (4:3)", model)
+					frameButton(.square, .square, "Square (1:1)", model)
+					frameButton(.portrait, .rectangle, "Portrait (3:4)", model)
+					frameButton(.landscape, .rectangle, "Landscape (4:3)", model)
 					if let rect = cropRect {
 						Button("Apply Crop") { model.crop(to: rect); cropRect = nil }
 							.buttonStyle(.pillProminent)
@@ -453,20 +459,20 @@ struct ImageEditorView: View {
 	}
 
 	/// Locks the crop area to a ratio; pressing the active one frees it again.
-	private func frameButton(_ frame: CropFrame, _ symbol: String, _ help: String, _ model: ImageEditorModel) -> some View {
-		iconButton(symbol, help, active: cropFrame == frame) {
+	private func frameButton(_ frame: CropFrame, _ icon: AppIcon, _ help: String, _ model: ImageEditorModel) -> some View {
+		iconButton(icon, help, active: cropFrame == frame, rotation: frame == .portrait ? .degrees(90) : .zero) {
 			cropFrame = cropFrame == frame ? .free : frame
 			applyFrame(CGRect(origin: .zero, size: model.size))
 		}
 	}
 
 	/// A flat icon button; `active` keeps a soft highlight behind it.
-	private func iconButton(_ symbol: String, _ help: String, active: Bool, size: CGFloat = 36, action: @escaping () -> Void) -> some View {
-		EditorIconButton(symbol: symbol, help: help, active: active, size: size, action: action)
+	private func iconButton(_ icon: AppIcon, _ help: String, active: Bool, size: CGFloat = 36, rotation: Angle = .zero, action: @escaping () -> Void) -> some View {
+		EditorIconButton(icon: icon, help: help, active: active, size: size, rotation: rotation, action: action)
 	}
 
-	private func toolButton(_ tool: EditorTool, _ symbol: String, _ help: String, _ model: ImageEditorModel) -> some View {
-		iconButton(symbol, help, active: model.tool == tool) {
+	private func toolButton(_ tool: EditorTool, _ icon: AppIcon, _ help: String, _ model: ImageEditorModel) -> some View {
+		iconButton(icon, help, active: model.tool == tool) {
 			model.tool = tool
 			if tool != .crop { cropRect = nil }
 		}
@@ -847,14 +853,14 @@ struct ImageEditorView: View {
 		return VStack(alignment: .leading, spacing: 14) {
 			if model.selectedTextIndex != nil { selectionHeader("Text", model) } else { Text("Text").font(.system(size: 13, weight: .semibold)) }
 			HStack(spacing: 2) {
-				iconButton("bold", "Bold", active: style.wrappedValue.bold, size: 28) { style.wrappedValue.bold.toggle() }
-				iconButton("italic", "Italic", active: style.wrappedValue.italic, size: 28) { style.wrappedValue.italic.toggle() }
-				iconButton("underline", "Underline", active: style.wrappedValue.underline, size: 28) { style.wrappedValue.underline.toggle() }
+				iconButton(.bold, "Bold", active: style.wrappedValue.bold, size: 28) { style.wrappedValue.bold.toggle() }
+				iconButton(.italic, "Italic", active: style.wrappedValue.italic, size: 28) { style.wrappedValue.italic.toggle() }
+				iconButton(.underline, "Underline", active: style.wrappedValue.underline, size: 28) { style.wrappedValue.underline.toggle() }
 				Divider().frame(height: 18).padding(.horizontal, 3)
 				SizeMenu(options: TextMark.sizes, selection: style.size)
 				Divider().frame(height: 18).padding(.horizontal, 3)
 				ForEach(MarkAlign.allCases) { a in
-					iconButton(a.symbol, "Align \(a.rawValue)", active: style.wrappedValue.align == a, size: 28) { style.wrappedValue.align = a }
+					iconButton(a.icon, "Align \(a.rawValue)", active: style.wrappedValue.align == a, size: 28) { style.wrappedValue.align = a }
 				}
 			}
 			VStack(alignment: .leading, spacing: 6) {
@@ -932,7 +938,7 @@ struct ImageEditorView: View {
 }
 
 
-/// A dropdown drawn like an input: its label on one row, the field on the next.
+/// A labeled choice in the image editor.
 private struct FieldPicker<T: Hashable>: View {
 	let title: String
 	let options: [T]
@@ -942,25 +948,10 @@ private struct FieldPicker<T: Hashable>: View {
 	var body: some View {
 		VStack(alignment: .leading, spacing: 4) {
 			Text(title).font(.system(size: 13)).foregroundStyle(.secondary)
-			Menu {
-				ForEach(options, id: \.self) { option in
-					Button { selection = option } label: {
-						if option == selection { Label(label(option), systemImage: "checkmark") } else { Text(label(option)) }
-					}
-				}
-			} label: {
-				HStack {
-					Text(label(selection)).font(.system(size: 13)).lineLimit(1)
-					Spacer(minLength: 4)
-					Image(systemName: "chevron.up.chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
-				}
-				.padding(.horizontal, 12).padding(.vertical, 8)
-				.frame(maxWidth: .infinity)
-				.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-				.overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AppTheme.composerStroke, lineWidth: 1))
-				.contentShape(Rectangle())
+			Picker(title, selection: $selection) {
+				ForEach(options, id: \.self) { option in Text(label(option)).tag(option) }
 			}
-			.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+			.pickerStyle(.menu).labelsHidden()
 		}
 	}
 }
@@ -1068,16 +1059,18 @@ private extension View {
 
 /// A flat icon button with the app's own tooltip (the system's `.help` is not reliable in this window).
 private struct EditorIconButton: View {
-	let symbol: String
+	let icon: AppIcon
 	let help: String
 	let active: Bool
 	let size: CGFloat
+	let rotation: Angle
 	let action: () -> Void
 	@State private var hovering = false
 
 	var body: some View {
 		Button(action: action) {
-			Image(systemName: symbol).font(.system(size: size * 0.45))
+			HIcon(icon, size: size * 0.45)
+				.rotationEffect(rotation)
 				.frame(width: size, height: size - 4)
 				.background(
 					active ? Color.accentColor.opacity(0.25) : hovering ? AppTheme.railSelection.opacity(0.6) : .clear,
@@ -1098,23 +1091,10 @@ private struct SizeMenu: View {
 	@Binding var selection: CGFloat
 
 	var body: some View {
-		Menu {
-			ForEach(options, id: \.self) { size in
-				Button { selection = size } label: {
-					if size == selection { Label("\(Int(size))", systemImage: "checkmark") } else { Text("\(Int(size))") }
-				}
-			}
-		} label: {
-			HStack(spacing: 3) {
-				Text("\(Int(selection))").font(.system(size: 13)).monospacedDigit()
-				Image(systemName: "chevron.up.chevron.down").font(.system(size: 8)).foregroundStyle(.secondary)
-			}
-			.padding(.horizontal, 6).frame(width: 50, height: 24)
-			.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-			.overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AppTheme.composerStroke, lineWidth: 1))
-			.contentShape(Rectangle())
+		Picker("Font size", selection: $selection) {
+			ForEach(options, id: \.self) { size in Text("\(Int(size))").tag(size) }
 		}
-		.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+		.pickerStyle(.menu).labelsHidden().controlSize(.small)
 	}
 }
 
@@ -1126,7 +1106,7 @@ private struct DeleteCircleButton: View {
 
 	var body: some View {
 		Button(action: action) {
-			Image(systemName: "trash").font(.system(size: 11))
+			HIcon(.trash, size: 11)
 				.frame(width: 24, height: 24)
 				.background(Circle().fill(hovering ? AppTheme.railSelection.opacity(0.7) : .clear))
 				.contentShape(Circle())

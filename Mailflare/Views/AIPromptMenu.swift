@@ -1,9 +1,6 @@
 import SwiftUI
 import MailflareCore
 
-/// The AI button at the start of the reply box's toolbar. It opens a list of prompts above the button,
-/// its bottom edge on the button's top; choosing one rewrites the reply with it. The last row adds a
-/// prompt of the user's own.
 struct AIPromptMenu: View {
 	@Environment(MailStore.self) private var store
 
@@ -11,46 +8,49 @@ struct AIPromptMenu: View {
 	/// The reply as it stands, as HTML.
 	let html: String
 	let message: MessageSummary
-	var iconSize: CGFloat
-	/// Shared with the reply box, which must not fold while the list is open or a rewrite is running.
+	/// Keep the reply expanded while the prompt editor is open or a rewrite is running.
 	@Binding var isOpen: Bool
 	@Binding var isRunning: Bool
 
 	/// The popup for a new prompt (nil target) or an edited one.
-	@State private var showEditor = false
 	@State private var editTarget: AIPrompt?
 	@State private var task: Task<Void, Never>?
-	@State private var anchor: CGRect = .zero
-
-	private var library: AIPromptLibrary { store.aiPrompts }
-
 	var body: some View {
-		TitlebarIconButton(
-			icon: .sparkles, help: isRunning ? "Rewriting…" : "Rewrite with AI",
-			isActive: isOpen, isEnabled: !isRunning, iconSize: iconSize, isLoading: isRunning
-		) { withAnimation(.snappy(duration: 0.2)) { isOpen.toggle() } }
-		.onGeometryChange(for: CGRect.self) { $0.frame(in: .named("mailflareRoot")) } action: { anchor = $0; if isOpen { present() } }
-		// The list is drawn by the window's root view, so nothing can cover it.
-		.onChange(of: isOpen) { _, open in if open { present() } else { store.overlayMenu = nil } }
-		.onDisappear { store.overlayMenu = nil }
-		.sheet(isPresented: $showEditor) { AIPromptEditor(editing: editTarget) }
-	}
-
-	private func present() {
-		store.overlayMenu = MailStore.OverlayMenu(
-			anchor: anchor,
-			content: AnyView(AIPromptList(run: run, edit: openEditor)),
-			dismiss: { withAnimation(.snappy(duration: 0.2)) { isOpen = false } })
+		TitlebarMenu(icon: .sparkles, help: isRunning ? "Rewriting…" : "Rewrite with AI", isEnabled: !isRunning) {
+			if store.ai.isConfigured {
+				let prompts = store.aiPrompts.prompts
+				Section("Rewrite reply") {
+					ForEach(prompts) { prompt in Button(prompt.name) { run(prompt) } }
+				}
+				if !prompts.isEmpty {
+					Menu("Edit Prompt") {
+						ForEach(prompts) { prompt in Button(prompt.name) { openEditor(prompt) } }
+					}
+					Menu("Delete Prompt") {
+						ForEach(prompts) { prompt in
+							Button(prompt.name, role: .destructive) { store.aiPrompts.remove(prompt.id) }
+						}
+					}
+				}
+			} else {
+				Text("Add an AI provider in Settings to rewrite replies.")
+			}
+			Divider()
+			Button("Add your own prompt…") { openEditor(nil) }
+		}
+		.opacity(isRunning ? 0 : 1)
+		.overlay {
+			if isRunning { ProgressView("Rewriting…").labelsHidden().controlSize(.small) }
+		}
+		.sheet(isPresented: $isOpen) { AIPromptEditor(editing: editTarget) }
 	}
 
 	private func openEditor(_ prompt: AIPrompt?) {
-		withAnimation(.snappy(duration: 0.2)) { isOpen = false }
 		editTarget = prompt
-		showEditor = true
+		isOpen = true
 	}
 
 	private func run(_ prompt: AIPrompt) {
-		withAnimation(.snappy(duration: 0.2)) { isOpen = false }
 		let text = PreviewText.plain(html).trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !isRunning, !text.isEmpty else {
 			if text.isEmpty { store.banner = "Write something in the reply first; AI rewrites what is there." }
@@ -158,48 +158,5 @@ struct AIPromptEditor: View {
 		result.model = parts.count == 2 ? parts[1] : nil
 		if editing == nil { store.aiPrompts.add(result) } else { store.aiPrompts.update(result) }
 		dismiss()
-	}
-}
-
-/// The prompts, as a dropdown card. Reads the library itself, so editing or deleting a prompt updates it.
-private struct AIPromptList: View {
-	@Environment(MailStore.self) private var store
-	var run: (AIPrompt) -> Void
-	var edit: (AIPrompt?) -> Void
-
-	var body: some View {
-		DropdownCard(width: 250, anchor: .bottomLeading) {
-			if !store.ai.isConfigured {
-				Text("Add an AI provider in Settings to rewrite replies.")
-					.font(Typography.notice).foregroundStyle(.secondary)
-					.padding(.horizontal, 10).padding(.vertical, 8)
-					.fixedSize(horizontal: false, vertical: true)
-			} else {
-				DropdownLabel(title: "Rewrite reply")
-				ForEach(store.aiPrompts.prompts) { prompt in
-					DropdownRow(label: prompt.name, onDelete: { store.aiPrompts.remove(prompt.id) }, onEdit: { edit(prompt) }) { run(prompt) }
-				}
-			}
-			DropdownDivider()
-			DropdownRow(label: "Add your own prompt…", icon: .add) { edit(nil) }
-		}
-	}
-}
-
-/// Draws `MailStore.OverlayMenu` over the whole window: a click anywhere else dismisses it, and its
-/// bottom edge sits just above the anchor.
-struct OverlayMenuHost: View {
-	let menu: MailStore.OverlayMenu
-	@State private var height: CGFloat = 0
-
-	var body: some View {
-		ZStack(alignment: .topLeading) {
-			Color.clear.contentShape(Rectangle()).onTapGesture(perform: menu.dismiss)
-			menu.content
-				.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-				.offset(x: max(8, menu.anchor.minX), y: menu.anchor.minY - height - 6)
-				.opacity(height > 0 ? 1 : 0)
-		}
-		.frame(maxWidth: .infinity, maxHeight: .infinity)
 	}
 }

@@ -58,11 +58,12 @@ final class MailRealtime {
 		self.eventReceived = eventReceived
 	}
 
-	func setAccounts(_ desired: [Account]) {
+	func setAccounts(_ desired: [Account], monitorIMAP: Bool = false) {
 		let next = Dictionary(uniqueKeysWithValues: desired.map { ($0.id, $0) })
 		for (id, account) in accounts where next[id] != account { cancel(id) }
 		accounts = next
-		if next.isEmpty {
+		// Standard IMAP uses reachability for logo reads without opening an IDLE connection.
+		if next.isEmpty && !monitorIMAP {
 			stopMonitoring()
 		} else {
 			if pathMonitor == nil { startMonitoring() }

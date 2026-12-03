@@ -9,13 +9,57 @@ enum PaneHeader {
 }
 
 enum WindowChromeMetrics {
-	/// The titlebar band: the traffic lights are centred in it and the content card starts under it.
-	static let titlebarHeight: CGFloat = 40
-	static let titlebarRowCenter: CGFloat = 19
+	static let titlebarInset: CGFloat = 8
+	static let searchHeight: CGFloat = 28
+	static let titlebarHeight = searchHeight + 2 * titlebarInset
 	static let cardInset: CGFloat = 6
 	static let cardCornerRadius: CGFloat = 12
 	/// Where the sidebar toggle starts: just past the traffic lights.
 	static let sidebarToggleLeading: CGFloat = 84
+}
+
+/// Behind the titlebar controls, so only the empty band moves or resizes the window.
+struct TitlebarDragRegion: NSViewRepresentable {
+	func makeNSView(context: Context) -> Surface { Surface() }
+	func updateNSView(_ view: Surface, context: Context) {}
+
+	final class Surface: NSView {
+		private var fillRestoration: (filledFrame: NSRect, previousFrame: NSRect)?
+
+		override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+		override func mouseDown(with event: NSEvent) {
+			guard let window, !window.styleMask.contains(.fullScreen) else { return }
+			switch event.clickCount {
+			case 1: window.performDrag(with: event)
+			case 2: handleDoubleClick(in: window)
+			default: break
+			}
+		}
+
+		private func handleDoubleClick(in window: NSWindow) {
+			switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+			case "None": break
+			case "Minimize": window.performMiniaturize(nil)
+			case "Fill": toggleFill(in: window)
+			default: window.performZoom(nil)
+			}
+		}
+
+		private func toggleFill(in window: NSWindow) {
+			guard let screen = window.screen else { return }
+			if let fillRestoration, window.frame == fillRestoration.filledFrame {
+				self.fillRestoration = nil
+				let restoredFrame = window.constrainFrameRect(fillRestoration.previousFrame, to: screen)
+				window.setFrame(restoredFrame, display: true, animate: true)
+			} else {
+				let filledFrame = screen.visibleFrame
+				guard window.frame != filledFrame else { return }
+				fillRestoration = (filledFrame, window.frame)
+				window.setFrame(filledFrame, display: true, animate: true)
+			}
+		}
+	}
 }
 
 enum RailMetrics {
@@ -335,20 +379,18 @@ struct TitlebarMenu<Content: View>: View {
 	}
 }
 
-/// The help text under a titlebar control, shown after a short hover. The system's `.help`
-/// tooltips never appear over the hidden titlebar, so this one is drawn by SwiftUI.
+/// Shows help as soon as the pointer enters a titlebar control.
 struct TitlebarTooltip: ViewModifier {
 	var text: String
 	var isHovering: Bool
 	var trailing = false
 	/// Opens above the control and starts at its leading edge, to stay inside a panel's bottom-left corner.
 	var above = false
-	@State private var isShown = false
 
 	func body(content: Content) -> some View {
 		content
 			.overlay(alignment: above ? .topLeading : trailing ? .topTrailing : .top) {
-				if isShown {
+				if isHovering {
 					Text(text)
 						.font(.system(size: 11))
 						.foregroundStyle(.primary)
@@ -359,15 +401,9 @@ struct TitlebarTooltip: ViewModifier {
 						.overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
 						.offset(y: above ? -(TitlebarIconButton.size + 2) : TitlebarIconButton.size + 6)
 						.allowsHitTesting(false)
-						.transition(.opacity)
 				}
 			}
-			.zIndex(isShown ? 1000 : 0)
-			.task(id: isHovering) {
-				guard isHovering else { isShown = false; return }
-				try? await Task.sleep(for: .milliseconds(500))
-				if !Task.isCancelled { withAnimation(.easeOut(duration: 0.12)) { isShown = true } }
-			}
+			.zIndex(isHovering ? 1000 : 0)
 	}
 }
 
@@ -377,36 +413,81 @@ extension View {
 	}
 }
 
-/// A one-point rule between panes that can be dragged to resize them.
-struct PaneDivider: View {
-	var onChanged: (CGFloat) -> Void
-	var onEnded: () -> Void
-
-	var body: some View {
-		Rectangle()
-			.fill(AppTheme.cardStroke)
-			.frame(width: 1)
-			.contentShape(Rectangle().inset(by: -3))
-			.onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
-			.gesture(DragGesture().onChanged { onChanged($0.translation.width) }.onEnded { _ in onEnded() })
-	}
+extension ClosedRange where Bound == CGFloat {
+	func clamping(_ value: CGFloat) -> CGFloat { Swift.min(upperBound, Swift.max(lowerBound, value)) }
 }
 
+/// A transparent AppKit grab area. Mouse positions stay in window coordinates while the handle moves.
+struct PaneResizeHandle: NSViewRepresentable {
+	static let ruleWidth: CGFloat = 1
+	static let grabWidth: CGFloat = 12
+	let label: String
+	let width: CGFloat
+	let limits: ClosedRange<CGFloat>
+	let preview: (CGFloat) -> Void
+	/// A nil width ends the preview without replacing a preference constrained by the window.
+	let commit: (CGFloat?) -> Void
 
-/// An invisible strip that resizes the pane beside it when dragged; the cursor shows the way.
-struct ResizeHandle: View {
-	var onChanged: (CGFloat) -> Void
-	var onEnded: () -> Void
+	func makeNSView(context: Context) -> Handle { Handle(self) }
+	func updateNSView(_ view: Handle, context: Context) { view.control = self }
 
-	var body: some View {
-		Color.clear
-			.frame(width: 8)
-			.contentShape(Rectangle())
-			.onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
-			.gesture(DragGesture(minimumDistance: 1).onChanged { onChanged($0.translation.width) }.onEnded { _ in onEnded() })
+	final class Handle: NSView {
+		var control: PaneResizeHandle
+		private var drag: (x: CGFloat, width: CGFloat)?
+		private var lastWidth: CGFloat?
+
+		init(_ control: PaneResizeHandle) {
+			self.control = control
+			super.init(frame: .zero)
+			setAccessibilityElement(true)
+			setAccessibilityRole(.splitter)
+			setAccessibilityOrientation(.vertical)
+			setAccessibilityLabel(control.label)
+		}
+
+		required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+		override var mouseDownCanMoveWindow: Bool { false }
+		override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+		override func resetCursorRects() {
+			super.resetCursorRects()
+			addCursorRect(bounds, cursor: .resizeLeftRight)
+		}
+
+		override func mouseDown(with event: NSEvent) {
+			drag = (event.locationInWindow.x, control.width)
+			lastWidth = control.width
+		}
+
+		private func width(at event: NSEvent) -> CGFloat? {
+			guard let drag else { return nil }
+			return control.limits.clamping(drag.width + (event.locationInWindow.x - drag.x))
+		}
+
+		override func mouseDragged(with event: NSEvent) {
+			guard let width = width(at: event), width != lastWidth else { return }
+			lastWidth = width
+			control.preview(width)
+		}
+
+		override func mouseUp(with event: NSEvent) {
+			guard let width = width(at: event), let drag else { return }
+			self.drag = nil
+			lastWidth = nil
+			control.commit(width == drag.width ? nil : width)
+		}
+
+		override func accessibilityValue() -> Any? { control.width }
+		override func accessibilityPerformIncrement() -> Bool { adjust(by: 10) }
+		override func accessibilityPerformDecrement() -> Bool { adjust(by: -10) }
+		private func adjust(by delta: CGFloat) -> Bool {
+			let width = control.limits.clamping(control.width + delta)
+			guard width != control.width else { return false }
+			control.commit(width)
+			return true
+		}
 	}
 }
-
 
 /// Reports the enclosing scroll view's offset (points scrolled from the top) and visible height
 /// every time it scrolls or resizes. It watches the scroll view's own clip view, which updates
@@ -419,7 +500,8 @@ struct ScrollObserver: NSViewRepresentable {
 
 	final class Host: NSView {
 		var onChange: (CGFloat, CGFloat) -> Void
-		private var observer: NSObjectProtocol?
+		private var observers: [NSObjectProtocol] = []
+		private var lastPosition: (offset: CGFloat, height: CGFloat)?
 
 		init(onChange: @escaping (CGFloat, CGFloat) -> Void) {
 			self.onChange = onChange
@@ -430,309 +512,38 @@ struct ScrollObserver: NSViewRepresentable {
 
 		override func viewDidMoveToWindow() {
 			super.viewDidMoveToWindow()
-			// The scroll view above is attached once SwiftUI has finished laying out.
+			for token in observers { NotificationCenter.default.removeObserver(token) }
+			observers.removeAll()
+			lastPosition = nil
+			guard window != nil else { return }
+			// SwiftUI attaches the enclosing scroll view after it attaches the host.
 			DispatchQueue.main.async { [weak self] in self?.attach() }
 		}
 
 		private func attach() {
-			guard observer == nil, let scrollView = enclosingScrollView else { return }
-			let clip = scrollView.contentView
+			guard window != nil, observers.isEmpty, let clip = enclosingScrollView?.contentView else { return }
 			clip.postsBoundsChangedNotifications = true
 			clip.postsFrameChangedNotifications = true
-			let report: (Notification) -> Void = { [weak self] _ in self?.report() }
-			observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main, using: report)
-			NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: clip, queue: .main, using: report)
-			report(Notification(name: NSView.boundsDidChangeNotification))
+			observers = [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification].map { name in
+				NotificationCenter.default.addObserver(forName: name, object: clip, queue: .main) { [weak self] _ in self?.report() }
+			}
+			report()
 		}
 
 		private func report() {
 			guard let scrollView = enclosingScrollView, let document = scrollView.documentView else { return }
 			let clip = scrollView.contentView
-			let offset = document.isFlipped ? clip.bounds.minY : document.frame.height - clip.bounds.maxY
-			onChange(max(0, offset), clip.bounds.height)
+			let offset = max(0, document.isFlipped ? clip.bounds.minY : document.frame.height - clip.bounds.maxY)
+			let height = clip.bounds.height
+			guard lastPosition?.offset != offset || lastPosition?.height != height else { return }
+			lastPosition = (offset, height)
+			onChange(offset, height)
 		}
 
-		deinit { NotificationCenter.default.removeObserver(self) }
+		deinit { for token in observers { NotificationCenter.default.removeObserver(token) } }
 	}
 }
 
-
-// MARK: Dropdowns
-
-/// The shared dropdown surface and border.
-struct DropdownCard<Content: View>: View {
-	/// A fixed width, or nil to take the width of the view it opens from.
-	var width: CGFloat? = 200
-	var anchor: UnitPoint = .topTrailing
-	var spacing: CGFloat = 2
-	@ViewBuilder var content: Content
-
-	var body: some View {
-		VStack(alignment: .leading, spacing: spacing) { content }
-			.padding(4)
-			.frame(minWidth: width, maxWidth: width ?? .infinity)
-			.background(AppTheme.elevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-			.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.cardStroke, lineWidth: 1))
-			.transition(.opacity.combined(with: .scale(scale: 0.98, anchor: anchor)))
-	}
-}
-
-/// One line of a dropdown: a label, with a check when chosen, a chevron when it opens more, or a
-/// delete button on hover.
-struct DropdownRow: View {
-	var label: String
-	var detail: String?
-	var icon: AppIcon?
-	var iconRotation = 0.0
-	var isSelected = false
-	var trailing: AppIcon?
-	var isEnabled = true
-	var onDelete: (() -> Void)?
-	/// With `onDelete`, a pencil beside the trash on hover.
-	var onEdit: (() -> Void)?
-	/// Replaces the label's font where a menu wants it smaller.
-	var labelFont: Font?
-	var verticalPadding: CGFloat = 7
-	var action: () -> Void
-
-	@State private var isHovering = false
-
-	var body: some View {
-		ZStack(alignment: .trailing) {
-			Button(action: action) {
-				HStack(spacing: 8) {
-					if let icon { HIcon(icon, size: 14).foregroundStyle(.secondary).rotationEffect(.degrees(iconRotation)) }
-					Text(label).font(labelFont ?? Typography.body).lineLimit(1)
-					Spacer(minLength: 8)
-					if let detail { Text(detail).font(Typography.meta).foregroundStyle(.secondary).lineLimit(1) }
-					if isSelected { HIcon(.check, size: 14) }
-					if let trailing { HIcon(trailing, size: 12).foregroundStyle(.secondary) }
-				}
-				.padding(.horizontal, 10).padding(.vertical, verticalPadding)
-				.background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-					.fill(isSelected ? AppTheme.railSelection : (isHovering && isEnabled ? AppTheme.rowHighlight : .clear)))
-				.contentShape(Rectangle())
-			}
-			.buttonStyle(.plain)
-			.disabled(!isEnabled)
-			.opacity(isEnabled ? 1 : 0.4)
-			if (onDelete != nil || onEdit != nil), isHovering {
-				HStack(spacing: 0) {
-					if let onEdit {
-						Button(action: onEdit) { HIcon(.edit, size: 13).foregroundStyle(.secondary).padding(6).contentShape(Rectangle()) }
-							.buttonStyle(.plain).help("Edit")
-					}
-					if let onDelete {
-						Button(action: onDelete) { HIcon(.trash, size: 13).foregroundStyle(.secondary).padding(6).contentShape(Rectangle()) }
-							.buttonStyle(.plain).help("Delete")
-					}
-				}
-				.padding(.trailing, 6)
-			}
-		}
-		.onHover { isHovering = $0 }
-	}
-}
-
-/// A small heading inside a dropdown.
-struct DropdownLabel: View {
-	var title: String
-	var body: some View {
-		Text(title).font(Typography.meta.weight(.medium)).foregroundStyle(.secondary)
-			.padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-	}
-}
-
-/// A search field at the top of a long dropdown, focused when it opens. Typing finds the first
-/// matching row (the caller scrolls to it); Return chooses it.
-struct DropdownSearchField: View {
-	@Binding var text: String
-	var onSubmit: () -> Void
-	@FocusState private var focused: Bool
-
-	var body: some View {
-		HStack(spacing: 6) {
-			HIcon(.search, size: 13).foregroundStyle(.secondary)
-			TextField("Type to search", text: $text)
-				.textFieldStyle(.plain).font(Typography.body)
-				.focused($focused)
-				.onSubmit(onSubmit)
-		}
-		.padding(.horizontal, 8).padding(.vertical, 6)
-		.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-		.padding(.horizontal, 2).padding(.bottom, 2)
-		.onAppear { focused = true }
-	}
-}
-
-/// A dropdown's scrolling list. It is as tall as its rows, up to `maxHeight` (measured, so a list
-/// that fills in later still gets the right height), and scrolls to `target` when that changes.
-struct DropdownScroll<Content: View>: View {
-	var maxHeight: CGFloat = 280
-	var target: String?
-	@ViewBuilder var content: Content
-	@State private var contentHeight: CGFloat = 0
-
-	var body: some View {
-		ScrollViewReader { proxy in
-			ScrollView {
-				// Lazy: only the rows near the viewport exist, so a catalogue of hundreds opens at once.
-				LazyVStack(alignment: .leading, spacing: 2) { content }
-					.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-			}
-			.frame(height: min(max(contentHeight, 1), maxHeight))
-			.onAppear { if let target { proxy.scrollTo(target, anchor: .center) } }
-			.onChange(of: target) { _, new in if let new { proxy.scrollTo(new, anchor: .top) } }
-		}
-	}
-}
-
-extension View {
-	/// The row a search matched, tinted so it stands out in the list.
-	func searchMatch(_ isMatch: Bool) -> some View {
-		background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(isMatch ? AppTheme.rowHighlight : .clear).padding(.horizontal, 4))
-	}
-}
-
-/// What a searched dropdown shows when nothing matches.
-struct DropdownNoResults: View {
-	var body: some View {
-		Text("No item found").font(Typography.body).italic().foregroundStyle(.tertiary)
-			.frame(maxWidth: .infinity, alignment: .leading)
-			.padding(.horizontal, 10).padding(.vertical, 8)
-	}
-}
-
-struct DropdownDivider: View {
-	var body: some View { Rectangle().fill(AppTheme.cardStroke).frame(height: 1).padding(.horizontal, 6).padding(.vertical, 3) }
-}
-
-extension View {
-	/// While `isActive`, a click anywhere else calls `dismiss`. Put it on the view that owns the dropdown.
-	func clickAway(isActive: Bool, dismiss: @escaping () -> Void) -> some View {
-		background {
-			if isActive {
-				Color.clear.frame(width: 3000, height: 3000).contentShape(Rectangle()).onTapGesture(perform: dismiss)
-			}
-		}
-	}
-}
-
-/// Set by an open dropdown, so what holds it can be drawn above the views after it.
-struct DropdownOpenKey: PreferenceKey {
-	static let defaultValue = false
-	static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
-}
-
-private struct RaisedWhileDropdownOpen: ViewModifier {
-	@State private var isOpen = false
-
-	func body(content: Content) -> some View {
-		content
-			.onPreferenceChange(DropdownOpenKey.self) { isOpen = $0 }
-			.zIndex(isOpen ? 10 : 0)
-	}
-}
-
-extension View {
-	/// Draws this view above its siblings while a dropdown inside it is open, so the card is not
-	/// covered by what follows. Put it on each row or block that holds a dropdown.
-	func raisedWhileDropdownOpen() -> some View { modifier(RaisedWhileDropdownOpen()) }
-}
-
-/// A button that opens a `DropdownCard` of `items` just below it, or above it when there is no room
-/// below in the window. A click anywhere else closes it. `reservedBelow` is room to leave at the
-/// window's bottom, for a footer the card must not slide under.
-struct DropdownAnchor<Label: View, Items: View>: View {
-	var width: CGFloat = 190
-	var itemCount: Int
-	var reservedBelow: CGFloat = 0
-	@Binding var isOpen: Bool
-	@ViewBuilder var label: Label
-	@ViewBuilder var items: Items
-
-	@State private var frame = CGRect.zero
-
-	private var opensUp: Bool {
-		guard let window = NSApp.keyWindow?.contentView?.bounds.height else { return false }
-		let below = window - reservedBelow - frame.maxY
-		return below < CGFloat(itemCount) * 33 + 12 && frame.minY > below
-	}
-
-	var body: some View {
-		let up = opensUp
-		Button { withAnimation(.snappy(duration: 0.2)) { isOpen.toggle() } } label: { label }
-			.buttonStyle(.plain)
-			.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
-			.overlay(alignment: up ? .bottomLeading : .topLeading) {
-				if isOpen {
-					DropdownCard(width: width, anchor: up ? .bottomLeading : .topLeading) { items }
-						.offset(y: up ? -(frame.height + 4) : frame.height + 4)
-				}
-			}
-			.clickAway(isActive: isOpen) { withAnimation(.snappy(duration: 0.2)) { isOpen = false } }
-			.preference(key: DropdownOpenKey.self, value: isOpen)
-	}
-}
-
-/// A choice drawn with a chevron; opening it drops the same card as Settings' pickers, with a check on
-/// the chosen row. It is the sibling of Settings' row picker for forms.
-struct DropdownPicker<Value: Hashable>: View {
-	enum Style {
-		/// A soft bordered field, as wide as it is given.
-		case field
-		/// A shorter field, as wide as its value, to sit in a line of text.
-		case compact
-		/// No box of its own, for a segment of a field that draws one around several controls.
-		case bare
-	}
-
-	var options: [(label: String, value: Value)]
-	@Binding var selection: Value
-	var width: CGFloat = 190
-	var style = Style.field
-	var reservedBelow: CGFloat = 0
-	@State private var isOpen = false
-
-	private var currentLabel: String { options.first { $0.value == selection }?.label ?? "" }
-
-	var body: some View {
-		DropdownAnchor(width: width, itemCount: options.count, reservedBelow: reservedBelow, isOpen: $isOpen) {
-			HStack(spacing: 6) {
-				Text(currentLabel).font(Typography.body).lineLimit(1)
-				if style != .compact { Spacer(minLength: 4) }
-				HIcon(.chevronDown, size: 12).foregroundStyle(.secondary)
-					.rotationEffect(.degrees(isOpen ? 180 : 0))
-			}
-			.padding(.horizontal, style == .compact ? 10 : 12).padding(.vertical, style == .compact ? 5 : 10)
-			.modifier(PickerBox(style: style))
-			.contentShape(Rectangle())
-		} items: {
-			ForEach(options.indices, id: \.self) { index in
-				DropdownRow(label: options[index].label, isSelected: options[index].value == selection) {
-					selection = options[index].value
-					withAnimation(.snappy(duration: 0.2)) { isOpen = false }
-				}
-			}
-		}
-		.fixedSize(horizontal: style == .compact, vertical: false)
-	}
-
-	private struct PickerBox: ViewModifier {
-		var style: Style
-
-		func body(content: Content) -> some View {
-			let radius: CGFloat = style == .compact ? 9 : 12
-			switch style {
-			case .bare: content
-			default:
-				content
-					.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-					.overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(AppTheme.composerStroke, lineWidth: 1))
-			}
-		}
-	}
-}
 
 // MARK: Skeleton
 

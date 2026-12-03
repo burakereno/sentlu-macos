@@ -22,7 +22,7 @@ esac
 [[ "$mode" != --test-core ]] || exit 0
 
 app="$PWD/DerivedData/Build/Products/Debug/Sentlu.app"
-xcodebuild -project Mailflare.xcodeproj -scheme Mailflare -configuration Debug \
+xcodebuild -project Sentlu.xcodeproj -scheme Sentlu -configuration Debug \
     -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath DerivedData build 9>&-
 [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconName' "$app/Contents/Info.plist")" == AppIcon-Dev ]] || {
     echo "Debug build is missing the DEV icon." >&2; exit 1
@@ -39,21 +39,16 @@ if [[ "$mode" == --test-mail ]]; then
     (cd "$workspace" && node --test tests/mail-roundtrip.test.mjs)
     exit 0
 fi
-exec 9>&-
 [[ "$mode" != --build ]] || exit 0
 
-# Stop only this project's build before reopening it.
-ps -axo pid=,comm= | while read -r pid executable; do
-    if [[ "$executable" == "$app/Contents/MacOS/Sentlu" ]]; then
-        kill "$pid"
-    fi
-done
-case "$mode" in
-    --debug) exec lldb -- "$app/Contents/MacOS/Sentlu" ;;
-esac
-/usr/bin/open -n "$app"
+if [[ "$mode" == --debug ]]; then
+    /usr/bin/swift ./script/restart-dev.swift 9>&-
+    exec 9>&-
+    exec lldb -- "$app/Contents/MacOS/Sentlu"
+fi
+/usr/bin/swift ./script/restart-dev.swift "$app" 9>&-
+exec 9>&-
 case "$mode" in
     --logs) exec /usr/bin/log stream --info --style compact --predicate 'process == "Sentlu"' ;;
     --telemetry) exec /usr/bin/log stream --info --style compact --predicate 'subsystem == "com.sentlu.macos"' ;;
-    --verify) sleep 1; pgrep -x Sentlu >/dev/null ;;
 esac

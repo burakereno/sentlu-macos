@@ -23,8 +23,8 @@ struct QuickReplyBox: View {
 	@State private var controller = ComposerController()
 	/// The reply is on its way: Send shows a spinner and does nothing until it is sent or fails.
 	@State private var sending = false
-	/// The AI prompt list is open, or a rewrite is running; the box stays open for both.
-	@State private var aiMenuOpen = false
+	/// The AI prompt editor is open, or a rewrite is running; the box stays open for both.
+	@State private var promptEditorOpen = false
 	@State private var aiRunning = false
 
 	/// One line of the editor's 14 px text at its 1.45 line height.
@@ -50,8 +50,8 @@ struct QuickReplyBox: View {
 			if isActive {
 				FormattingToolbar(controller: controller, iconSize: RailMetrics.iconSize - 2)
 					.withLeading(AIPromptMenu(
-						controller: controller, html: html, message: message, iconSize: RailMetrics.iconSize - 2,
-						isOpen: $aiMenuOpen, isRunning: $aiRunning))
+						controller: controller, html: html, message: message,
+						isOpen: $promptEditorOpen, isRunning: $aiRunning))
 					.padding(.horizontal, -4)
 					.transition(.opacity)
 			}
@@ -72,7 +72,7 @@ struct QuickReplyBox: View {
 		.overlay(alignment: .bottomTrailing) { sendButton.padding(.trailing, 6).padding(.bottom, (Self.inactiveHeight - Self.sendSize) / 2) }
 		.contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 		.onTapGesture { if isActive { controller.focus() } else { activate() } }
-		.background(OutsideClickMonitor(isActive: isActive && !aiMenuOpen && !aiRunning) { deactivate() })
+		.background(OutsideClickMonitor(isActive: isActive && !promptEditorOpen && !aiRunning) { deactivate() })
 		.padding(.horizontal, 16).padding(.vertical, 11)
 		.onAppear { html = store.quickReplies.reply(for: key) }
 		.onChange(of: attachments.count) { old, new in if new > old { activate() } }
@@ -94,7 +94,11 @@ struct QuickReplyBox: View {
 						if a.mimeType.hasPrefix("image/"), let path = a.filePath {
 							Button { edit(a, path) } label: {
 								AttachmentThumb(path: path).overlay(alignment: .bottomTrailing) {
-									Image(systemName: "pencil.circle.fill").font(.system(size: 12)).foregroundStyle(.white, .black.opacity(0.6)).offset(x: 3, y: 3)
+									HIcon(.editCircle, size: 10)
+										.foregroundStyle(.black.opacity(0.85))
+										.padding(2)
+										.background(.white, in: Circle())
+										.offset(x: 3, y: 3)
 								}
 							}
 							.buttonStyle(.plain).help("Preview and edit")
@@ -156,8 +160,7 @@ struct QuickReplyBox: View {
 				if sending {
 					SendSpinner()
 				} else {
-					Image(systemName: "arrow.up")
-						.font(.system(size: 14, weight: .bold))
+					HIcon(.arrowUp)
 				}
 			}
 				.foregroundStyle(emphasized ? AppTheme.prominentPillText : Color.primary)

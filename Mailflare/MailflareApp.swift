@@ -7,6 +7,9 @@ struct SentluApp: App {
 	@NSApplicationDelegateAdaptor(ComposeQuitDelegate.self) private var lifecycle
 
 	init() {
+		#if DEBUG
+		LocalProfile.claimDevelopmentInstance()
+		#endif
 		AppAppearance.applySaved()
 		let store = MailStore()
 		let updater = AppUpdater()

@@ -2,6 +2,7 @@ xcuserdata/
 .DS_Store
 build/
 DerivedData/
+/Config/DebugSigning.local.xcconfig
 __pycache__/
 .build/
 *.dmg

@@ -20,7 +20,7 @@ You need macOS 15.3 or later, Xcode 16 or later and stable Rust with Cargo. From
 ./script/build_and_run.sh
 ```
 
-The script applies Sentlu's patches to the pinned mail engine, builds it for this Mac and opens Sentlu Dev. This copy uses its own Keychain entries and keeps mail in `~/Library/Application Support/Sentlu Dev`. Pass `--build` to build the app or `--test-core` to run the engine tests. The app is in `DerivedData/Build/Products/Debug/`. After the first build you can also open `Mailflare.xcodeproj` and run the `Mailflare` scheme in Xcode.
+The script applies Sentlu's patches to the pinned mail engine, builds it for this Mac and opens Sentlu Dev. This copy uses its own Keychain entries and keeps mail in `~/Library/Application Support/Sentlu Dev`. Pass `--build` to build the app or `--test-core` to run the engine tests. The app is in `DerivedData/Build/Products/Debug/`. After the first build, you can also open `Sentlu.xcodeproj` and run the `Sentlu` scheme in Xcode.
 
 To test sending and receiving on this Mac, run `./script/build_and_run.sh --test-mail`. It uses two temporary accounts, a local SMTP server and the Workspace checkout at `../sentlu-workspace`. Install that checkout’s Node dependencies first. Set `SENTLU_WORKSPACE_DIR` if it lives elsewhere.
 

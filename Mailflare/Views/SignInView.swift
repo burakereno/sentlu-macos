@@ -9,7 +9,6 @@ struct SignInView: View {
 	@AppStorage("lastServer") private var customServer = ""
 	@AppStorage("lastEmail") private var email = ""
 	@State private var provider = MailProviders.sentlu
-	@State private var providerOpen = false
 	@State private var password = ""
 	@State private var customProtocol: MailProtocol = .jmap
 	@State private var incoming = ServerEndpoint(host: "", port: 993, security: .tls)
@@ -38,7 +37,6 @@ struct SignInView: View {
 				}
 		}
 		.frame(width: 420)
-		// Tall enough that the provider dropdown opens in full.
 		.frame(minHeight: min(500, maxHeight), maxHeight: maxHeight)
 		.background(AppTheme.background)
 		.onAppear {
@@ -102,43 +100,15 @@ struct SignInView: View {
 		}
 	}
 
-	/// The provider picker at the top: Sentlu, the common providers, or another server. A dropdown
-	/// card like the ones in the toolbar, opening below the button.
 	private var providerMenu: some View {
-		Button {
-			withAnimation(.snappy(duration: 0.2)) { providerOpen.toggle() }
-		} label: {
-			HStack(spacing: 10) {
-				ProviderBadge(provider: provider, size: 26)
-				Text(provider.name).font(Typography.body)
-				Spacer(minLength: 0)
-				HIcon(.chevronDown, size: 13).foregroundStyle(.secondary).rotationEffect(.degrees(providerOpen ? 180 : 0))
+		HStack(spacing: 10) {
+			ProviderBadge(provider: provider, size: 26)
+			Picker("Mail provider", selection: Binding(get: { provider }, set: select)) {
+				ForEach(MailProviders.options(for: email)) { item in Text(item.name).tag(item) }
 			}
-			.padding(.horizontal, 12)
-			.frame(height: 44)
-			.frame(maxWidth: .infinity)
-			.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-			.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.composerStroke, lineWidth: 1))
-			.contentShape(Rectangle())
+			.pickerStyle(.menu)
+			.labelsHidden()
 		}
-		.buttonStyle(.plain)
-		.overlay(alignment: .topLeading) {
-			if providerOpen {
-				DropdownCard(width: nil, anchor: .topLeading) {
-					DropdownScroll(maxHeight: 290) {
-						ForEach(MailProviders.options(for: email)) { item in
-							DropdownRow(label: item.name, isSelected: item == provider) {
-								select(item)
-								withAnimation(.snappy(duration: 0.2)) { providerOpen = false }
-							}
-						}
-					}
-				}
-				.offset(y: 50)
-			}
-		}
-		.clickAway(isActive: providerOpen) { withAnimation(.snappy(duration: 0.2)) { providerOpen = false } }
-		.zIndex(providerOpen ? 10 : 0)
 	}
 
 	private var accountFields: some View {

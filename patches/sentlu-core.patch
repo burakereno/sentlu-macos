@@ -1162,7 +1162,7 @@ index ef7f3cb..fa4920d 100644
  		let reuse = other.sign_in(email, key, server).await;
  		println!("device key revoked after sign-out: {}", reuse.is_err());
 diff --git a/src/actions.rs b/src/actions.rs
-index 3194f91..b5b4692 100644
+index 3194f91..d4fa9c1 100644
 --- a/src/actions.rs
 +++ b/src/actions.rs
 @@ -4,9 +4,8 @@
@@ -1247,27 +1247,29 @@ index 3194f91..b5b4692 100644
  }
  
  /// Collects `notUpdated`/`notDestroyed` errors other than `notFound` (the
-@@ -214,6 +223,98 @@ async fn destroy(ctx: &Context<'_>, action: &PendingAction) -> Result<Outcome> {
+@@ -214,6 +223,116 @@ async fn destroy(ctx: &Context<'_>, action: &PendingAction) -> Result<Outcome> {
  	Ok(outcome(set_failures(&result, "notDestroyed")))
  }
  
-+async fn require_trash(ctx: &Context<'_>, mailbox: &str) -> Result<()> {
++async fn require_cleanup_folder(ctx: &Context<'_>, mailbox: &str, role: crate::CleanupFolderRole, target: Option<&str>) -> Result<()> {
++	let ids: Vec<_> = std::iter::once(mailbox).chain(target).collect();
 +	let responses = ctx.call(vec![("Mailbox/get".into(), json!({
-+		"accountId": ctx.endpoint.jmap_account_id,
-+		"ids": [mailbox],
-+		"properties": ["id", "role", "myRights"],
-+	}), "trash".into())]).await?;
-+	let reply = jmap::response(&responses, "trash", "Mailbox/get")?;
-+	let entry = reply["list"].as_array().and_then(|list| list.iter().find(|item| item["id"].as_str() == Some(mailbox)));
-+	if entry.is_some_and(|item| item["role"].as_str() == Some("trash") && item["myRights"]["mayRemoveItems"].as_bool() == Some(true)) {
-+		Ok(())
-+	} else {
-+		Err(CoreError::invalid("This Trash folder cannot be emptied with your current access."))
++		"accountId": ctx.endpoint.jmap_account_id, "ids": ids, "properties": ["id", "parentId", "role", "myRights"]
++	}), "folder".into())]).await?;
++	let reply = jmap::response(&responses, "folder", "Mailbox/get")?;
++	let boxes = reply["list"].as_array().ok_or_else(|| CoreError::server("Missing mailbox list."))?;
++	let source = boxes.iter().find(|b| b["id"] == mailbox && b["role"] == role.role() && b["myRights"]["mayRemoveItems"] == true)
++		.ok_or_else(|| CoreError::invalid("This folder cannot be emptied with your current access."))?;
++	if let Some(trash) = target {
++		if !boxes.iter().any(|b| b["id"] == trash && b["role"] == "trash" && b["parentId"] == source["parentId"] && b["myRights"]["mayAddItems"] == true) {
++			return Err(CoreError::invalid("No writable Trash folder for this mailbox."));
++		}
 +	}
++	Ok(())
 +}
 +
-+pub async fn trash_ids(ctx: &Context<'_>, mailbox: &str) -> Result<Vec<String>> {
-+	require_trash(ctx, mailbox).await?;
++pub async fn cleanup_ids(ctx: &Context<'_>, mailbox: &str, role: crate::CleanupFolderRole) -> Result<Vec<String>> {
++	require_cleanup_folder(ctx, mailbox, role, None).await?;
 +	let mut ids = Vec::new();
 +	let mut seen = std::collections::HashSet::new();
 +	let mut state = None;
@@ -1279,40 +1281,41 @@ index 3194f91..b5b4692 100644
 +			"position": ids.len(),
 +			"limit": 200,
 +			"calculateTotal": state.is_none(),
-+		}), "trash".into())]).await?;
-+		let page = jmap::response(&responses, "trash", "Email/query")?;
++		}), "folder".into())]).await?;
++		let page = jmap::response(&responses, "folder", "Email/query")?;
 +		let page_state = page["queryState"].as_str().filter(|value| !value.is_empty())
-+			.ok_or_else(|| CoreError::server("The server did not report a Trash state."))?;
++			.ok_or_else(|| CoreError::server("The server did not report the folder state."))?;
 +		if page["position"].as_u64() != Some(ids.len() as u64)
 +			|| state.as_deref().is_some_and(|previous| previous != page_state) {
-+			return Err(CoreError::server("Trash changed while it was being counted. Open Empty Trash again."));
++			return Err(CoreError::server("The folder changed while it was being counted. Try again."));
 +		}
 +		if state.is_none() { total = page["total"].as_u64(); }
 +		state = Some(page_state.to_owned());
 +		let page_ids: Vec<String> = serde_json::from_value(page["ids"].clone())?;
 +		if page_ids.is_empty() {
 +			if total.is_some_and(|count| count != ids.len() as u64) {
-+				return Err(CoreError::server("Trash changed while it was being counted. Open Empty Trash again."));
++				return Err(CoreError::server("The folder changed while it was being counted. Try again."));
 +			}
 +			return Ok(ids);
 +		}
 +		for id in page_ids {
 +			if id.is_empty() || !seen.insert(id.clone()) {
-+				return Err(CoreError::server("The server returned an inconsistent Trash list. Open Empty Trash again."));
++				return Err(CoreError::server("The server returned an inconsistent message list. Try again."));
 +			}
 +			ids.push(id);
 +		}
 +		if total == Some(ids.len() as u64) { return Ok(ids); }
 +		if total.is_some_and(|count| count < ids.len() as u64) {
-+			return Err(CoreError::server("Trash changed while it was being counted. Open Empty Trash again."));
++			return Err(CoreError::server("The folder changed while it was being counted. Try again."));
 +		}
 +	}
 +}
 +
-+pub async fn destroy_trash(
-+	ctx: &Context<'_>, mailbox: &str, ids: &[String], mut removed: impl FnMut(&[String]) -> Result<()> + Send,
++pub async fn empty_folder(
++	ctx: &Context<'_>, mailbox: &str, target: Option<&str>, ids: &[String], mut record: impl FnMut(&[String]) -> Result<()> + Send,
 +) -> Result<()> {
-+	require_trash(ctx, mailbox).await?;
++	let role = if target.is_some() { crate::CleanupFolderRole::Spam } else { crate::CleanupFolderRole::Trash };
++	require_cleanup_folder(ctx, mailbox, role, target).await?;
 +	for chunk in ids.chunks(50) {
 +		let responses = ctx.call(vec![("Email/get".into(), json!({
 +			"accountId": ctx.endpoint.jmap_account_id,
@@ -1328,16 +1331,31 @@ index 3194f91..b5b4692 100644
 +			(row["mailboxIds"][mailbox].as_bool() == Some(true) && chunk.iter().any(|candidate| candidate == id)).then_some(id)
 +		}).collect();
 +		if current.is_empty() { continue; }
-+		let result = email_set(ctx, "destroy-trash", json!({ "ifInState": state, "destroy": current })).await?;
-+		let succeeded: Vec<String> = result["destroyed"].as_array().into_iter().flatten()
-+			.filter_map(Value::as_str).filter(|id| current.contains(id)).map(str::to_owned).collect();
-+		removed(&succeeded)?;
-+		let failures = set_failures(&result, "notDestroyed");
++		let (succeeded, errors, result) = if let Some(trash) = target {
++			let mut update = serde_json::Map::new();
++			for row in list {
++				let Some(id) = row["id"].as_str().filter(|id| current.contains(id)) else { continue };
++				let mut boxes = row["mailboxIds"].as_object().cloned().unwrap_or_default();
++				boxes.remove(mailbox);
++				boxes.insert(trash.to_owned(), json!(true));
++				update.insert(id.to_owned(), json!({ "mailboxIds": boxes }));
++			}
++			let reply = email_set(ctx, "move-spam", json!({ "ifInState": state, "update": update })).await?;
++			let moved = current.iter().filter(|id| reply["updated"].get(**id).is_some()).map(|id| (*id).to_owned()).collect();
++			(moved, "notUpdated", reply)
++		} else {
++			let reply = email_set(ctx, "destroy-trash", json!({ "ifInState": state, "destroy": current })).await?;
++			let deleted: Vec<String> = reply["destroyed"].as_array().into_iter().flatten()
++				.filter_map(Value::as_str).filter(|id| current.contains(id)).map(str::to_owned).collect();
++			(deleted, "notDestroyed", reply)
++		};
++		record(&succeeded)?;
++		let failures = set_failures(&result, errors);
 +		if !failures.is_empty() {
-+			return Err(CoreError::server(format!("The server could not delete every selected message: {}", failures.join(", "))));
++			return Err(CoreError::server(format!("The server could not empty the folder: {}", failures.join(", "))));
 +		}
-+		if current.iter().any(|id| !succeeded.iter().any(|done| done == id) && result["notDestroyed"][*id]["type"].as_str() != Some("notFound")) {
-+			return Err(CoreError::server("The server did not confirm deletion of every selected message."));
++		if current.iter().any(|id| !succeeded.iter().any(|done| done == id) && result[errors][*id]["type"].as_str() != Some("notFound")) {
++			return Err(CoreError::server("The server did not confirm the change for every selected message."));
 +		}
 +	}
 +	Ok(())
@@ -1346,7 +1364,7 @@ index 3194f91..b5b4692 100644
  fn address_objects(list: &[EmailAddress]) -> Value {
  	Value::Array(
  		list.iter()
-@@ -230,6 +331,80 @@ pub fn identity_mailbox(identity_id: &str) -> &str {
+@@ -230,6 +349,80 @@ pub fn identity_mailbox(identity_id: &str) -> &str {
  	identity_id.split_once('~').map(|(mailbox, _)| mailbox).unwrap_or(identity_id)
  }
  
@@ -1427,7 +1445,7 @@ index 3194f91..b5b4692 100644
  async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path, report: &mut FlushReport) -> Result<Outcome> {
  	let Ok(mut payload) = serde_json::from_str::<OutgoingAction>(&action.payload) else {
  		return Ok(Outcome::Failed("This message could not be read back from the outbox".into()));
-@@ -290,7 +465,7 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
+@@ -290,7 +483,7 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
  			json!([{ "name": identity.name, "email": identity.email }])
  		};
  		let mut create = json!({
@@ -1436,7 +1454,7 @@ index 3194f91..b5b4692 100644
  			"keywords": { "$draft": true, "$seen": true },
  			"from": from,
  			"to": address_objects(&message.to),
-@@ -308,13 +483,44 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
+@@ -308,13 +501,44 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
  		if !message.references.is_empty() {
  			create["references"] = json!(message.references);
  		}
@@ -1453,8 +1471,7 @@ index 3194f91..b5b4692 100644
 +			DraftRecovery::Stop("The server assigns its own Message-ID and did not confirm draft creation. Check Drafts before creating a new message.".into())
 +		} else {
 +			recover_draft(ctx, &drafts, &message_id).await?
- 		};
--		payload.draft_id = Some(id.to_string());
++		};
 +		let id = match recovery {
 +			DraftRecovery::Stop(reason) => return Ok(Outcome::Uncertain(reason)),
 +			DraftRecovery::Existing(id) => id,
@@ -1482,12 +1499,13 @@ index 3194f91..b5b4692 100644
 +				let description = error["description"].as_str().or(error["type"].as_str()).unwrap_or("The server did not confirm draft creation");
 +				return Ok(Outcome::Failed(description.to_string()));
 +			},
-+		};
+ 		};
+-		payload.draft_id = Some(id.to_string());
 +		payload.draft_id = Some(id);
  		save(&payload)?;
  		// The draft now owns the attachment bytes.
  		if !payload.send {
-@@ -325,7 +531,6 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
+@@ -325,7 +549,6 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
  	// 3. Submission.
  	if payload.send {
  		let draft_id = payload.draft_id.clone().unwrap_or_default();
@@ -1495,7 +1513,7 @@ index 3194f91..b5b4692 100644
  		payload.submit_attempted = true;
  		save(&payload)?;
  		let call_id = format!("{}-s", action.client_id);
-@@ -340,17 +545,10 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
+@@ -340,17 +563,10 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
  			)])
  			.await?;
  		let result = jmap::response(&responses, &call_id, "EmailSubmission/set")?;
@@ -1516,7 +1534,7 @@ index 3194f91..b5b4692 100644
  	}
  
  	// 4. The draft this one replaces (an edited draft, or the draft just sent from).
-@@ -361,3 +559,46 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
+@@ -361,3 +577,46 @@ async fn send_or_save(ctx: &Context<'_>, action: &PendingAction, data_dir: &Path
  	}
  	Ok(Outcome::Done)
  }
@@ -1810,10 +1828,10 @@ index 0000000..145a703
 +}
 diff --git a/src/bimi/mod.rs b/src/bimi/mod.rs
 new file mode 100644
-index 0000000..cc15cf3
+index 0000000..bd98ff2
 --- /dev/null
 +++ b/src/bimi/mod.rs
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,459 @@
 +//! Incoming brand indicators for Gmail. The original message is authenticated in
 +//! the core and only the approved certificate's embedded image reaches the UI.
 +mod mark;
@@ -1890,11 +1908,26 @@ index 0000000..cc15cf3
 +pub(crate) struct RecentMail {
 +	slots: HashMap<(String, String), Weak<SharedRaw>>,
 +	recent: VecDeque<Arc<SharedRaw>>,
++	// Reuse signed bytes when a visible logo needs fresh DNS, DKIM and certificate checks.
++	verified_mail: VecDeque<((String, String), Arc<Vec<u8>>)>,
 +}
 +
 +impl RecentMail {
 +	pub fn cached(&self, account: &str, id: &str) -> Option<Arc<Vec<u8>>> {
-+		self.slots.get(&(account.to_owned(), id.to_owned()))?.upgrade()?.cached()
++		let key = (account.to_owned(), id.to_owned());
++		self.verified_mail.iter().find(|(owner, _)| owner == &key).map(|(_, raw)| raw.clone())
++			.or_else(|| self.slots.get(&key)?.upgrade()?.cached())
++	}
++
++	pub fn remember_verified(&mut self, account: &str, id: &str, raw: Arc<Vec<u8>>) {
++		let key = (account.to_owned(), id.to_owned());
++		self.verified_mail.retain(|(other, _)| other != &key);
++		self.verified_mail.push_back((key, raw));
++		let mut bytes: usize = self.verified_mail.iter().map(|(_, raw)| raw.len()).sum();
++		while self.verified_mail.len() > 24 || bytes > 2 * MAX_MESSAGE {
++			let Some((_, evicted)) = self.verified_mail.pop_front() else { break; };
++			bytes -= evicted.len();
++		}
 +	}
 +
 +	pub fn slot(&mut self, account: &str, id: &str) -> Arc<SharedRaw> {
@@ -1912,6 +1945,7 @@ index 0000000..cc15cf3
 +	}
 +
 +	pub fn forget(&mut self, account: &str) {
++		self.verified_mail.retain(|((owner, _), _)| owner != account);
 +		self.slots.retain(|(owner, _), weak| {
 +			if owner != account { return true; }
 +			self.recent.retain(|slot| !weak.ptr_eq(&Arc::downgrade(slot)));
@@ -2210,6 +2244,28 @@ index 0000000..cc15cf3
 +		assert_eq!(cache.recent.len(), 2);
 +	}
 +
++	#[test]
++	fn visible_logos_reuse_signed_mail_within_account_and_memory_limits() {
++		let mut cache = RecentMail::default();
++		for id in 0..30 {
++			cache.remember_verified("one", &id.to_string(), Arc::new(vec![id]));
++		}
++		assert!(cache.cached("one", "5").is_none());
++		for id in 6..30 {
++			assert_eq!(cache.cached("one", &id.to_string()).unwrap().as_slice(), &[id]);
++		}
++		assert!(cache.cached("two", "29").is_none());
++		cache.remember_verified("two", "29", Arc::new(vec![1]));
++		cache.forget("one");
++		assert!(cache.cached("one", "29").is_none());
++		assert_eq!(cache.cached("two", "29").unwrap().as_slice(), &[1]);
++		for id in ["a", "b", "c"] {
++			cache.remember_verified("two", id, Arc::new(vec![0; MAX_MESSAGE]));
++		}
++		assert!(cache.cached("two", "a").is_none());
++		assert_eq!(cache.verified_mail.len(), 2);
++	}
++
 +	#[tokio::test]
 +	async fn overlapping_raw_failures_do_not_open_three_connections() {
 +		use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2237,10 +2293,10 @@ index 0000000..cc15cf3
 +}
 diff --git a/src/bimi/network.rs b/src/bimi/network.rs
 new file mode 100644
-index 0000000..c381e49
+index 0000000..245ecdd
 --- /dev/null
 +++ b/src/bimi/network.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,219 @@
 +use std::collections::HashMap;
 +use std::net::{IpAddr, SocketAddr};
 +use std::sync::{Mutex, OnceLock};
@@ -2395,6 +2451,12 @@ index 0000000..c381e49
 +
 +	#[test]
 +	fn preflight_can_skip_imap_and_a_positive_record_cannot_authenticate_other_mail() {
++		for host in ["imap.gmail.com", "imap.mail.me.com", "mail.example.org"] {
++			verify_preflight_and_shared_body(host);
++		}
++	}
++
++	fn verify_preflight_and_shared_body(host: &str) {
 +		use crate::{CredentialStore, MailCore, MailEndpoint, MailServerConfig, TransportSecurity};
 +		use std::sync::Arc;
 +
@@ -2406,9 +2468,9 @@ index 0000000..c381e49
 +		}
 +		let dir = tempfile::tempdir().unwrap();
 +		let core = MailCore::new(dir.path().to_string_lossy().into(), Arc::new(NoCredentials)).unwrap();
-+		let endpoint = MailEndpoint { host: "imap.gmail.com".into(), port: 993, security: TransportSecurity::Tls };
++		let endpoint = MailEndpoint { host: host.into(), port: 993, security: TransportSecurity::Tls };
 +		let config = MailServerConfig { incoming: endpoint.clone(), outgoing: endpoint, username: "fixture".into() };
-+		core.inner.store.insert_imap_account("fixture", "me@example.org", "Me", "imap://imap.gmail.com", &config, "app_password").unwrap();
++		core.inner.store.insert_imap_account("fixture", "me@example.org", "Me", &format!("imap://{host}"), &config, "app_password").unwrap();
 +		let mut summary = crate::sync::parse_summary(&serde_json::json!({
 +			"id":"m", "mailboxIds":{"inbox":true}, "from":[{"email":"sender@news.example.org"}]
 +		}), None).unwrap();
@@ -2425,7 +2487,7 @@ index 0000000..c381e49
 +		}
 +		core.runtime.block_on(async {
 +			for _ in 0..2 {
-+				assert!(core.gmail_message_brand("fixture".into(), "m".into()).await.unwrap().is_none());
++				assert!(core.imap_message_brand("fixture".into(), "m".into()).await.unwrap().is_none());
 +			}
 +			assert!(resolver.advertised("sender@news.example.org", "brand").await);
 +			let unsigned = b"From: Sender <sender@news.example.org>\r\nBIMI-Selector: v=BIMI1; s=brand;\r\n\r\nhello";
@@ -2434,7 +2496,7 @@ index 0000000..c381e49
 +			assert!(!core.inner.store.summary("fixture", "m").unwrap().unwrap().seen);
 +			// A logo fetch already has the bytes. Both public body-loading paths must reuse
 +			// them, even with no access to credentials or to a live IMAP server.
-+			let raw = core.inner.gmail_slot("fixture", "m", 0).unwrap();
++			let raw = core.inner.imap_raw_slot("fixture", "m", 0).unwrap();
 +			raw.read(4096, || async { Ok(Some(unsigned.to_vec())) }).await.unwrap();
 +			let detail = core.prefetch_message("fixture".into(), "m".into()).await.unwrap().unwrap();
 +			assert!(detail.html.contains("hello") && !detail.summary.seen);
@@ -2572,6 +2634,18 @@ index 0000000..c799714
 +4ZOU1rvk1woeteJJZHd7cLakW6ONJAEtWGe43ZVx/lqFXQH4kOMPuR/7h2G1Aie6
 +Fk6hsIjUv20=
 +-----END CERTIFICATE-----
+diff --git a/src/compose.rs b/src/compose.rs
+index b640d14..9e80fad 100644
+--- a/src/compose.rs
++++ b/src/compose.rs
+@@ -320,6 +320,7 @@ mod tests {
+ 				seen: true,
+ 				flagged: false,
+ 				has_attachment: true,
++				attachment_name: None,
+ 			},
+ 			to: vec![EmailAddress { name: None, email: "me@y.com".into() }, EmailAddress { name: None, email: "bob@x.com".into() }],
+ 			cc: vec![EmailAddress { name: None, email: "cat@x.com".into() }, EmailAddress { name: None, email: "ME@y.com".into() }],
 diff --git a/src/device.rs b/src/device.rs
 index fecbe05..65c3b8d 100644
 --- a/src/device.rs
@@ -2611,6 +2685,18 @@ index fecbe05..65c3b8d 100644
  		Ok(())
  	} else {
  		Err(CoreError::server(format!("Revoking the device failed ({})", response.status())))
+diff --git a/src/error.rs b/src/error.rs
+index 1be7a99..c47c86d 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -1,6 +1,6 @@
+ /// Errors crossing the FFI boundary. Each variant carries a message the UI can
+ /// show; the variant tells the UI how to react (re-auth, retry, give up).
+-#[derive(Debug, thiserror::Error, uniffi::Error)]
++#[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
+ pub enum CoreError {
+ 	/// The server rejected the credentials.
+ 	#[error("{message}")]
 diff --git a/src/folders.rs b/src/folders.rs
 index d69c7d8..118e073 100644
 --- a/src/folders.rs
@@ -2625,7 +2711,7 @@ index d69c7d8..118e073 100644
  		can_create: true,
  		can_rename: true,
 diff --git a/src/imap/actions.rs b/src/imap/actions.rs
-index 0b80b24..20174c0 100644
+index 0b80b24..b1d56bb 100644
 --- a/src/imap/actions.rs
 +++ b/src/imap/actions.rs
 @@ -27,19 +27,19 @@ fn uid_set(uids: &[u32]) -> String {
@@ -2679,7 +2765,7 @@ index 0b80b24..20174c0 100644
  			continue;
  		}
  		store_flags(session, &uids, flag, payload.value).await?;
-@@ -79,51 +83,215 @@ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pen
+@@ -79,51 +83,247 @@ async fn keywords(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pen
  	Ok(Outcome::Done)
  }
  
@@ -2793,40 +2879,52 @@ index 0b80b24..20174c0 100644
 +	}).await?
 +}
 +
-+pub async fn trash_ids(ctx: &ImapContext<'_>, mailbox: &str) -> Result<Vec<String>> {
-+	let path = mailbox_path(mailbox).ok_or_else(|| CoreError::invalid("Unknown Trash folder."))?;
++pub async fn cleanup_ids(ctx: &ImapContext<'_>, mailbox: &str, role: crate::CleanupFolderRole) -> Result<Vec<String>> {
++	let path = mailbox_path(mailbox).ok_or_else(|| CoreError::invalid("Unknown mailbox."))?;
 +	let mut session = ctx.connect().await?;
-+	require_uidplus(&mut session).await?;
++	let caps = with_timeout(session.capabilities()).await?.map_err(CoreError::from)?;
++	if !(caps.has_str("UIDPLUS") || matches!(role, crate::CleanupFolderRole::Spam) && caps.has_str("MOVE")) {
++		return Err(CoreError::server("This server does not support emptying this folder safely."));
+ 	}
 +	let folder = with_timeout(session.examine(path)).await?.map_err(CoreError::from)?;
 +	let validity = folder.uid_validity.filter(|value| *value > 0)
-+		.ok_or_else(|| CoreError::server("The server did not identify the Trash folder."))?;
++		.ok_or_else(|| CoreError::server("The server did not identify the folder."))?;
 +	let mut uids: Vec<u32> = with_timeout(session.uid_search("ALL")).await?.map_err(CoreError::from)?.into_iter().collect();
 +	uids.sort_unstable();
 +	Ok(uids.into_iter().map(|uid| sync::message_id(mailbox, validity, uid)).collect())
 +}
 +
-+pub async fn destroy_trash(
-+	ctx: &ImapContext<'_>, mailbox: &str, ids: &[String], mut removed: impl FnMut(&[String]) -> Result<()> + Send,
++pub async fn empty_folder(
++	ctx: &ImapContext<'_>, mailbox: &str, target: Option<&str>, ids: &[String], mut record: impl FnMut(&[String]) -> Result<()> + Send,
 +) -> Result<()> {
 +	let groups = group_by_mailbox(ids.iter());
 +	let Some(((source, validity), uids)) = groups.iter().next() else {
-+		return Err(CoreError::invalid("The selected messages no longer belong to this Trash folder."));
++		return Err(CoreError::invalid("The selected messages no longer belong to this folder."));
 +	};
 +	if groups.len() != 1 || source != mailbox || uids.len() != ids.len() {
-+		return Err(CoreError::invalid("The selected messages no longer belong to this Trash folder."));
++		return Err(CoreError::invalid("The selected messages no longer belong to this folder."));
 +	}
 +	let mut session = ctx.connect().await?;
-+	require_uidplus(&mut session).await?;
++	let caps = with_timeout(session.capabilities()).await?.map_err(CoreError::from)?;
++	let can_move = target.is_some() && caps.has_str("MOVE");
++	if !can_move && !caps.has_str("UIDPLUS") {
++		return Err(CoreError::server("This server does not support emptying this folder safely."));
++	}
 +	if !select(&mut session, mailbox, *validity).await? {
-+		return Err(CoreError::server("Trash changed on the server. Open it again before deleting messages."));
- 	}
++		return Err(CoreError::server("The folder changed on the server. Open it again."));
++	}
 +	for chunk in uids.chunks(50) {
 +		let existing = with_timeout(session.uid_search(format!("UID {}", uid_set(chunk)))).await?.map_err(CoreError::from)?;
 +		let confirmed: Vec<u32> = chunk.iter().copied().filter(|uid| existing.contains(uid)).collect();
 +		if confirmed.is_empty() { continue; }
-+		expunge_uids(&mut session, &confirmed).await?;
++		if let Some(trash) = target {
++			let moves = transfer_messages(ctx.store, &ctx.account_id, &mut session, can_move, mailbox, *validity, trash, &confirmed).await?;
++			ctx.store.record_imap_moves(&ctx.account_id, &moves)?;
++		} else {
++			expunge_uids(&mut session, &confirmed).await?;
++		}
 +		let ids: Vec<String> = confirmed.into_iter().map(|uid| sync::message_id(mailbox, *validity, uid)).collect();
-+		removed(&ids)?;
++		record(&ids)?;
 +	}
 +	Ok(())
 +}
@@ -2838,7 +2936,7 @@ index 0b80b24..20174c0 100644
 +	if path.chars().any(char::is_control) { return Err(CoreError::invalid("Invalid mailbox name.")); }
 +	let command = format!("UID {verb} {} {}", uid_set(uids), crate::imap::quote(path));
 +	with_timeout(async {
-+		let tag = session.run_command(command).await.map_err(CoreError::from)?;
++		let tag = session.run_command(command).await.map_err(|err| CoreError::Network { message: err.to_string() })?;
 +		let mut mapping = Vec::new();
 +		loop {
 +			let data = session.read_response().await.map_err(|err| CoreError::Network { message: err.to_string() })?
@@ -2869,6 +2967,32 @@ index 0b80b24..20174c0 100644
 +			if done { return Ok(mapping); }
 +		}
 +	}).await?
++}
++
++/// Returns old and new message IDs after the server acknowledges a move.
++async fn transfer_messages(store: &crate::store::Store, account: &str, session: &mut ImapSession, can_move: bool, source: &str, validity: u32, target: &str, uids: &[u32]) -> Result<Vec<(String, String)>> {
++	let path = mailbox_path(target).ok_or_else(|| CoreError::invalid("Unknown destination folder."))?;
++	if path.chars().any(char::is_control) { return Err(CoreError::invalid("Invalid mailbox name.")); }
++	let ids = uids.iter().map(|uid| sync::message_id(source, validity, *uid)).collect::<Vec<_>>();
++	let (fresh, mut completed) = if can_move { (ids, Vec::new()) } else { store.begin_imap_copy(account, target, &ids)? };
++	if !fresh.is_empty() {
++		let pending: Vec<_> = fresh.iter().filter_map(|id| split_message_id(id).map(|(_,_,uid)| uid)).collect();
++		let pairs = match transfer(session, can_move, &pending, path).await {
++			Ok(pairs) => pairs,
++			Err(error) => {
++				if !can_move && matches!(error, CoreError::Server { .. }) { store.cancel_rejected_copy(account,&fresh)?; }
++				return Err(error);
++			}
++		};
++		let mut destinations: BTreeMap<_,_> = pairs.into_iter().map(|(old,generation,new)|
++			(old,sync::message_id(target,generation,new))).collect();
++		let moves: Vec<_> = fresh.into_iter().zip(pending).map(|(id,uid)|
++			(id,destinations.remove(&uid).unwrap_or_default())).collect();
++		if !can_move { store.confirm_imap_copy(account,&moves)?; }
++		completed.extend(moves);
++	}
++	if !can_move { expunge_uids(session, uids).await?; }
++	Ok(completed)
  }
  
  async fn moves(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &PendingAction) -> Result<Outcome> {
@@ -2894,9 +3018,10 @@ index 0b80b24..20174c0 100644
  	}
  	let mut failures = Vec::new();
 -	for ((source, target), uids) in groups {
-+	for ((source, validity, target), uids) in groups {
- 		let Some(target_path) = mailbox_path(&target) else { continue };
+-		let Some(target_path) = mailbox_path(&target) else { continue };
 -		if !select(session, &source).await? {
++	for ((source, validity, target), uids) in groups {
++		if mailbox_path(&target).is_none() { continue; }
 +		if !select(session, &source, validity).await? {
  			continue;
  		}
@@ -2909,13 +3034,7 @@ index 0b80b24..20174c0 100644
 -				Err(error) => Err(error.into()),
 +		let result: Result<()> = async {
 +			for slice in uids.chunks(100) {
-+				let pairs = transfer(session, can_move, slice, target_path).await?;
-+				if !can_move { expunge(session, slice).await?; }
-+				let destinations: BTreeMap<_,_> = pairs.into_iter().map(|(old, next_gen, new)|
-+					(old, sync::message_id(&target, next_gen, new))).collect();
-+				// Even on servers omitting COPYUID, never reuse the old UID for a subsequent edit.
-+				let moves = slice.iter().map(|old| (sync::message_id(&source, validity, *old),
-+					destinations.get(old).cloned().unwrap_or_default())).collect::<Vec<_>>();
++				let moves = transfer_messages(ctx.store, &ctx.account_id, session, can_move, &source, validity, &target, slice).await?;
 +				ctx.store.record_imap_moves(&ctx.account_id, &moves)?;
  			}
 -		};
@@ -2924,7 +3043,7 @@ index 0b80b24..20174c0 100644
  		if let Err(error) = result {
  			if is_transient(&error) {
  				return Err(error);
-@@ -136,9 +304,9 @@ async fn moves(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pendin
+@@ -136,9 +336,9 @@ async fn moves(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &Pendin
  
  async fn destroy(ctx: &ImapContext<'_>, session: &mut ImapSession, action: &PendingAction) -> Result<Outcome> {
  	let Ok(payload) = serde_json::from_str::<DestroyAction>(&action.payload) else { return Ok(Outcome::Done) };
@@ -2937,7 +3056,7 @@ index 0b80b24..20174c0 100644
  			continue;
  		}
  		expunge(session, &uids).await?;
-@@ -168,7 +336,7 @@ async fn send_or_save(
+@@ -168,7 +368,7 @@ async fn send_or_save(
  ) -> Result<Outcome> {
  	let Ok(mut payload) = serde_json::from_str::<OutgoingAction>(&action.payload) else { return Ok(Outcome::Done) };
  	if payload.submit_attempted {
@@ -2946,7 +3065,7 @@ index 0b80b24..20174c0 100644
  			"The app stopped while sending this message. It may have been sent: check Sent, then discard this or retry.".into(),
  		));
  	}
-@@ -208,14 +376,22 @@ async fn send_or_save(
+@@ -208,14 +408,22 @@ async fn send_or_save(
  	ctx.store.update_action_payload(action.seq, &serde_json::to_string(&payload)?)?;
  	match smtp::send(&ctx.config, &ctx.auth, message).await {
  		Ok(()) => {}
@@ -2971,7 +3090,7 @@ index 0b80b24..20174c0 100644
  	report.needs_sync = true;
  	// Best effort from here on: the message is already out.
  	if !files_sent_mail(&ctx.config.outgoing.host) {
-@@ -230,41 +406,50 @@ async fn send_or_save(
+@@ -230,41 +438,50 @@ async fn send_or_save(
  /// Removes the draft a saved or sent message replaces.
  async fn delete_replaced(session: &mut ImapSession, payload: &OutgoingAction) -> Result<()> {
  	let Some(old) = payload.message.replaces_draft_id.as_deref() else { return Ok(()) };
@@ -3028,7 +3147,7 @@ index 0b80b24..20174c0 100644
  			Ok(Outcome::Failed(message)) => {
  				ctx.store.fail_action(action.seq, &message)?;
  				report.outbox_changed |= outgoing;
-@@ -280,5 +465,96 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
+@@ -280,5 +497,145 @@ pub async fn flush(ctx: &ImapContext<'_>, data_dir: &Path) -> Result<FlushReport
  		}
  	}
  	let _ = session.logout().await;
@@ -3093,6 +3212,55 @@ index 0b80b24..20174c0 100644
 +	}
 +
 +	#[tokio::test]
++	async fn spam_moves_to_trash_before_any_targeted_expunge() {
++		for can_move in [true, false] {
++			let (mut session, server) = fake_folder(true, 22).await;
++			let dir = tempfile::tempdir().unwrap();
++			let file = dir.path().join("mail.sqlite");
++			let store = crate::store::Store::open(&file).unwrap();
++			rusqlite::Connection::open(&file).unwrap().execute("INSERT INTO accounts(id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at) VALUES('a','a@x.test','','','','','a',0)",[]).unwrap();
++			let moves = transfer_messages(&store, "a", &mut session, can_move, "m/Junk", 22, "m/Trash", &[7, 8]).await.unwrap();
++			assert_eq!(moves, vec![("v22/m/Junk:7".into(), "v23/m/Trash:51".into()), ("v22/m/Junk:8".into(), "v23/m/Trash:52".into())]);
++			drop(session);
++			let commands = server.await.unwrap();
++			let commands: Vec<_> = commands.iter().filter(|c| c.starts_with("UID ") || *c == "EXPUNGE").collect();
++			if can_move {
++				assert_eq!(commands, vec!["UID MOVE 7,8 \"Trash\""]);
++			} else {
++				assert_eq!(commands.len(), 3);
++				assert_eq!(commands[0], "UID COPY 7,8 \"Trash\"");
++				assert!(commands[1].starts_with("UID STORE 7,8 "));
++				assert_eq!(commands[2], "UID EXPUNGE 7,8");
++			}
++		}
++	}
++
++	#[tokio::test]
++	async fn copy_retries_only_finish_acknowledged_transfers() {
++		let dir = tempfile::tempdir().unwrap();
++		let file = dir.path().join("mail.sqlite");
++		let store = crate::store::Store::open(&file).unwrap();
++		rusqlite::Connection::open(&file).unwrap().execute("INSERT INTO accounts(id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at) VALUES('a','a@x.test','','','','','a',0)", []).unwrap();
++		let source = vec!["v22/m/Junk:7".to_string()];
++		assert_eq!(store.begin_imap_copy("a", "m/Trash", &source).unwrap().0, source);
++		drop(store);
++		let store = crate::store::Store::open(&file).unwrap();
++		let (mut session, server) = fake_folder(true, 22).await;
++		assert!(transfer_messages(&store, "a", &mut session, false, "m/Junk", 22, "m/Trash", &[7]).await.is_err());
++		let mapping = vec![(source[0].clone(), "v23/m/Trash:51".to_string())];
++		store.confirm_imap_copy("a", &mapping).unwrap();
++		let resumed = transfer_messages(&store, "a", &mut session, false, "m/Junk", 22, "m/Trash", &[7]).await.unwrap();
++		assert_eq!(resumed, mapping);
++		store.record_imap_moves("a", &resumed).unwrap();
++		assert_eq!(store.imap_current_id("a", &source[0]).unwrap(), mapping[0].1);
++		drop(session);
++		let commands = server.await.unwrap();
++		assert!(!commands.iter().any(|c| c.contains("COPY")));
++		assert_eq!(commands.iter().filter(|c| c.starts_with("UID STORE")).count(), 1);
++		assert_eq!(commands.iter().filter(|c| c.as_str() == "UID EXPUNGE 7").count(), 1);
++	}
++
++	#[tokio::test]
 +	async fn moved_messages_keep_the_servers_exact_new_uids() {
 +		let (mut session, server) = fake_folder(true, 22).await;
 +		for is_move in [true, false] {
@@ -3128,10 +3296,10 @@ index 0b80b24..20174c0 100644
  }
 diff --git a/src/imap/idle.rs b/src/imap/idle.rs
 new file mode 100644
-index 0000000..e343b8b
+index 0000000..1937a55
 --- /dev/null
 +++ b/src/imap/idle.rs
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,338 @@
 +use std::time::Duration;
 +
 +use async_imap::extensions::idle::IdleResponse;
@@ -3376,7 +3544,7 @@ index 0000000..e343b8b
 +			let config = MailServerConfig { incoming, outgoing, username: "fixture".into() };
 +			let store = &core.inner.store;
 +			store.insert_imap_account("a", "me@example.test", "Me", "imap://127.0.0.1", &config, "app_password").unwrap();
-+			store.replace_mailboxes("a", &[Mailbox {
++			store.stage_mailboxes("a", vec![Mailbox {
 +				id: "m/INBOX".into(), account_id: "a".into(), name: "Inbox".into(), parent_id: Some(ADDRESS_ID.into()),
 +				role: Some("inbox".into()), sort_order: 0, total_emails: 0, unread_emails: 0,
 +			}]).unwrap();
@@ -3423,11 +3591,13 @@ index 0000000..e343b8b
 +		let account_id = "fixture";
 +		let email = "fixture@example.test";
 +		store.insert_imap_account(account_id, email, email, "imap://127.0.0.1", &config, "app_password").unwrap();
-+		store.replace_mailboxes(account_id, &[Mailbox {
++		store.stage_mailboxes(account_id, vec![Mailbox {
 +			id: "m/INBOX".into(), account_id: account_id.into(), name: "INBOX".into(),
 +			parent_id: Some(ADDRESS_ID.into()), role: Some("inbox".into()), sort_order: 0, total_emails: 0, unread_emails: 0,
 +		}]).unwrap();
 +		let ctx = ImapContext { account_id: account_id.into(), store: &store, email: email.into(), config, auth: Auth::Password("secret".into()) };
++		let (requested, waiting) = tokio::sync::oneshot::channel();
++		let (release, resume) = tokio::sync::oneshot::channel();
 +		let peer = tokio::spawn(async move {
 +			let mut server = Server::accept(&listener).await;
 +			let status = server.command(r#"STATUS "INBOX" (MESSAGES UNSEEN)"#).await;
@@ -3437,6 +3607,8 @@ index 0000000..e343b8b
 +			let uid = server.command("FETCH 1:1 (UID)").await;
 +			server.reply(&format!("* 1 FETCH (UID 42)\r\n{uid} OK found\r\n")).await;
 +			let fetch = server.command("UID FETCH 42 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.6144>)").await;
++			requested.send(()).unwrap();
++			resume.await.unwrap();
 +			let message = "From: Fixture <sender@example.test>\r\nSubject: Arrived via IDLE\r\n\r\nHello\r\n";
 +			server.reply(&format!(
 +				"* 1 FETCH (UID 42 FLAGS () RFC822.SIZE {0} BODY[]<0> {{{0}}}\r\n{message})\r\n{fetch} OK fetched\r\n",
@@ -3447,7 +3619,18 @@ index 0000000..e343b8b
 +		});
 +		idle_server.reply("* 1 EXISTS\r\n").await;
 +		assert_eq!(next_event(&mut events).await, GmailIdleEvent::Changed);
-+		sync_inbox_quick(&ctx, &|| {}, &|_| {}, &|_| {}).await.unwrap();
++		let inbox = crate::Folder::Role { role: "inbox".into() };
++		let verify_commit = || {
++			assert!(store.summary(account_id, "v1/m/INBOX:42").unwrap().is_some());
++			assert_eq!(store.server_unread(account_id, &inbox).unwrap(), 1);
++		};
++		let (synced, ()) = tokio::join!(sync_inbox_quick(&ctx, &verify_commit, &|_| {}, &|_| {}), async {
++			waiting.await.unwrap();
++			assert!(store.summary(account_id, "v1/m/INBOX:42").unwrap().is_none());
++			assert_eq!(store.server_unread(account_id, &inbox).unwrap(), 0);
++			release.send(()).unwrap();
++		});
++		synced.unwrap();
 +		peer.await.unwrap();
 +		let result = store.summary(account_id, "v1/m/INBOX:42").unwrap().unwrap();
 +		assert_eq!(result.subject, "Arrived via IDLE");
@@ -3549,12 +3732,28 @@ index b27e6aa..6a07d73 100644
  	async fn xoauth2_login_sends_the_bearer_response() {
  		let (port, server) = fake_server(false).await;
 diff --git a/src/imap/sync.rs b/src/imap/sync.rs
-index d98fb2d..fa9dc3e 100644
+index d98fb2d..a5d155c 100644
 --- a/src/imap/sync.rs
 +++ b/src/imap/sync.rs
-@@ -19,7 +19,9 @@ use crate::imap::{self, with_timeout, ImapSession};
+@@ -7,19 +7,22 @@
+ //! is not tracked, so a server that renumbers a folder needs the account added
+ //! again.
+ 
+-use std::collections::{HashMap, HashSet};
++use std::collections::{BTreeMap, HashMap, HashSet};
+ 
++use async_imap::imap_proto::{BodyParams, BodyStructure};
+ use async_imap::types::{Flag, NameAttribute};
+ use futures::TryStreamExt;
+-use mail_parser::{Address, MessageParser, MimeHeaders};
++use mail_parser::{Address, Message, MessageParser, MimeHeaders};
+ 
+ use crate::compose;
+ use crate::error::{CoreError, Result};
+ use crate::imap::{self, with_timeout, ImapSession};
  use crate::sanitize;
- use crate::store::{StoredBody, StoredMessage, Store};
+-use crate::store::{StoredBody, StoredMessage, Store};
++use crate::store::{InboxCountChange, MailboxSnapshot, StoredBody, StoredMessage, Store};
  use crate::sync::{PAGE, WINDOW};
 -use crate::types::{Attachment, EmailAddress, Folder, Identity, Mailbox, MailServerConfig, MessageDetail, MessageSummary};
 +#[cfg(test)]
@@ -3563,7 +3762,7 @@ index d98fb2d..fa9dc3e 100644
  
  /// The top-level mailbox that stands for the account's address.
  pub const ADDRESS_ID: &str = "address";
-@@ -51,14 +53,19 @@ pub fn mailbox_path(id: &str) -> Option<&str> {
+@@ -51,14 +54,19 @@ pub fn mailbox_path(id: &str) -> Option<&str> {
  	id.strip_prefix("m/")
  }
  
@@ -3589,7 +3788,89 @@ index d98fb2d..fa9dc3e 100644
  }
  
  /// The role of a folder: the server's special-use attribute first, then the
-@@ -206,18 +213,20 @@ fn one_line(text: &str, max: usize) -> String {
+@@ -100,7 +108,7 @@ fn sort_order(role: Option<&str>) -> u32 {
+ 	}
+ }
+ 
+-pub async fn sync_mailboxes(ctx: &ImapContext<'_>, session: &mut ImapSession) -> Result<Vec<Mailbox>> {
++pub async fn sync_mailboxes(ctx: &ImapContext<'_>, session: &mut ImapSession) -> Result<MailboxSnapshot> {
+ 	struct Folder {
+ 		path: String,
+ 		delimiter: Option<String>,
+@@ -165,12 +173,12 @@ pub async fn sync_mailboxes(ctx: &ImapContext<'_>, session: &mut ImapSession) ->
+ 			unread_emails: status.as_ref().and_then(|s| s.unseen).unwrap_or(0),
+ 		});
+ 	}
+-	ctx.store.replace_mailboxes(&ctx.account_id, &mailboxes)?;
++	let snapshot = ctx.store.stage_mailboxes(&ctx.account_id, mailboxes)?;
+ 	ctx.store.replace_identities(
+ 		&ctx.account_id,
+ 		&[Identity { id: "imap".into(), name: String::new(), email: ctx.email.clone() }],
+ 	)?;
+-	Ok(mailboxes)
++	Ok(snapshot)
+ }
+ 
+ fn addr_name(address: &mail_parser::Addr<'_>) -> String {
+@@ -203,21 +211,80 @@ fn one_line(text: &str, max: usize) -> String {
+ 	collapsed.chars().take(max).collect()
+ }
+ 
++fn mime_attachment_name<'a>(message: &'a Message<'_>) -> Option<&'a str> {
++	std::iter::once(message.root_part()).chain(message.attachments()).find_map(|part| {
++		let disposition = part.content_disposition().map(|value| value.ctype());
++		let explicit = disposition.is_some_and(|value| value.eq_ignore_ascii_case("attachment"));
++		let inline = disposition.is_some_and(|value| value.eq_ignore_ascii_case("inline"));
++		if inline || (!explicit && part.content_id().is_some()) { return None; }
++		part.attachment_name().map(str::trim).filter(|name| !name.is_empty())
++	})
++}
++
++/// Reuse the MIME parser for encoded words and extended or continued parameters.
++fn filename_parameter(params: &BodyParams<'_>, key: &str) -> Option<String> {
++	let mut header = String::from("Content-Disposition: attachment");
++	for (param, value) in params.as_ref()? {
++		let param = param.to_ascii_lowercase();
++		let Some(suffix) = param.strip_prefix(key) else { continue };
++		if !suffix.is_empty() && !(suffix.starts_with('*') && suffix.bytes().all(|b| b == b'*' || b.is_ascii_digit())) {
++			continue;
++		}
++		header.push_str("; filename");
++		header.push_str(suffix);
++		header.push_str("=\"");
++		for ch in value.chars().filter(|ch| !matches!(ch, '\r' | '\n')) {
++			if matches!(ch, '\\' | '"') { header.push('\\'); }
++			header.push(ch);
++		}
++		header.push('"');
++	}
++	header.push_str("\r\n\r\n");
++	let message = MessageParser::default().parse_headers(&header)?;
++	message.root_part().attachment_name().map(str::trim).filter(|name| !name.is_empty()).map(str::to_string)
++}
++
++fn attachment_name(body: &BodyStructure<'_>) -> Option<String> {
++	let (common, content_id) = match body {
++		BodyStructure::Basic { common, other, .. }
++		| BodyStructure::Text { common, other, .. }
++		| BodyStructure::Message { common, other, .. } => (common, other.id.as_deref()),
++		BodyStructure::Multipart { common, .. } => (common, None),
++	};
++	let disposition = common.disposition.as_ref();
++	let marked_attachment = disposition.is_some_and(|value| value.ty.eq_ignore_ascii_case("attachment"));
++	let inline = disposition.is_some_and(|value| value.ty.eq_ignore_ascii_case("inline"));
++	let name = if marked_attachment || (content_id.is_none() && !inline) {
++		disposition.and_then(|value| filename_parameter(&value.params, "filename"))
++			.or_else(|| filename_parameter(&common.ty.params, "name"))
++	} else {
++		None
++	};
++	name.or_else(|| match body {
++		BodyStructure::Multipart { bodies, .. } if !marked_attachment => bodies.iter().find_map(attachment_name),
++		_ => None,
++	})
++}
++
  /// A summary row from the head of a message (headers and the start of the body).
  pub fn parse_summary(
  	mailbox: &str,
@@ -3607,19 +3888,46 @@ index d98fb2d..fa9dc3e 100644
  	let flagged = flags.iter().any(|f| matches!(f, Flag::Flagged));
  	let Some(message) = parsed else {
  		return StoredMessage {
++			gmail_message_id: None,
++			rfc_message_id: None,
 +			bimi_selector: None,
  			thread_id: id.clone(),
  			id,
  			mailbox_id: mailbox.into(),
-@@ -263,6 +272,7 @@ pub fn parse_summary(
+@@ -230,6 +297,7 @@ pub fn parse_summary(
+ 			seen,
+ 			flagged,
+ 			has_attachment: false,
++			attachment_name: None,
+ 			size,
+ 		};
+ 	};
+@@ -257,12 +325,17 @@ pub fn parse_summary(
+ 		.or_else(|| message.message_id().map(str::to_string))
+ 		.map(|root| format!("t/{root}"))
+ 		.unwrap_or_else(|| id.clone());
+-	let has_attachment = message
++	let attachment_name = mime_attachment_name(&message);
++	let has_attachment = attachment_name.is_some() || message.root_part().content_disposition()
++		.is_some_and(|value| value.ctype().eq_ignore_ascii_case("attachment")) || message
+ 		.root_part()
+ 		.content_type()
  		.map(|ct| ct.ctype().eq_ignore_ascii_case("multipart") && ct.subtype().unwrap_or_default().eq_ignore_ascii_case("mixed"))
  		.unwrap_or(false);
  	StoredMessage {
++		gmail_message_id: None,
++		rfc_message_id: message.message_id().map(strip_brackets),
 +		bimi_selector: headers_complete(bytes).then(|| crate::bimi::selector_hint(&message)),
  		id,
  		thread_id,
  		mailbox_id: mailbox.into(),
-@@ -280,19 +290,19 @@ pub fn parse_summary(
+@@ -275,24 +348,25 @@ pub fn parse_summary(
+ 		seen,
+ 		flagged,
+ 		has_attachment,
++		attachment_name: attachment_name.map(str::to_string).or_else(|| (size > 0 && size as usize <= bytes.len()).then(String::new)),
+ 		size,
+ 	}
  }
  
  /// True once the header block has ended, i.e. the fetched bytes include the blank line after it.
@@ -3632,40 +3940,111 @@ index d98fb2d..fa9dc3e 100644
  /// summary window (Google's notification mail carries several KB of ARC and DKIM headers ahead of
  /// `From` and `Subject`) is fetched again with a much larger one, so it is not stored blank.
 -async fn fetch_summaries(session: &mut ImapSession, mailbox: &str, uids: &[u32]) -> Result<Vec<StoredMessage>> {
-+async fn fetch_summaries(session: &mut ImapSession, mailbox: &str, validity: u32, uids: &[u32]) -> Result<Vec<StoredMessage>> {
++async fn fetch_summaries(session: &mut ImapSession, gmail: bool, mailbox: &str, validity: u32, uids: &[u32]) -> Result<Vec<StoredMessage>> {
  	let mut rows = Vec::with_capacity(uids.len());
  	let mut truncated: Vec<u32> = Vec::new();
 -	fetch_window(session, mailbox, uids, SUMMARY_BYTES, &mut rows, Some(&mut truncated)).await?;
-+	fetch_window(session, mailbox, validity, uids, SUMMARY_BYTES, &mut rows, Some(&mut truncated)).await?;
++	fetch_window(session, gmail, mailbox, validity, uids, SUMMARY_BYTES, &mut rows, Some(&mut truncated)).await?;
  	if !truncated.is_empty() {
 -		fetch_window(session, mailbox, &truncated, LARGE_SUMMARY_BYTES, &mut rows, None).await?;
-+		fetch_window(session, mailbox, validity, &truncated, LARGE_SUMMARY_BYTES, &mut rows, None).await?;
++		fetch_window(session, gmail, mailbox, validity, &truncated, LARGE_SUMMARY_BYTES, &mut rows, None).await?;
  	}
  	Ok(rows)
  }
-@@ -302,6 +312,7 @@ async fn fetch_summaries(session: &mut ImapSession, mailbox: &str, uids: &[u32])
+@@ -301,7 +375,9 @@ async fn fetch_summaries(session: &mut ImapSession, mailbox: &str, uids: &[u32])
+ /// whose headers did not fit is left out of `rows` and its uid collected there instead.
  async fn fetch_window(
  	session: &mut ImapSession,
++	gmail: bool,
  	mailbox: &str,
 +	validity: u32,
  	uids: &[u32],
  	window: usize,
  	rows: &mut Vec<StoredMessage>,
-@@ -328,7 +339,7 @@ async fn fetch_window(
+@@ -309,7 +385,8 @@ async fn fetch_window(
+ ) -> Result<()> {
+ 	for chunk in uids.chunks(UIDS_PER_FETCH) {
+ 		let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+-		let query = format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{window}>)");
++		let extension = if gmail { " X-GM-MSGID" } else { "" };
++		let query = format!("(UID FLAGS{extension} INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{window}>)");
+ 		let fetched: Vec<_> = with_timeout(async {
+ 			let stream = session.uid_fetch(&set, &query).await?;
+ 			stream.try_collect::<Vec<_>>().await
+@@ -328,19 +405,22 @@ async fn fetch_window(
  			}
  			let flags: Vec<Flag<'_>> = fetch.flags().collect();
  			let received = fetch.internal_date().map(|d| d.timestamp()).unwrap_or(0);
 -			rows.push(parse_summary(mailbox, uid, &flags, received, size as i64, body));
-+			rows.push(parse_summary(mailbox, validity, uid, &flags, received, size as i64, body));
++			let mut row = parse_summary(mailbox, validity, uid, &flags, received, size as i64, body);
++			row.gmail_message_id = fetch.gmail_msg_id().map(u64::to_string);
++			rows.push(row);
  		}
  	}
  	Ok(())
-@@ -385,16 +396,22 @@ const NOTIFY_WITHIN_SECS: i64 = 2 * 24 * 3600;
+ }
+ 
+ /// Flags for `uids`, to refresh messages already stored.
+-async fn fetch_flags(session: &mut ImapSession, uids: &[u32]) -> Result<HashMap<u32, (bool, bool)>> {
++async fn fetch_flags(session: &mut ImapSession, gmail: bool, uids: &[u32]) -> Result<HashMap<u32, (bool, bool, Option<u64>)>> {
++	let fields = if gmail { "(UID FLAGS X-GM-MSGID)" } else { "(UID FLAGS)" };
+ 	let mut out = HashMap::new();
+ 	for chunk in uids.chunks(UIDS_PER_FETCH * 5) {
+ 		let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+ 		let fetched: Vec<_> = with_timeout(async {
+-			let stream = session.uid_fetch(&set, "(UID FLAGS)").await?;
++			let stream = session.uid_fetch(&set, fields).await?;
+ 			stream.try_collect::<Vec<_>>().await
+ 		})
+ 		.await?
+@@ -348,12 +428,40 @@ async fn fetch_flags(session: &mut ImapSession, uids: &[u32]) -> Result<HashMap<
+ 		for fetch in &fetched {
+ 			let Some(uid) = fetch.uid else { continue };
+ 			let flags: Vec<Flag<'_>> = fetch.flags().collect();
+-			out.insert(uid, (flags.iter().any(|f| matches!(f, Flag::Seen)), flags.iter().any(|f| matches!(f, Flag::Flagged))));
++			out.insert(uid, (flags.iter().any(|f| matches!(f, Flag::Seen)), flags.iter().any(|f| matches!(f, Flag::Flagged)), fetch.gmail_msg_id().copied()));
+ 		}
+ 	}
+ 	Ok(out)
+ }
+ 
++/// Resolve attachment names for legacy list rows without fetching any MIME part content.
++pub async fn attachment_names(ctx: &ImapContext<'_>, ids: &[String]) -> Result<HashMap<String, String>> {
++	let mut groups = BTreeMap::new();
++	let mut names = HashMap::new();
++	for id in ids {
++		let Some((mailbox, validity, uid)) = split_message_id(id) else { continue };
++		let Some(path) = mailbox_path(mailbox) else { continue };
++		groups.entry((path, validity)).or_insert_with(BTreeMap::new).insert(uid, id);
++	}
++	if groups.is_empty() { return Ok(names); }
++	let mut session = ctx.connect().await?;
++	for ((mailbox, validity), messages) in groups {
++		let selected = with_timeout(session.examine(mailbox)).await?.map_err(CoreError::from)?;
++		if selected.uid_validity != Some(validity) { continue; }
++		let uids = messages.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
++		let fetched = with_timeout(async {
++			session.uid_fetch(uids, "(UID BODYSTRUCTURE)").await?.try_collect::<Vec<_>>().await
++		}).await?.map_err(CoreError::from)?;
++		for message in &fetched {
++			let id = message.uid.and_then(|uid| messages.get(&uid));
++			if let (Some(id), Some(structure)) = (id, message.bodystructure()) {
++				names.insert((*id).clone(), attachment_name(structure).unwrap_or_default());
++			}
++		}
++	}
++	Ok(names)
++}
++
+ /// Sequence range holding the `count` newest messages after skipping `skip`
+ /// of the `exists` in the selected folder. Sequence numbers run oldest to
+ /// newest, so this needs no search over the whole folder.
+@@ -385,49 +493,59 @@ const NOTIFY_WITHIN_SECS: i64 = 2 * 24 * 3600;
  
  /// Syncs one folder; returns the unread inbox messages that are new since the
  /// last sync (empty for the first sync of an account, `announce == false`).
 -async fn sync_folder(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox: &Mailbox, announce: bool) -> Result<Vec<StoredMessage>> {
-+async fn sync_folder(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox: &Mailbox, announce: bool, on_brands: &(dyn Fn(Vec<String>) + Sync)) -> Result<Vec<StoredMessage>> {
++async fn sync_folder(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox: &Mailbox, counts: &[InboxCountChange], announce: bool, on_brands: &(dyn Fn(Vec<String>) + Sync)) -> Result<Vec<StoredMessage>> {
  	let Some(path) = mailbox_path(&mailbox.id) else { return Ok(vec![]) };
  	let selected = with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
 +	let validity = uid_validity(selected.uid_validity)?;
@@ -3678,20 +4057,22 @@ index d98fb2d..fa9dc3e 100644
 -	let mut rows = fetch_summaries(session, &mailbox.id, &new).await?;
 -	let arrived: Vec<StoredMessage> = if announce && mailbox.role.as_deref() == Some("inbox") {
 +	let (known, new): (Vec<u32>, Vec<u32>) = window.iter().partition(|uid| local.contains(&message_id(&mailbox.id, validity, **uid)));
-+	let mut rows = fetch_summaries(session, &mailbox.id, validity, &new).await?;
++	let gmail = imap::is_gmail_host(&ctx.config.incoming.host);
++	let mut rows = fetch_summaries(session, gmail, &mailbox.id, validity, &new).await?;
 +	// The initial snapshot and a UIDVALIDITY reset are history, not new deliveries.
-+	let brands = if !reset && mailbox.role.as_deref() == Some("inbox") && imap::is_gmail_host(&ctx.config.incoming.host) {
++	let brands = if !reset && mailbox.role.as_deref() == Some("inbox") {
 +		rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
 +	} else { Vec::new() };
 +	let arrived: Vec<StoredMessage> = if announce && !reset && mailbox.role.as_deref() == Some("inbox") {
  		let cutoff = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - NOTIFY_WITHIN_SECS;
  		rows.iter().filter(|r| !r.seen && r.received_at >= cutoff).cloned().collect()
  	} else {
-@@ -402,17 +419,17 @@ async fn sync_folder(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox:
+ 		vec![]
  	};
  	if !known.is_empty() {
- 		let flags = fetch_flags(session, &known).await?;
+-		let flags = fetch_flags(session, &known).await?;
 -		let ids: Vec<String> = known.iter().map(|uid| message_id(&mailbox.id, *uid)).collect();
++		let flags = fetch_flags(session, gmail, &known).await?;
 +		let ids: Vec<String> = known.iter().map(|uid| message_id(&mailbox.id, validity, *uid)).collect();
  		let mut blank: Vec<u32> = Vec::new();
  		for mut row in ctx.store.stored_messages(&ctx.account_id, &ids)? {
@@ -3704,20 +4085,25 @@ index d98fb2d..fa9dc3e 100644
  				}
  			}
 -			if let Some((_, uid)) = split_message_id(&row.id) {
+-				if let Some((seen, flagged)) = flags.get(&uid) {
 +			if let Some((_, _, uid)) = split_message_id(&row.id) {
- 				if let Some((seen, flagged)) = flags.get(&uid) {
++				if let Some((seen, flagged, gmail_id)) = flags.get(&uid) {
  					row.seen = *seen;
  					row.flagged = *flagged;
-@@ -421,13 +438,14 @@ async fn sync_folder(ctx: &ImapContext<'_>, session: &mut ImapSession, mailbox:
++					if let Some(id) = gmail_id { row.gmail_message_id = Some(id.to_string()); }
+ 				}
+ 			}
++			row.attachment_name = None;
  			rows.push(row);
  		}
  		if !blank.is_empty() {
 -			rows.extend(fetch_summaries(session, &mailbox.id, &blank).await?);
-+			rows.extend(fetch_summaries(session, &mailbox.id, validity, &blank).await?);
++			rows.extend(fetch_summaries(session, gmail, &mailbox.id, validity, &blank).await?);
  		}
  	}
- 	ctx.store.upsert_messages(&ctx.account_id, &rows)?;
+-	ctx.store.upsert_messages(&ctx.account_id, &rows)?;
 -	let keep: Vec<String> = window.iter().map(|uid| message_id(&mailbox.id, *uid)).collect();
++	ctx.store.store_summary_page(&ctx.account_id, &rows, counts)?;
 +	let keep: Vec<String> = window.iter().map(|uid| message_id(&mailbox.id, validity, *uid)).collect();
  	let since = if complete { None } else { rows.iter().map(|r| r.received_at).min() };
  	ctx.store.prune_mailbox(&ctx.account_id, &mailbox.id, &keep, since)?;
@@ -3725,33 +4111,41 @@ index d98fb2d..fa9dc3e 100644
  	Ok(arrived)
  }
  
-@@ -449,6 +467,7 @@ pub async fn sync_messages(
- 	mailboxes: &[Mailbox],
+@@ -446,12 +564,14 @@ fn timing() -> bool {
+ pub async fn sync_messages(
+ 	ctx: &ImapContext<'_>,
+ 	session: &mut ImapSession,
+-	mailboxes: &[Mailbox],
++	snapshot: &MailboxSnapshot,
  	on_progress: &(dyn Fn() + Sync),
  	on_new: &(dyn Fn(&StoredMessage) + Sync),
 +	on_brands: &(dyn Fn(Vec<String>) + Sync),
  ) -> Result<()> {
  	let started = std::time::Instant::now();
  	// The first sync of an account fills an empty store; nothing in it is news.
-@@ -459,7 +478,7 @@ pub async fn sync_messages(
++	let mailboxes = &snapshot.folders;
+ 	let announce = mailboxes.iter().filter(|m| m.parent_id.is_some()).any(|m| ctx.store.local_count_in_mailbox(&ctx.account_id, &m.id).unwrap_or(0) > 0);
+ 	let mut folders: Vec<&Mailbox> = mailboxes.iter().filter(|m| m.parent_id.is_some()).collect();
+ 	// Archive views repeat mail from elsewhere and are the largest; they go last.
+@@ -459,7 +579,7 @@ pub async fn sync_messages(
  	let split = folders.iter().take_while(|m| m.role.as_deref() == Some("inbox")).count();
  	let (first, rest) = folders.split_at(split);
  	for mailbox in first {
 -		for message in sync_folder(ctx, session, mailbox, announce).await? {
-+		for message in sync_folder(ctx, session, mailbox, announce, on_brands).await? {
++		for message in sync_folder(ctx, session, mailbox, snapshot.counts_for(&mailbox.id), announce, on_brands).await? {
  			on_new(&message);
  		}
  		on_progress();
-@@ -475,7 +494,7 @@ pub async fn sync_messages(
+@@ -475,7 +595,7 @@ pub async fn sync_messages(
  	let next = || queue.lock().unwrap().pop_front();
  	let work = async |session: &mut ImapSession| -> Result<()> {
  		while let Some(mailbox) = next() {
 -			for message in sync_folder(ctx, session, mailbox, announce).await? {
-+			for message in sync_folder(ctx, session, mailbox, announce, on_brands).await? {
++			for message in sync_folder(ctx, session, mailbox, snapshot.counts_for(&mailbox.id), announce, on_brands).await? {
  				on_new(&message);
  			}
  			on_progress();
-@@ -512,6 +531,7 @@ pub async fn sync_inbox_quick(
+@@ -512,6 +632,7 @@ pub async fn sync_inbox_quick(
  	ctx: &ImapContext<'_>,
  	on_progress: &(dyn Fn() + Sync),
  	on_new: &(dyn Fn(&StoredMessage) + Sync),
@@ -3759,16 +4153,27 @@ index d98fb2d..fa9dc3e 100644
  ) -> Result<()> {
  	let started = std::time::Instant::now();
  	let inboxes: Vec<Mailbox> = ctx.store.mailboxes(&ctx.account_id)?.into_iter().filter(|m| m.role.as_deref() == Some("inbox") && m.parent_id.is_some()).collect();
-@@ -527,7 +547,7 @@ pub async fn sync_inbox_quick(
- 			if let Ok(Ok(status)) = with_timeout(session.status(path, "(MESSAGES UNSEEN)")).await {
- 				ctx.store.set_mailbox_counts(&ctx.account_id, &mailbox.id, status.exists, status.unseen.unwrap_or(0))?;
- 			}
+@@ -520,14 +641,14 @@ pub async fn sync_inbox_quick(
+ 	}
+ 	let mut session = ctx.connect().await?;
+ 	let result = async {
+-		for mailbox in &inboxes {
++		for mailbox in inboxes {
+ 			// Never announce into an empty store: that is a first sync, not news.
+ 			let announce = ctx.store.local_count_in_mailbox(&ctx.account_id, &mailbox.id)? > 0;
+ 			let Some(path) = mailbox_path(&mailbox.id) else { continue };
+-			if let Ok(Ok(status)) = with_timeout(session.status(path, "(MESSAGES UNSEEN)")).await {
+-				ctx.store.set_mailbox_counts(&ctx.account_id, &mailbox.id, status.exists, status.unseen.unwrap_or(0))?;
+-			}
 -			for message in sync_folder(ctx, &mut session, mailbox, announce).await? {
-+			for message in sync_folder(ctx, &mut session, mailbox, announce, on_brands).await? {
++			let status = with_timeout(session.status(path, "(MESSAGES UNSEEN)")).await.ok().and_then(|reply| reply.ok());
++			let counts = status.and_then(|s| Some(InboxCountChange::new(&mailbox.id,
++				(mailbox.total_emails, mailbox.unread_emails), (s.exists, s.unseen?))));
++			for message in sync_folder(ctx, &mut session, &mailbox, counts.as_slice(), announce, on_brands).await? {
  				on_new(&message);
  			}
  			on_progress();
-@@ -556,9 +576,11 @@ pub async fn fetch_older(ctx: &ImapContext<'_>, folder: &Folder) -> Result<u32>
+@@ -556,9 +677,11 @@ pub async fn fetch_older(ctx: &ImapContext<'_>, folder: &Folder) -> Result<u32>
  	for mailbox in targets {
  		let Some(path) = mailbox_path(&mailbox) else { continue };
  		let selected = with_timeout(session.select(path)).await?.map_err(CoreError::from)?;
@@ -3777,33 +4182,83 @@ index d98fb2d..fa9dc3e 100644
  		let skip = ctx.store.local_count_in_mailbox(&ctx.account_id, &mailbox)? as u32;
  		let page = newest_uids(&mut session, selected.exists, skip, PAGE).await?;
 -		let rows = fetch_summaries(&mut session, &mailbox, &page).await?;
-+		let rows = fetch_summaries(&mut session, &mailbox, validity, &page).await?;
++		let rows = fetch_summaries(&mut session, imap::is_gmail_host(&ctx.config.incoming.host), &mailbox, validity, &page).await?;
  		fetched += rows.len() as u32;
  		ctx.store.upsert_messages(&ctx.account_id, &rows)?;
  	}
-@@ -577,9 +599,9 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
- 		if matches!(mailbox.role.as_deref(), Some("trash") | Some("junk")) {
- 			continue;
- 		}
+@@ -567,19 +690,18 @@ pub async fn fetch_older(ctx: &ImapContext<'_>, folder: &Folder) -> Result<u32>
+ }
+ 
+ /// Server-side text search across the folders.
+-pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+-	let mut session = ctx.connect().await?;
++pub async fn search_server(ctx: &ImapContext<'_>, query: &str, mailbox_ids: Option<&[String]>, limit: u32) -> Result<Vec<MessageSummary>> {
+ 	let quoted = imap::quote(query);
+-	let mut found = Vec::new();
+-	let folders: Vec<Mailbox> = ctx.store.mailboxes(&ctx.account_id)?.into_iter().filter(|m| m.parent_id.is_some()).collect();
++	let mut ranked = Vec::new();
++	let folders = ctx.store.mailboxes(&ctx.account_id)?;
++	let folders: Vec<_> = folders.iter().filter(|m| m.parent_id.is_some() && mailbox_ids.is_none_or(|scope| scope.contains(&m.id))).collect();
++	if folders.is_empty() { return Ok(vec![]); }
++	let mut session = ctx.connect().await?;
+ 	for mailbox in folders {
+ 		let Some(path) = mailbox_path(&mailbox.id) else { continue };
+-		if matches!(mailbox.role.as_deref(), Some("trash") | Some("junk")) {
+-			continue;
+-		}
 -		if with_timeout(session.select(path)).await?.is_err() {
 -			continue;
 -		}
-+		let Ok(selected) = with_timeout(session.select(path)).await? else { continue };
++		let Ok(selected) = with_timeout(session.examine(path)).await? else { continue };
 +		let validity = uid_validity(selected.uid_validity)?;
 +		ctx.store.invalidate_imap_folder(&ctx.account_id, &mailbox.id, validity)?;
  		let result = match with_timeout(session.uid_search(format!("CHARSET UTF-8 TEXT {quoted}"))).await? {
  			Ok(set) => set,
  			Err(_) => with_timeout(session.uid_search(format!("TEXT {quoted}"))).await?.map_err(CoreError::from)?,
-@@ -587,7 +609,7 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
+@@ -587,37 +709,58 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
  		let mut uids: Vec<u32> = result.into_iter().collect();
  		uids.sort_unstable_by(|a, b| b.cmp(a));
  		uids.truncate(limit as usize);
 -		let rows = fetch_summaries(&mut session, &mailbox.id, &uids).await?;
-+		let rows = fetch_summaries(&mut session, &mailbox.id, validity, &uids).await?;
- 		ctx.store.upsert_messages(&ctx.account_id, &rows)?;
- 		found.extend(rows);
+-		ctx.store.upsert_messages(&ctx.account_id, &rows)?;
+-		found.extend(rows);
+-	}
+-	let _ = session.logout().await;
+-	found.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+-	found.truncate(limit as usize);
+-	let mut results = Vec::with_capacity(found.len());
+-	for row in found {
+-		if let Some(summary) = ctx.store.summary(&ctx.account_id, &row.id)? {
+-			results.push(summary);
++		if uids.is_empty() { continue; }
++		let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
++		let dates: Vec<_> = with_timeout(async {
++			session.uid_fetch(set, "(UID INTERNALDATE)").await?.try_collect::<Vec<_>>().await
++		}).await?.map_err(CoreError::from)?;
++		for item in dates {
++			if let Some(uid) = item.uid {
++				ranked.push((item.internal_date().map(|d| d.timestamp()).unwrap_or(0), mailbox.id.clone(), validity, uid));
++			}
+ 		}
++		ranked.sort_unstable_by(|a,b| b.cmp(a));
++		ranked.truncate(limit as usize);
  	}
-@@ -605,19 +627,26 @@ pub async fn search_server(ctx: &ImapContext<'_>, query: &str, limit: u32) -> Re
++	let mut winners: BTreeMap<(String,u32),Vec<u32>> = BTreeMap::new();
++	for (_,mailbox,validity,uid) in ranked { winners.entry((mailbox,validity)).or_default().push(uid); }
++	let mut ids = Vec::new();
++	for ((mailbox,validity),uids) in winners {
++		let Some(path) = mailbox_path(&mailbox) else { continue };
++		let selected = with_timeout(session.examine(path)).await?.map_err(CoreError::from)?;
++		if selected.uid_validity != Some(validity) { continue; }
++		let rows = fetch_summaries(&mut session, imap::is_gmail_host(&ctx.config.incoming.host), &mailbox, validity, &uids).await?;
++		ctx.store.upsert_messages(&ctx.account_id,&rows)?;
++		ids.extend(rows.into_iter().map(|row| row.id));
++	}
++	drop(session);
++	let mut results = ctx.store.summaries(&ctx.account_id,&ids)?;
++	results.sort_unstable_by(|a,b| b.received_at.cmp(&a.received_at).then_with(|| a.id.cmp(&b.id)));
+ 	Ok(results)
+ }
  
  /// The raw message for `id`, fetched with its own connection.
  pub async fn fetch_raw(ctx: &ImapContext<'_>, id: &str) -> Result<Vec<u8>> {
@@ -3833,7 +4288,7 @@ index d98fb2d..fa9dc3e 100644
  		.find_map(|f| f.body().map(<[u8]>::to_vec))
  		.ok_or_else(|| CoreError::not_found("This message no longer exists"))
  }
-@@ -651,9 +680,62 @@ fn inline_cids(html: String, message: &mail_parser::Message<'_>) -> (String, Has
+@@ -651,9 +794,63 @@ fn inline_cids(html: String, message: &mail_parser::Message<'_>) -> (String, Has
  	(html, inlined)
  }
  
@@ -3894,35 +4349,49 @@ index d98fb2d..fa9dc3e 100644
 +		.filter(|body| body.len() == size).map(<[u8]>::to_vec))
 +}
 +
-+pub(crate) fn parse_body(id: &str, raw: &[u8]) -> Result<StoredBody> {
++pub(crate) fn parse_body(id: &str, raw: &[u8]) -> Result<(StoredBody, Option<String>)> {
 +	let message = MessageParser::default().parse(raw).ok_or_else(|| CoreError::server("Couldn't read this message"))?;
++	let name = mime_attachment_name(&message).map(str::to_string);
  	let body = message
  		.body_html(0)
  		.map(|h| h.to_string())
-@@ -675,7 +757,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
+@@ -675,7 +872,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
  			size: part.contents().len() as u64,
  		})
  		.collect();
 -	let stored = StoredBody {
-+	Ok(StoredBody {
++	Ok((StoredBody {
  		has_remote_content: sanitize::has_remote_content(&html),
  		html,
  		to: address_list(message.to()),
-@@ -684,9 +766,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
+@@ -684,9 +881,7 @@ pub async fn load_message(ctx: &ImapContext<'_>, id: &str) -> Result<MessageDeta
  		attachments,
  		message_id: message.message_id().map(strip_brackets),
  		references: message.references().as_text_list().map(|l| l.iter().map(|s| strip_brackets(s)).collect()).unwrap_or_default(),
 -	};
 -	ctx.store.save_body(&ctx.account_id, id, &stored)?;
 -	ctx.store.detail(&ctx.account_id, id)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
-+	})
++	}, name))
  }
  
  /// Bytes of an attachment named by a `<message id>#<index>` blob id.
-@@ -703,6 +783,116 @@ pub async fn download_attachment(ctx: &ImapContext<'_>, blob_id: &str) -> Result
+@@ -703,6 +898,151 @@ pub async fn download_attachment(ctx: &ImapContext<'_>, blob_id: &str) -> Result
  mod tests {
  	use super::*;
  
++	#[test]
++	fn search_identity_uses_each_replies_own_message_id() {
++		let parse = |uid, id| {
++			let bytes = format!("References: <thread@example.com>\r\nMessage-ID: <{id}>\r\n\r\nmessage");
++			parse_summary("m/INBOX", 1, uid, &[], 1, bytes.len() as i64, bytes.as_bytes())
++		};
++		let first = parse(1, "one@example.com");
++		let second = parse(2, "two@example.com");
++		assert_eq!(first.thread_id, second.thread_id);
++		assert_eq!(first.rfc_message_id.as_deref(), Some("one@example.com"));
++		assert_ne!(first.rfc_message_id, second.rfc_message_id);
++	}
++
 +	#[test]
 +	fn summary_caches_only_complete_selector_hints() {
 +		for (fields, hint) in [
@@ -3939,20 +4408,28 @@ index d98fb2d..fa9dc3e 100644
 +	}
 +
 +	#[tokio::test]
-+	async fn gmail_sync_emits_both_read_and_unread_new_ids_once() {
++	async fn imap_sync_emits_both_read_and_unread_new_ids_once() {
++		for host in ["imap.gmail.com", "imap.mail.me.com", "mail.example.org"] {
++			verify_inbox_arrivals(host).await;
++		}
++	}
++
++	async fn verify_inbox_arrivals(host: &str) {
 +		use crate::{MailEndpoint, TransportSecurity};
 +		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 +		let dir = tempfile::tempdir().unwrap();
 +		let store = Store::open(&dir.path().join("mail.sqlite")).unwrap();
-+		let endpoint = MailEndpoint { host: "imap.gmail.com".into(), port: 993, security: TransportSecurity::Tls };
++		let endpoint = MailEndpoint { host: host.into(), port: 993, security: TransportSecurity::Tls };
 +		let config = MailServerConfig { incoming: endpoint.clone(), outgoing: endpoint, username: "fixture".into() };
-+		store.insert_imap_account("a", "me@example.org", "Fixture", "imap://imap.gmail.com", &config, "app_password").unwrap();
++		store.insert_imap_account("a", "me@example.org", "Fixture", &format!("imap://{host}"), &config, "app_password").unwrap();
 +		let mailbox = Mailbox { id: "m/INBOX".into(), name: "Inbox".into(), account_id: "a".into(), role: Some("inbox".into()),
 +			parent_id: Some(ADDRESS_ID.into()), sort_order: 0, total_emails: 0, unread_emails: 0 };
-+		store.replace_mailboxes("a", std::slice::from_ref(&mailbox)).unwrap();
++		store.stage_mailboxes("a", vec![mailbox.clone()]).unwrap();
 +		let ctx = ImapContext { account_id: "a".into(), store: &store, email: "me@example.org".into(), config, auth: imap::Auth::Password("test".into()) };
 +		let (client, peer) = tokio::io::duplex(8192);
++		let gmail = imap::is_gmail_host(host);
 +		let fixture = tokio::spawn(async move {
++			let extension = if gmail { " X-GM-MSGID" } else { "" };
 +			let mut server = BufReader::new(peer);
 +			let mut pass = 0;
 +			loop {
@@ -3967,13 +4444,18 @@ index d98fb2d..fa9dc3e 100644
 +					reply = format!("* {count} EXISTS\r\n* OK [UIDVALIDITY {generation}] generation\r\n");
 +				} else if command == "FETCH 1:2 (UID)" {
 +					reply = "* 1 FETCH (UID 41)\r\n* 2 FETCH (UID 42)\r\n".into();
-+				} else if command == "UID FETCH 42,41 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.6144>)" {
++				} else if command == format!("UID FETCH 42,41 (UID FLAGS{extension} INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.6144>)") {
 +					let raw = "From: Sender <mail@example.org>\r\nSubject: Arrival\r\n\r\ntext";
 +					for (n, flags) in [(1, ""), (2, "\\Seen")] {
-+						reply.push_str(&format!("* {n} FETCH (UID {} FLAGS ({flags}) RFC822.SIZE {len} BODY[]<0> {{{len}}}\r\n{raw})\r\n", 40+n, len=raw.len()));
++						// An old cached row can lack a provider ID until its next flags refresh.
++						let identity = if gmail && !(pass == 2 && n == 1) { format!(" X-GM-MSGID {}", u64::MAX - (2-n)) } else { String::new() };
++						reply.push_str(&format!("* {n} FETCH (UID {} FLAGS ({flags}){identity} RFC822.SIZE {len} BODY[]<0> {{{len}}}\r\n{raw})\r\n", 40+n, len=raw.len()));
 +					}
-+				} else if command == "UID FETCH 42,41 (UID FLAGS)" {
-+					reply = "* 1 FETCH (UID 41 FLAGS ())\r\n* 2 FETCH (UID 42 FLAGS (\\Seen))\r\n".into();
++				} else if command == format!("UID FETCH 42,41 (UID FLAGS{extension})") {
++					for (n, flags) in [(1, ""), (2, "\\Seen")] {
++						let identity = if gmail { format!(" X-GM-MSGID {}", u64::MAX - (2-n)) } else { String::new() };
++						reply.push_str(&format!("* {n} FETCH (UID {} FLAGS ({flags}){identity})\r\n", 40+n));
++					}
 +				} else { assert!(command.starts_with("LOGIN "), "unexpected command: {command}"); }
 +				server.write_all(format!("{reply}{tag} OK done\r\n").as_bytes()).await.unwrap();
 +			}
@@ -3981,9 +4463,18 @@ index d98fb2d..fa9dc3e 100644
 +		let client = async_imap::Client::new(Box::new(client) as Box<dyn imap::Stream>);
 +		let mut session = client.login("fixture", "test").await.unwrap();
 +		let batches = std::sync::Mutex::new(Vec::new());
-+		for _ in 0..4 {
-+			let notifications = sync_folder(&ctx, &mut session, &mailbox, false, &|ids| batches.lock().unwrap().push(ids)).await.unwrap();
++		for pass in 1..=4 {
++			let notifications = sync_folder(&ctx, &mut session, &mailbox, &[], false, &|ids| batches.lock().unwrap().push(ids)).await.unwrap();
 +			assert!(notifications.is_empty());
++			if pass >= 2 {
++				let validity = if pass == 4 { 8 } else { 7 };
++				let ids = [message_id(&mailbox.id, validity, 41), message_id(&mailbox.id, validity, 42)];
++				let keys = store.gmail_message_ids("a", &ids).unwrap();
++				if gmail {
++					assert_eq!(keys.get(&ids[0]).cloned(), (pass >= 3).then(|| format!("g:{}", u64::MAX - 1)));
++					assert_eq!(keys[&ids[1]], format!("g:{}", u64::MAX));
++				} else { assert!(keys.is_empty()); }
++			}
 +		}
 +		assert_eq!(*batches.lock().unwrap(), vec![vec!["v7/m/INBOX:41", "v7/m/INBOX:42"]]);
 +		assert!(!store.summary("a", "v8/m/INBOX:41").unwrap().unwrap().seen);
@@ -4036,7 +4527,7 @@ index d98fb2d..fa9dc3e 100644
  	#[test]
  	fn roles_come_from_special_use_then_names() {
  		assert_eq!(role_for("INBOX", &[]), Some("inbox"));
-@@ -734,9 +924,9 @@ mod tests {
+@@ -734,9 +1074,9 @@ mod tests {
  		assert!(bytes.len() > SUMMARY_BYTES);
  		let cut = &bytes[..SUMMARY_BYTES];
  		assert!(!headers_complete(cut));
@@ -4048,7 +4539,7 @@ index d98fb2d..fa9dc3e 100644
  		assert_eq!((row.from_email.as_str(), row.subject.as_str()), ("no-reply@google.com", "Review your settings"));
  		assert_eq!(row.preview, "Hello");
  	}
-@@ -744,16 +934,18 @@ mod tests {
+@@ -744,16 +1084,18 @@ mod tests {
  	#[test]
  	fn ids_round_trip() {
  		let mailbox = mailbox_id("INBOX.Work: 2025");
@@ -4071,6 +4562,29 @@ index d98fb2d..fa9dc3e 100644
  		assert_eq!(row.from_name, "Ann Example");
  		assert_eq!(row.from_email, "ann@example.com");
  		assert_eq!(row.subject, "Quarterly numbers");
+@@ -762,4 +1104,22 @@ mod tests {
+ 		assert_eq!(row.received_at, 1767323045);
+ 		assert!(row.seen && !row.flagged && !row.has_attachment);
+ 	}
++
++	#[test]
++	fn attachment_name_is_available_from_mime_prefix_and_extended_metadata() {
++		let raw = b"From: ann@example.com\r\nSubject: Image\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=photo.png\r\n\r\n";
++		let row = parse_summary("m/INBOX", 305, 7, &[], 0, 100_000, raw);
++		assert!(row.has_attachment && row.preview.is_empty());
++		assert_eq!(row.attachment_name.as_deref(), Some("photo.png"));
++		let params = Some(vec![("FILENAME*".into(), "utf-8''%C3%B6rnek.pdf".into())]);
++		assert_eq!(filename_parameter(&params, "filename").as_deref(), Some("örnek.pdf"));
++		use async_imap::imap_proto::{parser::parse_response, AttributeValue, Response};
++		let wire = b"* 1 FETCH (UID 7 BODYSTRUCTURE ((\"IMAGE\" \"PNG\" NIL \"logo\" NIL \"BASE64\" 10 NIL (\"INLINE\" (\"FILENAME\" \"logo.png\")) NIL)(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 10000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"file.pdf\")) NIL) \"MIXED\" (\"BOUNDARY\" \"mixed\") NIL NIL))\r\n";
++		let (_, Response::Fetch(_, attrs)) = parse_response(wire).unwrap() else { panic!("Expected FETCH") };
++		let structure = attrs.iter().find_map(|attr| match attr {
++			AttributeValue::BodyStructure(structure) => Some(structure),
++			_ => None,
++		}).unwrap();
++		assert_eq!(attachment_name(structure).as_deref(), Some("file.pdf"));
++	}
+ }
 diff --git a/src/jmap.rs b/src/jmap.rs
 index 1651822..b1bb798 100644
 --- a/src/jmap.rs
@@ -4158,7 +4672,7 @@ index 1651822..b1bb798 100644
  
  	#[test]
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ad1678..cce1d1c 100644
+index 5ad1678..ed5c31c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -4188,13 +4702,25 @@ index 5ad1678..cce1d1c 100644
  	fn save(&self, account_id: String, secret: String) -> bool;
  	fn delete(&self, account_id: String);
  }
-@@ -58,17 +63,96 @@ pub trait CoreListener: Send + Sync {
+@@ -58,17 +63,108 @@ pub trait CoreListener: Send + Sync {
  	fn on_event(&self, event: CoreEvent);
  }
  
++#[derive(Clone, Copy, uniffi::Enum)]
++pub enum CleanupFolderRole {
++	Trash,
++	Spam,
++}
++
++impl CleanupFolderRole {
++	fn role(self) -> &'static str {
++		match self { Self::Trash => "trash", Self::Spam => "junk" }
++	}
++}
++
 +#[derive(uniffi::Record)]
-+pub struct TrashDeletionResult {
-+	pub deleted_ids: Vec<String>,
++pub struct FolderCleanupResult {
++	pub completed_ids: Vec<String>,
 +	pub error: Option<String>,
 +}
 +
@@ -4285,7 +4811,7 @@ index 5ad1678..cce1d1c 100644
  	fn emit(&self, event: CoreEvent) {
  		let listener = self.listener.lock().unwrap_or_else(|e| e.into_inner()).clone();
  		if let Some(listener) = listener {
-@@ -81,10 +165,15 @@ impl Inner {
+@@ -81,10 +177,15 @@ impl Inner {
  	}
  
  	fn context(&self, account_id: &str) -> Result<sync::Context<'_>> {
@@ -4302,7 +4828,7 @@ index 5ad1678..cce1d1c 100644
  			.ok_or_else(|| CoreError::Auth { message: "Sign in again to continue.".into() })?;
  		Ok(sync::Context {
  			account_id: account_id.to_string(),
-@@ -103,10 +192,11 @@ impl Inner {
+@@ -103,10 +204,11 @@ impl Inner {
  	/// refreshed here when it is about to expire, so every connection starts
  	/// with a valid one.
  	async fn imap_context(&self, account_id: &str) -> Result<imap::sync::ImapContext<'_>> {
@@ -4315,11 +4841,11 @@ index 5ad1678..cce1d1c 100644
  			.ok_or_else(|| CoreError::Auth { message: "Sign in again to continue.".into() })?;
  		let auth = if self.store.auth_kind(account_id)? == "oauth" {
  			imap::Auth::Bearer(self.fresh_access_token(account_id, &secret).await?)
-@@ -116,6 +206,42 @@ impl Inner {
+@@ -116,6 +218,39 @@ impl Inner {
  		Ok(imap::sync::ImapContext { account_id: account_id.to_string(), store: &self.store, email, config, auth })
  	}
  
-+	fn gmail_slot(&self, account: &str, id: &str, generation: u64) -> Result<Arc<bimi::SharedRaw>> {
++	fn imap_raw_slot(&self, account: &str, id: &str, generation: u64) -> Result<Arc<bimi::SharedRaw>> {
 +		self.with_authorization(account, |current| {
 +			if current != generation { return Err(CoreError::not_found("The account changed.")); }
 +			Ok(self.recent_signed_mail.lock().unwrap_or_else(|e| e.into_inner()).slot(account, id))
@@ -4331,7 +4857,6 @@ index 5ad1678..cce1d1c 100644
 +		let generation = self.usable_generation(account)?;
 +		let Some(size) = self.store.message_size(account, id)? else { return Ok(None); };
 +		if limit.is_some_and(|max| size > max as i64) { return Ok(None); }
-+		let (_, config) = self.store.mail_config(account)?;
 +		let fetch = || async {
 +			let ctx = self.imap_context(account).await?;
 +			match limit {
@@ -4339,17 +4864,15 @@ index 5ad1678..cce1d1c 100644
 +				None => imap::sync::fetch_raw(&ctx, id).await.map(Some),
 +			}
 +		};
-+		let raw = if imap::is_gmail_host(&config.incoming.host) {
-+			self.gmail_slot(account, id, generation)?.read(limit.unwrap_or(usize::MAX), fetch).await?
-+		} else {
-+			fetch().await?.map(Arc::new)
-+		};
++		let raw = self.imap_raw_slot(account, id, generation)?.read(limit.unwrap_or(usize::MAX), fetch).await?;
 +		let Some(raw) = raw else { return Ok(None); };
-+		let body = imap::sync::parse_body(id, &raw)?;
-+		let Some(summary) = self.store.summary(account, id)? else { return Ok(None); };
++		let (body, attachment_name) = imap::sync::parse_body(id, &raw)?;
++		let Some(mut summary) = self.store.summary(account, id)? else { return Ok(None); };
++		summary.has_attachment |= attachment_name.is_some();
++		summary.attachment_name = Some(attachment_name.unwrap_or_default());
 +		let saved = self.with_authorization(account, |current| {
 +			if current != generation { return Ok(false); }
-+			self.store.save_body(account, id, &body)?;
++			self.store.save_body(account, id, &body, summary.attachment_name.as_deref())?;
 +			Ok(true)
 +		})?;
 +		Ok(saved.then(|| body.into_detail(summary)))
@@ -4358,7 +4881,7 @@ index 5ad1678..cce1d1c 100644
  	async fn fresh_access_token(&self, account_id: &str, raw: &str) -> Result<String> {
  		let secret = oauth::OAuthSecret::parse(raw)?;
  		if secret.is_fresh(chrono::Utc::now().timestamp()) {
-@@ -140,13 +266,36 @@ impl Inner {
+@@ -140,13 +275,36 @@ impl Inner {
  		let mut session = imap::connect(&config, &auth).await?;
  		let _ = session.logout().await;
  		smtp::verify(&config, &auth).await?;
@@ -4401,7 +4924,7 @@ index 5ad1678..cce1d1c 100644
  		Ok(Account { id, email: email.to_string(), display_name: email.to_string(), server_url: server })
  	}
  
-@@ -156,9 +305,10 @@ impl Inner {
+@@ -156,9 +314,10 @@ impl Inner {
  		let ctx = self.imap_context(account_id).await?;
  		self.emit(CoreEvent::SyncStarted { account_id: account_id.to_string() });
  		let result = async {
@@ -4415,17 +4938,17 @@ index 5ad1678..cce1d1c 100644
  			let mut session = ctx.connect().await?;
  			let mailboxes = imap::sync::sync_mailboxes(&ctx, &mut session).await?;
  			self.emit(CoreEvent::MailboxesChanged { account_id: account_id.to_string() });
-@@ -168,7 +318,8 @@ impl Inner {
+@@ -168,7 +327,8 @@ impl Inner {
  				let from = if message.from_name.trim().is_empty() { message.from_email.clone() } else { message.from_name.clone() };
  				self.emit(CoreEvent::NewMail { account_id: account.clone(), message_id: message.id.clone(), from, subject: message.subject.clone() });
  			};
 -			let synced = imap::sync::sync_messages(&ctx, &mut session, &mailboxes, &progress, &announce).await;
 +			let synced = imap::sync::sync_messages(&ctx, &mut session, &mailboxes, &progress, &announce, &|message_ids|
-+				self.emit(CoreEvent::GmailInboxArrivals { account_id: account.clone(), message_ids })).await;
++				self.emit(CoreEvent::ImapInboxArrivals { account_id: account.clone(), message_ids })).await;
  			let _ = session.logout().await;
  			synced?;
  			self.emit(CoreEvent::MessagesChanged { account_id: account_id.to_string() });
-@@ -187,7 +338,8 @@ impl Inner {
+@@ -187,7 +347,8 @@ impl Inner {
  		// An account that was never fully synced (added but not yet opened) has
  		// no inbox to look at; do the full sync once so it is not skipped forever.
  		let has_inbox = self.store.mailboxes(account_id)?.iter().any(|m| m.role.as_deref() == Some("inbox"));
@@ -4435,13 +4958,13 @@ index 5ad1678..cce1d1c 100644
  			return self.sync_imap(account_id).await;
  		}
  		let lock = self.lock_for(account_id);
-@@ -199,22 +351,34 @@ impl Inner {
+@@ -199,29 +360,41 @@ impl Inner {
  			let from = if message.from_name.trim().is_empty() { message.from_email.clone() } else { message.from_name.clone() };
  			self.emit(CoreEvent::NewMail { account_id: account.clone(), message_id: message.id.clone(), from, subject: message.subject.clone() });
  		};
 -		imap::sync::sync_inbox_quick(&ctx, &progress, &announce).await
 +		imap::sync::sync_inbox_quick(&ctx, &progress, &announce, &|message_ids|
-+			self.emit(CoreEvent::GmailInboxArrivals { account_id: account.clone(), message_ids })).await
++			self.emit(CoreEvent::ImapInboxArrivals { account_id: account.clone(), message_ids })).await
  	}
  
  	async fn sync(&self, account_id: &str) -> Result<()> {
@@ -4467,14 +4990,31 @@ index 5ad1678..cce1d1c 100644
 -			if let Ok(report) = actions::flush(&ctx, account_id, &self.data_dir).await {
 -				self.report(account_id, &report);
 -			}
+-			let mailboxes = sync::sync_mailboxes(&ctx, account_id).await?;
 +			let mut report = actions::FlushReport::default();
 +			let flushed = actions::flush(&ctx, account_id, &self.data_dir, &mut report).await;
 +			self.report(account_id, &report);
 +			if let Err(error @ CoreError::Auth { .. }) = flushed { return Err(error); }
- 			let mailboxes = sync::sync_mailboxes(&ctx, account_id).await?;
++			let (mailboxes, mailbox_state) = sync::sync_mailboxes(&ctx, account_id).await?;
  			self.emit(CoreEvent::MailboxesChanged { account_id: account_id.to_string() });
  			// Deltas when the server keeps a change log; otherwise (or when the
-@@ -246,6 +410,59 @@ impl Inner {
+ 			// state expired) re-query the windows. The state is read before the
+ 			// windows so changes made meanwhile are replayed next time.
+ 			let delta = match self.store.email_state(account_id)? {
+-				Some(since) => sync::delta_sync(&ctx, account_id, &since).await?,
++				Some(since) => sync::delta_sync(&ctx, account_id, &since, &mailboxes).await?,
+ 				None => None,
+ 			};
+ 			let state = match delta {
+@@ -233,6 +406,7 @@ impl Inner {
+ 					state
+ 				}
+ 			};
++			self.store.set_mailbox_state(account_id, mailbox_state.as_deref())?;
+ 			self.store.set_email_state(account_id, state.as_deref())?;
+ 			self.emit(CoreEvent::MessagesChanged { account_id: account_id.to_string() });
+ 			Ok(())
+@@ -246,6 +420,59 @@ impl Inner {
  	}
  
  	/// Verifies `secret` against the first session URL that answers and stores the account.
@@ -4534,7 +5074,7 @@ index 5ad1678..cce1d1c 100644
  	async fn add_account(&self, email: &str, secret: &str, candidates: Vec<String>, auth_kind: &str) -> Result<Account> {
  		let credentials = Credentials { username: email.to_string(), secret: secret.to_string() };
  		let mut last_error = None;
-@@ -269,21 +486,36 @@ impl Inner {
+@@ -269,21 +496,36 @@ impl Inner {
  			});
  		};
  		let server = url::Url::parse(&candidate).map(|u| u.origin().ascii_serialization()).unwrap_or(candidate);
@@ -4578,7 +5118,7 @@ index 5ad1678..cce1d1c 100644
  			id: &id,
  			email,
  			display_name: &display_name,
-@@ -293,29 +525,40 @@ impl Inner {
+@@ -293,29 +535,40 @@ impl Inner {
  			download_url: &session.download_url,
  			upload_url: &session.upload_url,
  			jmap_account_id: &session.account_id,
@@ -4630,8 +5170,11 @@ index 5ad1678..cce1d1c 100644
  		}
  		if report.outbox_changed {
  			self.emit(CoreEvent::OutboxChanged { account_id: account_id.to_string() });
-@@ -327,6 +570,8 @@ impl Inner {
+@@ -325,11 +578,31 @@ impl Inner {
+ 
+ #[derive(uniffi::Object)]
  pub struct MailCore {
++	search_epoch: tokio::sync::watch::Sender<u64>,
  	inner: Arc<Inner>,
  	runtime: tokio::runtime::Runtime,
 +	// A replacement waits for the previous watcher to drop its socket.
@@ -4639,7 +5182,27 @@ index 5ad1678..cce1d1c 100644
  }
  
  impl MailCore {
-@@ -341,15 +586,33 @@ impl MailCore {
++	async fn search_server_scoped(&self, account_id: String, query: String, mailbox_ids: Option<Vec<String>>, limit: u32) -> Result<Vec<MessageSummary>> {
++		if query.chars().any(char::is_control) { return Err(CoreError::invalid("Search for text on one line.")); }
++		let mut epoch = self.search_epoch.subscribe();
++		let limit = limit.min(500);
++		self.run_for_account(account_id, move |inner, account_id| async move {
++			let search = async {
++				if query.trim().is_empty() || limit == 0 || mailbox_ids.as_ref().is_some_and(Vec::is_empty) { return Ok(vec![]); }
++				if inner.is_imap(&account_id)? {
++					return imap::sync::search_server(&inner.imap_context(&account_id).await?, query.trim(), mailbox_ids.as_deref(), limit).await;
++				}
++				let ctx = inner.context(&account_id)?;
++				sync::search_server(&ctx, &account_id, query.trim(), mailbox_ids.as_deref(), limit).await
++			};
++			tokio::select! { biased; _ = epoch.changed() => Ok(vec![]), result = search => result }
++		}).await
++	}
++
+ 	/// Runs network work on the core's own Tokio runtime and awaits it from
+ 	/// whatever executor the foreign side polls with.
+ 	async fn run<T, F>(&self, work: impl FnOnce(Arc<Inner>) -> F) -> Result<T>
+@@ -341,15 +614,33 @@ impl MailCore {
  		self.runtime.spawn(future).await.map_err(|e| CoreError::server(format!("Task failed: {e}")))?
  	}
  
@@ -4677,7 +5240,7 @@ index 5ad1678..cce1d1c 100644
  			}
  		});
  	}
-@@ -363,10 +626,24 @@ impl MailCore {
+@@ -363,10 +654,24 @@ impl MailCore {
  		let dir = PathBuf::from(data_dir);
  		std::fs::create_dir_all(&dir).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  		let store = Store::open(&dir.join("mailflare.sqlite"))?;
@@ -4702,12 +5265,13 @@ index 5ad1678..cce1d1c 100644
  			.https_only(false) // enforced per URL by jmap::require_secure (loopback may be http)
  			.build()
  			.map_err(|e| CoreError::Network { message: e.to_string() })?;
-@@ -376,17 +653,25 @@ impl MailCore {
+@@ -376,17 +681,26 @@ impl MailCore {
  			.enable_all()
  			.build()
  			.map_err(|e| CoreError::Storage { message: e.to_string() })?;
 -		Ok(Arc::new(Self {
 +		let core = Arc::new(Self {
++			search_epoch: tokio::sync::watch::channel(0).0,
  			inner: Arc::new(Inner {
 +				revocations_changed: tokio::sync::Notify::new(),
  				data_dir: dir,
@@ -4730,7 +5294,7 @@ index 5ad1678..cce1d1c 100644
  	}
  
  	pub fn set_listener(&self, listener: Option<Arc<dyn CoreListener>>) {
-@@ -397,6 +682,37 @@ impl MailCore {
+@@ -397,6 +711,37 @@ impl MailCore {
  		self.inner.store.accounts()
  	}
  
@@ -4768,7 +5332,7 @@ index 5ad1678..cce1d1c 100644
  	/// Discovers the JMAP session for `email` (or `server_url`), verifies the
  	/// app password and stores the account. Signing in again to the same
  	/// account replaces its secret.
-@@ -483,7 +799,7 @@ impl MailCore {
+@@ -483,7 +828,7 @@ impl MailCore {
  			for origin in device::origins(&email, server_url.as_deref())? {
  				match device::login(&inner.http, &origin, body.clone()).await {
  					Ok(Some(device::DeviceLogin::Key { key, session_url })) => {
@@ -4777,7 +5341,7 @@ index 5ad1678..cce1d1c 100644
  						return Ok(PasswordSignIn::SignedIn { account });
  					}
  					Ok(Some(device::DeviceLogin::Mfa { challenge_token })) => {
-@@ -519,7 +835,7 @@ impl MailCore {
+@@ -519,7 +864,7 @@ impl MailCore {
  		self.run(move |inner| async move {
  			let body = device::mfa_body(&challenge_token, code.trim(), &device_name);
  			match device::login(&inner.http, &server_url, body).await? {
@@ -4786,7 +5350,7 @@ index 5ad1678..cce1d1c 100644
  				Some(device::DeviceLogin::Mfa { .. }) => Err(CoreError::Auth { message: "The code was not accepted.".into() }),
  				None => Err(CoreError::Discovery { message: "The server stopped answering this sign-in. Start again.".into() }),
  			}
-@@ -527,35 +843,38 @@ impl MailCore {
+@@ -527,35 +872,38 @@ impl MailCore {
  		.await
  	}
  
@@ -4847,7 +5411,7 @@ index 5ad1678..cce1d1c 100644
  			// IMAP servers have no push to forward; those accounts announce new
  			// mail from sync instead (`CoreEvent::NewMail`).
  			if inner.is_imap(&account_id)? {
-@@ -579,7 +898,7 @@ impl MailCore {
+@@ -579,7 +927,7 @@ impl MailCore {
  	}
  
  	pub async fn unregister_push(&self, account_id: String) -> Result<()> {
@@ -4856,7 +5420,7 @@ index 5ad1678..cce1d1c 100644
  			if inner.is_imap(&account_id)? {
  				return Ok(());
  			}
-@@ -599,9 +918,30 @@ impl MailCore {
+@@ -599,9 +947,30 @@ impl MailCore {
  		Ok(folders::support(true, &config.incoming.host))
  	}
  
@@ -4888,7 +5452,7 @@ index 5ad1678..cce1d1c 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -618,7 +958,7 @@ impl MailCore {
+@@ -618,7 +987,7 @@ impl MailCore {
  
  	/// Renames a folder. IMAP ids carry the path, so mail in a renamed folder is read again from the server.
  	pub async fn rename_folder(&self, account_id: String, mailbox_id: String, name: String) -> Result<()> {
@@ -4897,7 +5461,7 @@ index 5ad1678..cce1d1c 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -635,7 +975,7 @@ impl MailCore {
+@@ -635,7 +1004,7 @@ impl MailCore {
  
  	/// Deletes a folder. See `FolderSupport::delete_note` for what happens to its mail.
  	pub async fn delete_folder(&self, account_id: String, mailbox_id: String) -> Result<()> {
@@ -4906,7 +5470,7 @@ index 5ad1678..cce1d1c 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -651,50 +991,140 @@ impl MailCore {
+@@ -651,50 +1020,176 @@ impl MailCore {
  	}
  
  	pub fn mailboxes(&self, account_id: String) -> Result<Vec<Mailbox>> {
@@ -4932,12 +5496,28 @@ index 5ad1678..cce1d1c 100644
  		self.inner.store.server_unread(&account_id, &folder)
  	}
  
++	pub fn unread_in_period(&self, account_id: String, folder: Folder, start: i64, end: i64) -> Result<u32> {
++		self.inner.usable_generation(&account_id)?;
++		self.inner.store.unread_in_period(&account_id, &folder, start, end)
++	}
++
++	/// Account-local keys for repeated Gmail labels in search results.
++	pub fn gmail_message_ids(&self, account_id: String, message_ids: Vec<String>) -> Result<HashMap<String, String>> {
++		self.inner.usable_generation(&account_id)?;
++		self.inner.store.gmail_message_ids(&account_id, &message_ids)
++	}
++
  	/// Local full-text search over sender, subject and preview.
  	pub fn search(&self, account_id: String, query: String, limit: u32) -> Result<Vec<MessageSummary>> {
 +		self.inner.usable_generation(&account_id)?;
  		self.inner.store.search(&account_id, &query, limit.min(500))
  	}
  
++	pub fn search_in_mailboxes(&self, account_id: String, query: String, mailbox_ids: Vec<String>, limit: u32) -> Result<Vec<MessageSummary>> {
++		self.inner.usable_generation(&account_id)?;
++		self.inner.store.search_scoped(&account_id, &query, Some(&mailbox_ids), limit.min(500))
++	}
++
  	pub async fn sync(&self, account_id: String) -> Result<()> {
 -		self.run(move |inner| async move { inner.sync(&account_id).await }).await
 +		self.run_for_account(account_id, move |inner, account_id| async move { inner.sync(&account_id).await }).await
@@ -4998,48 +5578,68 @@ index 5ad1678..cce1d1c 100644
 +		Ok(Arc::new(GmailIdle { task: task.abort_handle() }))
 +	}
 +
-+	/// Reads the actual Trash contents, including messages outside the local sync window.
-+	pub async fn trash_message_ids(&self, account_id: String, mailbox_id: String) -> Result<Vec<String>> {
++	/// Reads the entire folder, including messages outside the local sync window.
++	pub async fn cleanup_message_ids(&self, account_id: String, mailbox_id: String, role: CleanupFolderRole) -> Result<Vec<String>> {
 +		self.run_for_account(account_id, move |inner, account_id| async move {
 +			let lock = inner.lock_for(&account_id);
 +			let _guard = lock.lock().await;
-+			if inner.store.mailbox_role(&account_id, &mailbox_id)?.as_deref() != Some("trash") {
-+				return Err(CoreError::invalid("Select a Trash folder first."));
++			if inner.store.mailbox_role(&account_id, &mailbox_id)?.as_deref() != Some(role.role()) {
++				return Err(CoreError::invalid("The selected folder no longer has the expected role."));
 +			}
 +			if inner.is_imap(&account_id)? {
-+				imap::actions::trash_ids(&inner.imap_context(&account_id).await?, &mailbox_id).await
++				imap::actions::cleanup_ids(&inner.imap_context(&account_id).await?, &mailbox_id, role).await
 +			} else {
-+				actions::trash_ids(&inner.context(&account_id)?, &mailbox_id).await
++				actions::cleanup_ids(&inner.context(&account_id)?, &mailbox_id, role).await
 +			}
 +		}).await
 +	}
 +
-+	/// Deletes only the confirmed ids that are still in this Trash folder.
++	/// Moves confirmed Spam to its own Trash, or permanently deletes confirmed Trash.
 +	/// The operation requires a live connection and is never replayed by the outbox.
-+	pub async fn delete_from_trash(&self, account_id: String, mailbox_id: String, message_ids: Vec<String>) -> Result<TrashDeletionResult> {
++	pub async fn empty_confirmed_folder(&self, account_id: String, mailbox_id: String, role: CleanupFolderRole, message_ids: Vec<String>) -> Result<FolderCleanupResult> {
 +		self.run_for_account(account_id, move |inner, account_id| async move {
 +			let lock = inner.lock_for(&account_id);
 +			let _guard = lock.lock().await;
-+			if inner.store.mailbox_role(&account_id, &mailbox_id)?.as_deref() != Some("trash") {
-+				return Err(CoreError::invalid("Select a Trash folder first."));
++			if inner.store.mailbox_role(&account_id, &mailbox_id)?.as_deref() != Some(role.role()) {
++				return Err(CoreError::invalid("The selected folder no longer has the expected role."));
 +			}
 +			let mut message_ids = message_ids;
 +			message_ids.sort_unstable();
 +			message_ids.dedup();
-+			if message_ids.is_empty() { return Ok(TrashDeletionResult { deleted_ids: vec![], error: None }); }
-+			let mut deleted_ids = Vec::new();
-+			let remove = |ids: &[String]| {
-+				deleted_ids.extend_from_slice(ids);
-+				inner.store.remove_messages(&account_id, ids).map(|_| ())
++			if message_ids.is_empty() { return Ok(FolderCleanupResult { completed_ids: vec![], error: None }); }
++			let destination = match role {
++				CleanupFolderRole::Trash => None,
++				CleanupFolderRole::Spam => {
++					let boxes = inner.store.mailboxes(&account_id)?;
++					let source = boxes.iter().find(|b| b.id == mailbox_id).ok_or_else(|| CoreError::invalid("Spam folder not found."))?;
++					let trash: Vec<_> = boxes.iter().filter(|b| b.role.as_deref() == Some("trash")).collect();
++					let siblings: Vec<_> = trash.iter().copied().filter(|b| b.parent_id == source.parent_id).collect();
++					let target = match siblings.as_slice() {
++						[one] => *one,
++						[] if inner.is_imap(&account_id)? && trash.len() == 1 => trash[0],
++						_ => return Err(CoreError::invalid("No matching Trash folder for this mailbox.")),
++					};
++					Some(target.id.clone())
++				}
++			};
++			let mut completed_ids = Vec::new();
++			let record = |ids: &[String]| {
++				completed_ids.extend_from_slice(ids);
++				if let Some(target) = &destination {
++					let moves = ids.iter().map(|id| (id.clone(), target.clone())).collect::<Vec<_>>();
++					inner.store.record_moves(&account_id, &moves, None).map(|_| ())
++				} else {
++					inner.store.remove_messages(&account_id, ids).map(|_| ())
++				}
 +			};
 +			let result = if inner.is_imap(&account_id)? {
-+				imap::actions::destroy_trash(&inner.imap_context(&account_id).await?, &mailbox_id, &message_ids, remove).await
++				imap::actions::empty_folder(&inner.imap_context(&account_id).await?, &mailbox_id, destination.as_deref(), &message_ids, record).await
 +			} else {
-+				actions::destroy_trash(&inner.context(&account_id)?, &mailbox_id, &message_ids, remove).await
++				actions::empty_folder(&inner.context(&account_id)?, &mailbox_id, destination.as_deref(), &message_ids, record).await
 +			};
-+			if !deleted_ids.is_empty() { inner.emit(CoreEvent::MessagesChanged { account_id: account_id.clone() }); }
++			if !completed_ids.is_empty() { inner.emit(CoreEvent::MessagesChanged { account_id: account_id.clone() }); }
 +			if let Err(error @ CoreError::Auth { .. }) = result { return Err(error); }
-+			Ok(TrashDeletionResult { deleted_ids, error: result.err().map(|error| error.to_string()) })
++			Ok(FolderCleanupResult { completed_ids, error: result.err().map(|error| error.to_string()) })
 +		}).await
 +	}
 +
@@ -5051,7 +5651,7 @@ index 5ad1678..cce1d1c 100644
  			let lock = inner.lock_for(&account_id);
  			let _guard = lock.lock().await;
  			let count = if inner.is_imap(&account_id)? {
-@@ -713,28 +1143,40 @@ impl MailCore {
+@@ -713,28 +1208,70 @@ impl MailCore {
  
  	/// The message with its body if the body is cached, without touching the network.
  	pub fn cached_message(&self, account_id: String, message_id: String) -> Result<Option<MessageDetail>> {
@@ -5070,6 +5670,36 @@ index 5ad1678..cce1d1c 100644
 +			}
 +		}
 +		store.summary(&account_id, &message_id)
++	}
++
++	/// Resolve filename metadata for up to 12 older messages, without loading their bodies.
++	/// Empty values mean checked without a name. Missing keys remain unresolved.
++	pub async fn attachment_names(&self, account_id: String, mut message_ids: Vec<String>) -> Result<HashMap<String, String>> {
++		message_ids.truncate(12);
++		self.run_for_account(account_id, move |inner, account_id| async move {
++			let mut names = HashMap::new();
++			let mut missing = Vec::new();
++			for row in inner.store.stored_messages(&account_id, &message_ids)? {
++				match row.attachment_name {
++					Some(name) => { names.insert(row.id, name); }
++					None => missing.push(row.id),
++				}
++			}
++			if missing.is_empty() { return Ok(names); }
++			let generation = inner.usable_generation(&account_id)?;
++			let fetched = if inner.is_imap(&account_id)? {
++				imap::sync::attachment_names(&inner.imap_context(&account_id).await?, &missing).await?
++			} else {
++				sync::attachment_names(&inner.context(&account_id)?, &missing).await?
++			};
++			let resolved = inner.with_authorization(&account_id, |current| {
++				if current != generation { return Err(CoreError::not_found("The account changed.")); }
++				inner.store.save_attachment_names(&account_id, &fetched)?;
++				inner.store.stored_messages(&account_id, &missing)
++			})?;
++			names.extend(resolved.into_iter().filter_map(|row| Some((row.id, row.attachment_name?))));
++			Ok(names)
++		}).await
  	}
  
  	/// The AI summary saved for a message, if one was made.
@@ -5095,7 +5725,7 @@ index 5ad1678..cce1d1c 100644
  			}
  			let ctx = inner.context(&account_id)?;
  			sync::load_message(&ctx, &account_id, &message_id).await
-@@ -742,6 +1184,65 @@ impl MailCore {
+@@ -742,6 +1279,68 @@ impl MailCore {
  		.await
  	}
  
@@ -5119,13 +5749,11 @@ index 5ad1678..cce1d1c 100644
 +		.await
 +	}
 +
-+	/// Validate one Gmail message and return only its verified brand image.
-+	pub async fn gmail_message_brand(&self, account_id: String, message_id: String) -> Result<Option<VerifiedBrand>> {
++	/// Validate one IMAP message and return only its verified brand image.
++	pub async fn imap_message_brand(&self, account_id: String, message_id: String) -> Result<Option<VerifiedBrand>> {
 +		self.run_for_account(account_id, move |inner, account_id| async move {
 +			let generation = inner.usable_generation(&account_id)?;
 +			if !inner.is_imap(&account_id)? { return Ok(None); }
-+			let (_, config) = inner.store.mail_config(&account_id)?;
-+			if !imap::is_gmail_host(&config.incoming.host) { return Ok(None); }
 +			let Some(message) = inner.store.summary(&account_id, &message_id)? else { return Ok(None); };
 +			if matches!(inner.store.mailbox_role(&account_id, &message.mailbox_id)?.as_deref(), Some("drafts" | "sent" | "junk" | "trash")) { return Ok(None); }
 +			tokio::time::timeout(Duration::from_secs(25), async {
@@ -5144,7 +5772,7 @@ index 5ad1678..cce1d1c 100644
 +						inner.store.save_bimi_hint(&account_id, &message_id, &selector)?;
 +						if !inner.brand_resolver.advertised(&message.from_email, &selector).await { return Ok(None); }
 +					}
-+					let slot = inner.gmail_slot(&account_id, &message_id, generation)?;
++					let slot = inner.imap_raw_slot(&account_id, &message_id, generation)?;
 +					let raw = slot.read(bimi::MAX_MESSAGE, || async {
 +						let ctx = inner.imap_context(&account_id).await?;
 +						imap::sync::fetch_limited_raw(&ctx, &message_id, size, bimi::MAX_MESSAGE).await
@@ -5152,8 +5780,13 @@ index 5ad1678..cce1d1c 100644
 +					let Some(raw) = raw else { return Ok(None); };
 +					raw
 +				};
-+				let logo = inner.brand_resolver.logo(&raw, &message.from_email).await;
-+				Ok(logo.filter(|_| inner.usable_generation(&account_id).ok() == Some(generation)))
++				let Some(logo) = inner.brand_resolver.logo(&raw, &message.from_email).await else { return Ok(None); };
++				inner.with_authorization(&account_id, |current| {
++					if current != generation { return Ok(None); }
++					inner.recent_signed_mail.lock().unwrap_or_else(|e| e.into_inner())
++						.remember_verified(&account_id, &message_id, raw);
++					Ok(Some(logo))
++				})
 +			}).await.unwrap_or(Ok(None))
 +		}).await
 +	}
@@ -5161,7 +5794,7 @@ index 5ad1678..cce1d1c 100644
  	pub fn set_seen(&self, account_id: String, message_ids: Vec<String>, seen: bool) -> Result<()> {
  		self.set_keyword(account_id, message_ids, "$seen", seen)
  	}
-@@ -750,6 +1251,11 @@ impl MailCore {
+@@ -750,6 +1349,11 @@ impl MailCore {
  		self.set_keyword(account_id, message_ids, "$flagged", flagged)
  	}
  
@@ -5173,7 +5806,7 @@ index 5ad1678..cce1d1c 100644
  	pub fn pending_action_count(&self, account_id: String) -> Result<u32> {
  		Ok(self.inner.store.pending_actions(&account_id)?.len() as u32)
  	}
-@@ -761,7 +1267,16 @@ impl MailCore {
+@@ -761,7 +1365,16 @@ impl MailCore {
  }
  
  impl MailCore {
@@ -5190,7 +5823,7 @@ index 5ad1678..cce1d1c 100644
  		let client_id = uuid::Uuid::new_v4().to_string();
  		let payload = serde_json::to_string(&actions::KeywordAction { ids: message_ids.clone(), keyword: keyword.into(), value })?;
  		let changed = self.inner.store.apply_keyword(&account_id, &message_ids, keyword, value, &client_id, &payload)?;
-@@ -776,6 +1291,7 @@ impl MailCore {
+@@ -776,6 +1389,7 @@ impl MailCore {
  	}
  
  	fn enqueue_outgoing(&self, account_id: String, mut message: OutgoingMessage, send: bool) -> Result<String> {
@@ -5198,7 +5831,7 @@ index 5ad1678..cce1d1c 100644
  		if send && message.to.is_empty() && message.cc.is_empty() && message.bcc.is_empty() {
  			return Err(CoreError::invalid("Add at least one recipient"));
  		}
-@@ -799,6 +1315,8 @@ impl MailCore {
+@@ -799,6 +1413,8 @@ impl MailCore {
  			send,
  			uploaded: vec![],
  			draft_id: None,
@@ -5207,7 +5840,7 @@ index 5ad1678..cce1d1c 100644
  			submit_attempted: false,
  		})?;
  		self.inner.store.enqueue(&account_id, &client_id, if send { "send" } else { "draft" }, &payload, &summary)?;
-@@ -808,6 +1326,7 @@ impl MailCore {
+@@ -808,6 +1424,7 @@ impl MailCore {
  	}
  
  	async fn detail_for(&self, account_id: String, message_id: String) -> Result<MessageDetail> {
@@ -5215,7 +5848,7 @@ index 5ad1678..cce1d1c 100644
  		if let Some(detail) = self.inner.store.detail(&account_id, &message_id)? {
  			let is_draft = self.inner.store.mailbox_role(&account_id, &detail.summary.mailbox_id)?.as_deref() == Some("drafts");
  			if detail.message_id.is_some() || is_draft {
-@@ -823,11 +1342,13 @@ impl MailCore {
+@@ -823,11 +1440,13 @@ impl MailCore {
  impl MailCore {
  	/// Known correspondents matching `prefix`, for the recipient fields.
  	pub fn suggest_contacts(&self, account_id: String, prefix: String, limit: u32) -> Result<Vec<EmailAddress>> {
@@ -5229,7 +5862,7 @@ index 5ad1678..cce1d1c 100644
  		self.inner.store.identities(&account_id)
  	}
  
-@@ -855,11 +1376,13 @@ impl MailCore {
+@@ -855,11 +1474,13 @@ impl MailCore {
  	}
  
  	pub fn outbox(&self, account_id: String) -> Result<Vec<OutboxItem>> {
@@ -5243,7 +5876,7 @@ index 5ad1678..cce1d1c 100644
  		self.inner.store.reset_action(&account_id, &client_id)?;
  		self.inner.emit(CoreEvent::OutboxChanged { account_id: account_id.clone() });
  		self.schedule_flush(account_id);
-@@ -869,7 +1392,8 @@ impl MailCore {
+@@ -869,7 +1490,8 @@ impl MailCore {
  	/// Drops an outbox item that has not been sent. A partially stored draft
  	/// on the server is left for the user to delete.
  	pub fn discard_outbox_item(&self, account_id: String, client_id: String) -> Result<()> {
@@ -5253,7 +5886,7 @@ index 5ad1678..cce1d1c 100644
  		let _ = std::fs::remove_dir_all(actions::outbox_dir(&self.inner.data_dir, &client_id));
  		self.inner.emit(CoreEvent::OutboxChanged { account_id });
  		Ok(())
-@@ -878,6 +1402,7 @@ impl MailCore {
+@@ -878,6 +1500,7 @@ impl MailCore {
  	/// Moves messages. A role target resolves per message to that role's
  	/// mailbox for the same address; messages already there are skipped.
  	pub fn move_messages(&self, account_id: String, message_ids: Vec<String>, target: MoveTarget) -> Result<u32> {
@@ -5261,7 +5894,7 @@ index 5ad1678..cce1d1c 100644
  		let mut moves = std::collections::BTreeMap::new();
  		for id in &message_ids {
  			let Some(summary) = self.inner.store.summary(&account_id, id)? else { continue };
-@@ -907,6 +1432,7 @@ impl MailCore {
+@@ -907,6 +1530,7 @@ impl MailCore {
  	/// Moves messages to Trash; messages already in Trash or Drafts are
  	/// deleted permanently. Returns how many were deleted permanently.
  	pub fn delete_messages(&self, account_id: String, message_ids: Vec<String>) -> Result<u32> {
@@ -5269,16 +5902,37 @@ index 5ad1678..cce1d1c 100644
  		let mut permanent = Vec::new();
  		let mut to_trash = Vec::new();
  		for id in message_ids {
-@@ -936,7 +1462,7 @@ impl MailCore {
+@@ -935,39 +1559,47 @@ impl MailCore {
+ 
  	/// Searches the server (mail outside the synced windows). Results are
  	/// cached, so local search finds them afterwards.
++	pub fn cancel_server_searches(&self) {
++		self.search_epoch.send_modify(|n| *n = n.wrapping_add(1));
++	}
++
++	pub fn message_summaries(&self, account_id: String, message_ids: Vec<String>) -> Result<Vec<MessageSummary>> {
++		self.inner.with_authorization(&account_id, |_| self.inner.store.summaries(&account_id,&message_ids))
++	}
++
  	pub async fn search_server(&self, account_id: String, query: String, limit: u32) -> Result<Vec<MessageSummary>> {
 -		self.run(move |inner| async move {
-+		self.run_for_account(account_id, move |inner, account_id| async move {
- 			if query.trim().is_empty() {
- 				return Ok(vec![]);
- 			}
-@@ -952,22 +1478,28 @@ impl MailCore {
+-			if query.trim().is_empty() {
+-				return Ok(vec![]);
+-			}
+-			if inner.is_imap(&account_id)? {
+-				return imap::sync::search_server(&inner.imap_context(&account_id).await?, query.trim(), limit).await;
+-			}
+-			let ctx = inner.context(&account_id)?;
+-			sync::search_server(&ctx, &account_id, query.trim(), limit).await
+-		})
+-		.await
++		self.search_server_scoped(account_id, query, None, limit).await
++	}
++
++	pub async fn search_server_in_mailboxes(&self, account_id: String, query: String, mailbox_ids: Vec<String>, limit: u32) -> Result<Vec<MessageSummary>> {
++		self.search_server_scoped(account_id, query, Some(mailbox_ids), limit).await
+ 	}
+ 
  	/// Downloads an attachment into the core's cache and returns the file
  	/// path. A cached file is returned without the network.
  	pub async fn download_attachment(&self, account_id: String, attachment: Attachment) -> Result<String> {
@@ -5319,7 +5973,7 @@ index 5ad1678..cce1d1c 100644
  				let ctx = inner.imap_context(&account_id).await?;
  				match raw_of {
  					Some(id) => imap::sync::fetch_raw(&ctx, id).await?,
-@@ -976,10 +1508,17 @@ impl MailCore {
+@@ -976,10 +1608,17 @@ impl MailCore {
  			} else {
  				let ctx = inner.context(&account_id)?;
  				let blob_id = raw_of.map(|id| format!("msg~{id}")).unwrap_or_else(|| attachment.blob_id.clone());
@@ -5339,7 +5993,7 @@ index 5ad1678..cce1d1c 100644
  			std::fs::write(&partial, bytes).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  			std::fs::rename(&partial, &path).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  			Ok(path.to_string_lossy().into_owned())
-@@ -987,3 +1526,404 @@ impl MailCore {
+@@ -987,3 +1626,404 @@ impl MailCore {
  		.await
  	}
  }
@@ -5885,7 +6539,7 @@ index ea49067..2b980eb 100644
 +	}
 +}
 diff --git a/src/store.rs b/src/store.rs
-index 632cb8c..88c4567 100644
+index 632cb8c..6b491ec 100644
 --- a/src/store.rs
 +++ b/src/store.rs
 @@ -10,7 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -5893,11 +6547,43 @@ index 632cb8c..88c4567 100644
  use crate::types::{Account, Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
  
 -const SCHEMA_VERSION: i32 = 7;
-+const SCHEMA_VERSION: i32 = 12;
++const SCHEMA_VERSION: i32 = 15;
  
  const SCHEMA_V1: &str = r#"
  CREATE TABLE accounts (
-@@ -159,6 +159,7 @@ const SUMMARY_COLUMNS: &str =
+@@ -154,11 +154,38 @@ ALTER TABLE accounts ADD COLUMN mail_config TEXT;
+ "#;
+ 
+ const SUMMARY_COLUMNS: &str =
+-	"id, thread_id, mailbox_id, from_name, from_email, subject, preview, received_at, seen, flagged, has_attachment, to_display";
++	"id, thread_id, mailbox_id, from_name, from_email, subject, preview, received_at, seen, flagged, has_attachment, to_display,
++	 attachment_name";
++
++/// Apply only the server's change since folder discovery. A read or move made
++/// locally while the summary request was in flight must keep its effect.
++pub struct InboxCountChange {
++	pub id: String,
++	total: i64,
++	unread: i64,
++}
++
++impl InboxCountChange {
++	pub fn new(id: &str, previous: (u32, u32), next: (u32, u32)) -> Self {
++		Self { id: id.into(), total: i64::from(next.0) - i64::from(previous.0), unread: i64::from(next.1) - i64::from(previous.1) }
++	}
++}
++
++pub struct MailboxSnapshot {
++	pub folders: Vec<Mailbox>,
++	pub inbox_counts: Vec<InboxCountChange>,
++}
++
++impl MailboxSnapshot {
++	pub fn counts_for(&self, id: &str) -> &[InboxCountChange] {
++		self.inbox_counts.iter().find(|change| change.id == id).map(std::slice::from_ref).unwrap_or_default()
++	}
++}
+ 
  /// Everything the JMAP client needs to talk to an account's server.
  #[derive(Debug, Clone)]
  pub struct AccountEndpoint {
@@ -5905,15 +6591,26 @@ index 632cb8c..88c4567 100644
  	pub email: String,
  	pub api_url: String,
  	pub jmap_account_id: String,
-@@ -182,6 +183,7 @@ pub struct NewAccount<'a> {
+@@ -182,6 +209,9 @@ pub struct NewAccount<'a> {
  /// A message row as received from the server.
  #[derive(Debug, Clone)]
  pub struct StoredMessage {
++	pub gmail_message_id: Option<String>,
++	pub rfc_message_id: Option<String>,
 +	pub bimi_selector: Option<String>,
  	pub id: String,
  	pub thread_id: String,
  	pub mailbox_id: String,
-@@ -209,6 +211,22 @@ pub struct StoredBody {
+@@ -194,6 +224,8 @@ pub struct StoredMessage {
+ 	pub seen: bool,
+ 	pub flagged: bool,
+ 	pub has_attachment: bool,
++	/// NULL means the metadata has not been read, an empty string means no named attachment.
++	pub attachment_name: Option<String>,
+ 	pub size: i64,
+ }
+ 
+@@ -209,6 +241,22 @@ pub struct StoredBody {
  	pub references: Vec<String>,
  }
  
@@ -5936,7 +6633,26 @@ index 632cb8c..88c4567 100644
  #[derive(Debug, Clone)]
  pub struct PendingAction {
  	pub seq: i64,
-@@ -304,14 +322,15 @@ impl Store {
+@@ -238,6 +286,7 @@ fn configure(conn: &Connection) -> Result<()> {
+ }
+ 
+ fn summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
++	let attachment_name: Option<String> = row.get(12)?;
+ 	Ok(MessageSummary {
+ 		id: row.get(0)?,
+ 		thread_id: row.get(1)?,
+@@ -249,8 +298,9 @@ fn summary_from_row(row: &Row) -> rusqlite::Result<MessageSummary> {
+ 		received_at: row.get(7)?,
+ 		seen: row.get(8)?,
+ 		flagged: row.get(9)?,
+-		has_attachment: row.get(10)?,
++		has_attachment: row.get::<_, bool>(10)? || attachment_name.as_ref().is_some_and(|name| !name.is_empty()),
+ 		to_display: row.get(11)?,
++		attachment_name,
+ 	})
+ }
+ 
+@@ -304,14 +354,15 @@ impl Store {
  
  	// Accounts
  
@@ -5957,7 +6673,7 @@ index 632cb8c..88c4567 100644
  				params![
  					account.id,
  					account.email,
-@@ -322,9 +341,14 @@ impl Store {
+@@ -322,9 +373,14 @@ impl Store {
  					account.download_url,
  					account.jmap_account_id,
  					now(),
@@ -5973,7 +6689,7 @@ index 632cb8c..88c4567 100644
  			Ok(())
  		})
  	}
-@@ -341,18 +365,47 @@ impl Store {
+@@ -341,18 +397,47 @@ impl Store {
  	) -> Result<()> {
  		let json = serde_json::to_string(config)?;
  		self.write(|conn| {
@@ -6023,7 +6739,7 @@ index 632cb8c..88c4567 100644
  	/// `jmap` or `imap`.
  	pub fn protocol(&self, account_id: &str) -> Result<String> {
  		self.read(|conn| {
-@@ -362,6 +415,18 @@ impl Store {
+@@ -362,6 +447,18 @@ impl Store {
  		})
  	}
  
@@ -6042,7 +6758,7 @@ index 632cb8c..88c4567 100644
  	/// The email address and server settings of an IMAP account.
  	pub fn mail_config(&self, account_id: &str) -> Result<(String, crate::types::MailServerConfig)> {
  		self.read(|conn| {
-@@ -377,6 +442,54 @@ impl Store {
+@@ -377,6 +474,98 @@ impl Store {
  	}
  
  	/// Ids of the messages held locally for a mailbox.
@@ -6063,11 +6779,55 @@ index 632cb8c..88c4567 100644
 +		})
 +	}
 +
++	/// Reserve source UIDs before COPY. A lost acknowledgement must never trigger a second copy.
++	pub fn begin_imap_copy(&self, account: &str, target: &str, ids: &[String]) -> Result<(Vec<String>, Vec<(String, String)>)> {
++		self.write(|conn| {
++			let tx = conn.transaction()?;
++			let mut fresh = Vec::new();
++			let mut copied = Vec::new();
++			for id in ids {
++				let previous: Option<(String, Option<String>)> = tx.query_row(
++					"SELECT target,copied_id FROM imap_copy_journal WHERE account_id=?1 AND source=?2",
++					params![account,id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
++				match previous {
++					Some((folder, Some(dest))) if folder == target => copied.push((id.clone(),dest)),
++					Some(_) => return Err(crate::error::CoreError::server("The previous copy could not be confirmed. Check both folders before moving this message again.")),
++					None => {
++						tx.execute("INSERT INTO imap_copy_journal(account_id,source,target) VALUES(?1,?2,?3)", params![account,id,target])?;
++						fresh.push(id.clone());
++					}
++				}
++			}
++			tx.commit()?;
++			Ok((fresh,copied))
++		})
++	}
++
++	pub fn confirm_imap_copy(&self, account: &str, moves: &[(String,String)]) -> Result<()> {
++		self.write(|conn| {
++			let tx = conn.transaction()?;
++			for (old,new) in moves {
++				tx.execute("UPDATE imap_copy_journal SET copied_id=?3 WHERE account_id=?1 AND source=?2",params![account,old,new])?;
++			}
++			tx.commit()?;
++			Ok(())
++		})
++	}
++
++	pub fn cancel_rejected_copy(&self, account: &str, ids: &[String]) -> Result<()> {
++		self.write(|conn| {
++			conn.execute("DELETE FROM imap_copy_journal WHERE account_id=?1 AND copied_id IS NULL AND source IN (SELECT value FROM json_each(?2))",
++				params![account,serde_json::to_string(ids)?])?;
++			Ok(())
++		})
++	}
++
 +	/// IMAP gives a moved message a new UID. Keep prior references usable by queued edits and Undo.
 +	pub fn record_imap_moves(&self, account: &str, moves: &[(String, String)]) -> Result<()> {
 +		self.write(|conn| {
 +			let tx = conn.transaction()?;
 +			for (old, new) in moves {
++				tx.execute("DELETE FROM imap_copy_journal WHERE account_id=?1 AND source=?2", params![account,old])?;
 +				tx.execute("UPDATE imap_moved_uids SET current_id=?3 WHERE account_id=?1 AND current_id=?2", params![account, old, new])?;
 +				tx.execute("INSERT INTO imap_moved_uids(account_id,original_id,current_id) VALUES(?1,?2,?3)
 +					ON CONFLICT(account_id,original_id) DO UPDATE SET current_id=excluded.current_id", params![account, old, new])?;
@@ -6097,24 +6857,27 @@ index 632cb8c..88c4567 100644
  	pub fn message_ids_in_mailbox(&self, account_id: &str, mailbox_id: &str) -> Result<Vec<String>> {
  		self.read(|conn| {
  			let mut stmt = conn.prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND mailbox_id = ?2")?;
-@@ -390,7 +503,7 @@ impl Store {
+@@ -390,7 +579,7 @@ impl Store {
  		self.read(|conn| {
  			let mut stmt = conn.prepare_cached(
  				"SELECT id, thread_id, mailbox_id, from_name, from_email, to_display, subject, preview, received_at, seen, flagged,
 -				 	has_attachment, size FROM messages WHERE account_id = ?1 AND id = ?2",
-+				 	has_attachment, size, bimi_selector FROM messages WHERE account_id = ?1 AND id = ?2",
++					has_attachment, size, bimi_selector, attachment_name, gmail_message_id, rfc_message_id FROM messages WHERE account_id = ?1 AND id = ?2",
  			)?;
  			let mut out = Vec::with_capacity(ids.len());
  			for id in ids {
-@@ -410,6 +523,7 @@ impl Store {
+@@ -410,6 +599,10 @@ impl Store {
  							flagged: row.get(10)?,
  							has_attachment: row.get(11)?,
  							size: row.get(12)?,
 +							bimi_selector: row.get(13)?,
++							attachment_name: row.get(14)?,
++							gmail_message_id: row.get(15)?,
++							rfc_message_id: row.get(16)?,
  						})
  					})
  					.optional()?
-@@ -446,10 +560,11 @@ impl Store {
+@@ -446,10 +639,11 @@ impl Store {
  	pub fn endpoint(&self, account_id: &str) -> Result<AccountEndpoint> {
  		self.read(|conn| {
  			conn.query_row(
@@ -6127,25 +6890,38 @@ index 632cb8c..88c4567 100644
  						email: row.get(0)?,
  						api_url: row.get(1)?,
  						jmap_account_id: row.get(2)?,
-@@ -464,12 +579,41 @@ impl Store {
+@@ -464,42 +658,69 @@ impl Store {
  		})
  	}
  
+-	pub fn delete_account(&self, account_id: &str) -> Result<()> {
 +	pub fn revoke_later(&self, key: &str, email: &str, origin: &str) -> Result<()> {
-+		self.write(|conn| {
+ 		self.write(|conn| {
+-			let tx = conn.transaction()?;
+-			// Bodies reference messages, so they cascade; mailboxes, messages and actions cascade from accounts.
+-			tx.execute("DELETE FROM bodies WHERE account_id = ?1", params![account_id])?;
+-			tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+-			tx.commit()?;
 +			conn.execute("INSERT OR IGNORE INTO pending_revocations(key_id,email,origin) VALUES (?1,?2,?3)", params![key,email,origin])?;
-+			Ok(())
-+		})
-+	}
-+
+ 			Ok(())
+ 		})
+ 	}
+ 
+-	// Mailboxes
 +	pub fn next_revocation(&self) -> Result<Option<(String, String, String, u32, i64)>> {
 +		self.read(|conn| Ok(conn.query_row(
 +			"SELECT key_id,email,origin,attempts,retry_at FROM pending_revocations ORDER BY retry_at,key_id LIMIT 1", [],
 +			|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?))
 +	}
-+
+ 
+-	/// Updates the counts of one mailbox without touching the rest.
+-	pub fn set_mailbox_counts(&self, account_id: &str, mailbox_id: &str, total: u32, unread: u32) -> Result<()> {
 +	pub fn finish_revocation(&self, key: &str) -> Result<()> {
-+		self.write(|conn| {
+ 		self.write(|conn| {
+-			conn.execute(
+-				"UPDATE mailboxes SET total_emails = ?3, unread_emails = ?4 WHERE account_id = ?1 AND id = ?2",
+-				params![account_id, mailbox_id, total, unread],
+-			)?;
 +			conn.execute("DELETE FROM pending_revocations WHERE key_id=?1", [key])?;
 +			Ok(())
 +		})
@@ -6159,27 +6935,181 @@ index 632cb8c..88c4567 100644
 +		})
 +	}
 +
- 	pub fn delete_account(&self, account_id: &str) -> Result<()> {
- 		self.write(|conn| {
- 			let tx = conn.transaction()?;
--			// Bodies reference messages, so they cascade; mailboxes, messages and actions cascade from accounts.
--			tx.execute("DELETE FROM bodies WHERE account_id = ?1", params![account_id])?;
--			tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
++	pub fn delete_account(&self, account_id: &str) -> Result<()> {
++		self.write(|conn| {
++			let tx = conn.transaction()?;
 +			// Keep the existing Keychain item as a revocation credential until the server acknowledges logout.
 +			tx.execute("INSERT OR IGNORE INTO pending_revocations(key_id,email,origin)
 +				SELECT id,email,server_url FROM accounts WHERE id=?1 AND auth_kind='device'", [account_id])?;
 +			tx.execute("DELETE FROM accounts WHERE id=?1", [account_id])?;
- 			tx.commit()?;
++			tx.commit()?;
  			Ok(())
  		})
-@@ -654,20 +798,22 @@ impl Store {
+ 	}
+ 
+-	pub fn replace_mailboxes(&self, account_id: &str, mailboxes: &[Mailbox]) -> Result<()> {
++	// Mailboxes
++
++	/// Folder structure can arrive before the summary page. Keep the previously
++	/// published inbox counts until that page is committed, including on a failed sync.
++	pub fn stage_mailboxes(&self, account_id: &str, mailboxes: Vec<Mailbox>) -> Result<MailboxSnapshot> {
+ 		self.write(|conn| {
+ 			let tx = conn.transaction()?;
++			let mut inbox_counts = Vec::new();
+ 			{
++				let mut previous = tx.prepare_cached("SELECT total_emails, unread_emails FROM mailboxes WHERE account_id = ?1 AND id = ?2")?;
+ 				let mut upsert = tx.prepare_cached(
+ 					"INSERT INTO mailboxes (account_id, id, name, parent_id, role, sort_order, total_emails, unread_emails)
+-					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
++					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?5 = 'inbox' THEN 0 ELSE ?7 END, CASE WHEN ?5 = 'inbox' THEN 0 ELSE ?8 END)
+ 					 ON CONFLICT (account_id, id) DO UPDATE SET name = excluded.name, parent_id = excluded.parent_id,
+-					 	role = excluded.role, sort_order = excluded.sort_order, total_emails = excluded.total_emails,
+-					 	unread_emails = excluded.unread_emails",
++					 	role = excluded.role, sort_order = excluded.sort_order,
++						total_emails = CASE WHEN excluded.role = 'inbox' THEN mailboxes.total_emails ELSE excluded.total_emails END,
++						unread_emails = CASE WHEN excluded.role = 'inbox' THEN mailboxes.unread_emails ELSE excluded.unread_emails END",
+ 				)?;
+-				for mailbox in mailboxes {
++				for mailbox in &mailboxes {
++					if mailbox.role.as_deref() == Some("inbox") {
++						let old = previous.query_row(params![account_id, mailbox.id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?.unwrap_or_default();
++						inbox_counts.push(InboxCountChange::new(&mailbox.id, old, (mailbox.total_emails, mailbox.unread_emails)));
++					}
+ 					upsert.execute(params![
+ 						account_id,
+ 						mailbox.id,
+@@ -526,7 +747,7 @@ impl Store {
+ 				params![account_id],
+ 			)?;
+ 			tx.commit()?;
+-			Ok(())
++			Ok(MailboxSnapshot { folders: mailboxes, inbox_counts })
+ 		})
+ 	}
+ 
+@@ -596,6 +817,16 @@ impl Store {
+ 		})
+ 	}
+ 
++	/// The Today badge uses the same local calendar interval as the visible list.
++	pub fn unread_in_period(&self, account_id: &str, folder: &Folder, start: i64, end: i64) -> Result<u32> {
++		let (clause, param) = folder_clause(folder);
++		self.read(|conn| {
++			let sql = format!("SELECT count(*) FROM messages WHERE account_id = ?1 AND {clause}
++				AND seen = 0 AND received_at >= ?3 AND received_at < ?4");
++			Ok(conn.prepare_cached(&sql)?.query_row(params![account_id, param, start, end], |row| row.get(0))?)
++		})
++	}
++
+ 	/// Server-reported unread count: exact even for mail outside the synced window.
+ 	pub fn server_unread(&self, account_id: &str, folder: &Folder) -> Result<u32> {
+ 		match folder {
+@@ -621,15 +852,67 @@ impl Store {
+ 	}
+ 
+ 	pub fn search(&self, account_id: &str, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
++		self.search_scoped(account_id, query, None, limit)
++	}
++
++	pub fn search_scoped(&self, account_id: &str, query: &str, mailbox_ids: Option<&[String]>, limit: u32) -> Result<Vec<MessageSummary>> {
+ 		let Some(fts) = fts_query(query) else { return Ok(vec![]) };
++		if mailbox_ids.is_some_and(<[String]>::is_empty) { return Ok(vec![]); }
+ 		self.read(|conn| {
++			let scope = mailbox_ids.map(serde_json::to_string).transpose()?;
+ 			let sql = format!(
+ 				"SELECT {SUMMARY_COLUMNS} FROM messages WHERE account_id = ?1
+ 				 AND pk IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2)
++				 AND (?4 IS NULL OR mailbox_id IN (SELECT value FROM json_each(?4)))
+ 				 ORDER BY received_at DESC LIMIT ?3"
+ 			);
+ 			let mut stmt = conn.prepare_cached(&sql)?;
+-			let rows = stmt.query_map(params![account_id, fts, limit], summary_from_row)?;
++			let rows = stmt.query_map(params![account_id, fts, limit, scope], summary_from_row)?;
++			Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
++		})
++	}
++
++	/// Search aliases within one Gmail account. A sender's reused Message-ID must never merge distinct Gmail IDs.
++	pub fn gmail_message_ids(&self, account: &str, ids: &[String]) -> Result<std::collections::HashMap<String, String>> {
++		self.read(|conn| {
++			let mut stmt = conn.prepare_cached(
++				"WITH hits AS MATERIALIZED (
++					SELECT m.id, m.size, m.received_at, m.gmail_message_id AS gmail,
++						nullif(trim(coalesce(m.rfc_message_id, b.message_id), '<> '), '') AS rfc
++					FROM messages m LEFT JOIN bodies b ON b.account_id = m.account_id AND b.id = m.id
++					WHERE m.account_id = ?1 AND m.id IN (SELECT value FROM json_each(?2))
++				), providers AS (
++					SELECT rfc, size, received_at, min(gmail) AS gmail, count(DISTINCT gmail) AS known
++					FROM hits WHERE instr(rfc, '@') > 1 AND size > 0 AND received_at > 0
++					GROUP BY rfc, size, received_at
++				)
++				SELECT h.id,
++					CASE WHEN h.gmail IS NOT NULL THEN 'g:' || h.gmail
++					     WHEN p.known = 1 THEN 'g:' || p.gmail
++					     WHEN p.known = 0 THEN 'r:' || h.size || ':' || h.received_at || ':' || h.rfc END AS identity
++				FROM hits h LEFT JOIN providers p ON p.rfc = h.rfc AND p.size = h.size AND p.received_at = h.received_at
++				WHERE identity IS NOT NULL",
++			)?;
++			let rows = stmt.query_map(params![account, serde_json::to_string(ids)?], |row| Ok((row.get(0)?, row.get(1)?)))?;
++			Ok(rows.collect::<rusqlite::Result<_>>()?)
++		})
++	}
++
++	pub fn has_pending_move(&self, account_id: &str, message_id: &str) -> Result<bool> {
++		self.read(|conn| {
++			let mut stmt = conn.prepare_cached(
++				"SELECT 1 FROM actions, json_each(actions.payload, '$.moves') AS targets
++				 WHERE actions.account_id = ?1 AND actions.kind = 'move' AND targets.key = ?2 LIMIT 1",
++			)?;
++			Ok(stmt.exists(params![account_id, message_id])?)
++		})
++	}
++
++	pub fn summaries(&self, account: &str, ids: &[String]) -> Result<Vec<MessageSummary>> {
++		self.read(|conn| {
++			let mut stmt = conn.prepare_cached(&format!(
++				"SELECT {SUMMARY_COLUMNS} FROM messages WHERE account_id=?1 AND id IN (SELECT value FROM json_each(?2))"))?;
++			let rows = stmt.query_map(params![account,serde_json::to_string(ids)?], summary_from_row)?;
+ 			Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+ 		})
+ 	}
+@@ -645,29 +928,59 @@ impl Store {
+ 		self.count(account_id, &Folder::Mailbox { id: mailbox_id.to_string() }, false)
+ 	}
+ 
++	pub fn save_attachment_names(&self, account_id: &str, names: &std::collections::HashMap<String, String>) -> Result<()> {
++		if names.is_empty() { return Ok(()); }
++		self.write(|conn| {
++			let tx = conn.transaction()?;
++			{
++				let mut update = tx.prepare_cached(
++					"UPDATE messages SET attachment_name = ?3 WHERE account_id = ?1 AND id = ?2 AND attachment_name IS NULL",
++				)?;
++				for (id, name) in names { update.execute(params![account_id, id, name])?; }
++			}
++			tx.commit()?;
++			Ok(())
++		})
++	}
++
+ 	/// Upserts server rows. Messages with a queued keyword change or move keep
+ 	/// their local `seen`/`flagged`/`mailbox_id` until the queue flushes, so a
+ 	/// sync never flickers an action the user just took.
+ 	pub fn upsert_messages(&self, account_id: &str, rows: &[StoredMessage]) -> Result<()> {
++		self.store_summary_page(account_id, rows, &[])
++	}
++
++	/// Server counts include older mail outside the local window.
++	pub fn store_summary_page(&self, account_id: &str, rows: &[StoredMessage], counts: &[InboxCountChange]) -> Result<()> {
+ 		self.write(|conn| {
+ 			let tx = conn.transaction()?;
  			{
  				let mut upsert = tx.prepare_cached(
  					"INSERT INTO messages (account_id, id, thread_id, mailbox_id, from_name, from_email, subject, preview,
 -					 	received_at, seen, flagged, has_attachment, size, to_display)
 -					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15)
-+					 	received_at, seen, flagged, has_attachment, size, to_display, bimi_selector)
-+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15, ?16)
++						received_at, seen, flagged, has_attachment, size, to_display, bimi_selector, attachment_name, gmail_message_id, rfc_message_id)
++					 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15, ?16, ?17, ?18, ?19)
  					 ON CONFLICT (account_id, id) DO UPDATE SET thread_id = excluded.thread_id,
  					 	from_name = excluded.from_name, from_email = excluded.from_email, subject = excluded.subject,
  					 	preview = excluded.preview, received_at = excluded.received_at,
@@ -6188,27 +7118,44 @@ index 632cb8c..88c4567 100644
  					 	flagged = CASE WHEN ?14 THEN messages.flagged ELSE excluded.flagged END,
 -					 	has_attachment = excluded.has_attachment, size = excluded.size, to_display = excluded.to_display
 +					 	has_attachment = excluded.has_attachment, size = excluded.size, to_display = excluded.to_display,
-+					 	bimi_selector = COALESCE(excluded.bimi_selector, messages.bimi_selector)
++						gmail_message_id = COALESCE(excluded.gmail_message_id, messages.gmail_message_id),
++						rfc_message_id = COALESCE(excluded.rfc_message_id, messages.rfc_message_id),
++						bimi_selector = COALESCE(excluded.bimi_selector, messages.bimi_selector),
++					 	attachment_name = CASE WHEN excluded.attachment_name = '' AND messages.attachment_name IS NOT NULL
++					 	THEN messages.attachment_name ELSE COALESCE(excluded.attachment_name, messages.attachment_name) END
  					 WHERE messages.thread_id IS NOT excluded.thread_id OR messages.mailbox_id IS NOT excluded.mailbox_id
  					 	OR messages.subject IS NOT excluded.subject OR messages.preview IS NOT excluded.preview
  					 	OR messages.from_name IS NOT excluded.from_name OR messages.received_at IS NOT excluded.received_at
  					 	OR messages.seen IS NOT excluded.seen OR messages.flagged IS NOT excluded.flagged
 -					 	OR messages.has_attachment IS NOT excluded.has_attachment OR messages.to_display IS NOT excluded.to_display",
 +					 	OR messages.has_attachment IS NOT excluded.has_attachment OR messages.to_display IS NOT excluded.to_display
-+					 	OR (excluded.bimi_selector IS NOT NULL AND messages.bimi_selector IS NOT excluded.bimi_selector)",
++						OR (excluded.gmail_message_id IS NOT NULL AND messages.gmail_message_id IS NOT excluded.gmail_message_id)
++						OR (excluded.rfc_message_id IS NOT NULL AND messages.rfc_message_id IS NOT excluded.rfc_message_id)
++						OR (excluded.bimi_selector IS NOT NULL AND messages.bimi_selector IS NOT excluded.bimi_selector)
++					 	OR (excluded.attachment_name IS NOT NULL AND messages.attachment_name IS NOT excluded.attachment_name
++					 	AND (excluded.attachment_name <> '' OR messages.attachment_name IS NULL))",
  				)?;
  				let mut pending = tx.prepare_cached(
  					"SELECT 1 FROM actions WHERE account_id = ?1 AND kind IN ('keywords', 'move') AND payload LIKE ?2 LIMIT 1",
-@@ -696,7 +842,7 @@ impl Store {
+@@ -696,10 +1009,16 @@ impl Store {
  						row.has_attachment,
  						row.size,
  						has_pending,
 -						row.to_display
-+						row.to_display, row.bimi_selector
++						row.to_display, row.bimi_selector, row.attachment_name, row.gmail_message_id, row.rfc_message_id
  					])?;
  				}
  			}
-@@ -804,6 +950,14 @@ impl Store {
++			for change in counts {
++				tx.execute(
++					"UPDATE mailboxes SET total_emails = max(0, total_emails + ?3), unread_emails = max(0, unread_emails + ?4) WHERE account_id = ?1 AND id = ?2",
++					params![account_id, change.id, change.total, change.unread],
++				)?;
++			}
+ 			tx.commit()?;
+ 			Ok(())
+ 		})
+@@ -804,6 +1123,14 @@ impl Store {
  		})
  	}
  
@@ -6223,7 +7170,39 @@ index 632cb8c..88c4567 100644
  	pub fn fail_action(&self, seq: i64, error: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
-@@ -905,22 +1059,50 @@ impl Store {
+@@ -869,14 +1196,15 @@ impl Store {
+ 		})
+ 	}
+ 
+-	pub fn save_body(&self, account_id: &str, message_id: &str, body: &StoredBody) -> Result<()> {
++	pub fn save_body(&self, account_id: &str, message_id: &str, body: &StoredBody, attachment_name: Option<&str>) -> Result<()> {
+ 		let to = serde_json::to_string(&body.to)?;
+ 		let cc = serde_json::to_string(&body.cc)?;
+ 		let reply_to = serde_json::to_string(&body.reply_to)?;
+ 		let attachments = serde_json::to_string(&body.attachments)?;
+ 		let references = serde_json::to_string(&body.references)?;
+ 		self.write(|conn| {
+-			conn.execute(
++			let tx = conn.transaction()?;
++			tx.execute(
+ 				"INSERT INTO bodies (account_id, id, html, has_remote_content, to_json, cc_json, reply_to_json, attachments_json,
+ 				 	message_id, references_json, fetched_at)
+ 				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+@@ -898,6 +1226,13 @@ impl Store {
+ 					now()
+ 				],
+ 			)?;
++			if let Some(name) = attachment_name {
++				tx.execute(
++					"UPDATE messages SET attachment_name = ?3 WHERE account_id = ?1 AND id = ?2 AND attachment_name IS NOT ?3",
++					params![account_id, message_id, name],
++				)?;
++			}
++			tx.commit()?;
+ 			Ok(())
+ 		})
+ 	}
+@@ -905,22 +1240,50 @@ impl Store {
  	pub fn detail(&self, account_id: &str, message_id: &str) -> Result<Option<MessageDetail>> {
  		let Some(summary) = self.summary(account_id, message_id)? else { return Ok(None) };
  		let Some(body) = self.body(account_id, message_id)? else { return Ok(None) };
@@ -6285,7 +7264,7 @@ index 632cb8c..88c4567 100644
  	pub fn email_state(&self, account_id: &str) -> Result<Option<String>> {
  		self.read(|conn| {
  			Ok(conn
-@@ -946,6 +1128,7 @@ impl Store {
+@@ -946,6 +1309,7 @@ impl Store {
  		})
  	}
  
@@ -6293,7 +7272,7 @@ index 632cb8c..88c4567 100644
  	pub fn set_auth_kind(&self, account_id: &str, kind: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute("UPDATE accounts SET auth_kind = ?2 WHERE id = ?1", params![account_id, kind])?;
-@@ -1086,8 +1269,12 @@ impl Store {
+@@ -1086,8 +1450,12 @@ impl Store {
  	pub fn reset_action(&self, account_id: &str, client_id: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
@@ -6308,7 +7287,28 @@ index 632cb8c..88c4567 100644
  			)?;
  			Ok(())
  		})
-@@ -1186,7 +1373,39 @@ fn migrate(conn: &Connection) -> Result<()> {
+@@ -1096,6 +1464,11 @@ impl Store {
+ 	/// Moves messages locally and queues the server move in one transaction.
+ 	/// `moves` pairs message ids with target mailbox ids.
+ 	pub fn apply_move(&self, account_id: &str, moves: &[(String, String)], client_id: &str, payload: &str) -> Result<usize> {
++		self.record_moves(account_id, moves, Some((client_id, payload)))
++	}
++
++	/// Apply acknowledged server moves without enqueueing another write.
++	pub fn record_moves(&self, account_id: &str, moves: &[(String, String)], queue: Option<(&str, &str)>) -> Result<usize> {
+ 		self.write(|conn| {
+ 			let tx = conn.transaction()?;
+ 			let mut changed = 0;
+@@ -1120,7 +1493,7 @@ impl Store {
+ 					changed += 1;
+ 				}
+ 			}
+-			if changed > 0 {
++			if let Some((client_id, payload)) = queue.filter(|_| changed > 0) {
+ 				tx.execute(
+ 					"INSERT INTO actions (client_id, account_id, kind, payload, created_at) VALUES (?1, ?2, 'move', ?3, ?4)",
+ 					params![client_id, account_id, payload, now()],
+@@ -1186,7 +1559,65 @@ fn migrate(conn: &Connection) -> Result<()> {
  		conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
  	}
  	if version < 7 {
@@ -6344,20 +7344,56 @@ index 632cb8c..88c4567 100644
 +			PRAGMA user_version = 11; COMMIT;")?;
 +	}
 +	if version < 12 {
-+		conn.execute_batch(&format!("BEGIN; ALTER TABLE messages ADD COLUMN bimi_selector TEXT;
++		conn.execute_batch("BEGIN; ALTER TABLE messages ADD COLUMN bimi_selector TEXT;
++			PRAGMA user_version = 12; COMMIT;")?;
++	}
++	if version < 13 {
++		conn.execute_batch("BEGIN; ALTER TABLE messages ADD COLUMN attachment_name TEXT;
++			UPDATE messages AS message SET attachment_name = CASE WHEN metadata.protocol = 'imap' OR message.has_attachment
++			THEN metadata.name ELSE '' END
++			FROM (SELECT bodies.account_id, bodies.id, accounts.protocol, COALESCE((SELECT trim(part.value ->> 'name')
++				FROM json_each(CASE WHEN json_valid(attachments_json) THEN attachments_json ELSE '[]' END) AS part
++			WHERE CASE WHEN part.type = 'object' THEN json_type(part.value, '$.name') = 'text' AND trim(part.value ->> 'name') <> '' END
++			ORDER BY part.key LIMIT 1), '') AS name FROM bodies JOIN accounts ON accounts.id = bodies.account_id
++			WHERE accounts.protocol = 'imap' OR CASE WHEN json_valid(attachments_json) THEN json_array_length(attachments_json) <= 1 END) AS metadata
++			WHERE message.account_id = metadata.account_id AND message.id = metadata.id;
++			PRAGMA user_version = 13; COMMIT;")?;
++	}
++	if version < 14 {
++		conn.execute_batch(&format!("BEGIN;
++			ALTER TABLE messages ADD COLUMN gmail_message_id TEXT;
++			ALTER TABLE messages ADD COLUMN rfc_message_id TEXT;
++			PRAGMA user_version = 14; COMMIT;"))?;
++	}
++	if version < 15 {
++		conn.execute_batch(&format!("BEGIN;
++			CREATE TABLE IF NOT EXISTS imap_copy_journal (
++				account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
++				source TEXT NOT NULL, target TEXT NOT NULL, copied_id TEXT,
++				PRIMARY KEY(account_id, source));
 +			PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
  	}
  	Ok(())
  }
-@@ -1197,6 +1416,7 @@ mod tests {
+@@ -1197,6 +1628,9 @@ mod tests {
  
  	fn message(id: &str, mailbox: &str, received_at: i64) -> StoredMessage {
  		StoredMessage {
++			gmail_message_id: None,
++			rfc_message_id: None,
 +			bimi_selector: None,
  			id: id.into(),
  			thread_id: id.into(),
  			mailbox_id: mailbox.into(),
-@@ -1227,7 +1447,7 @@ mod tests {
+@@ -1209,6 +1643,7 @@ mod tests {
+ 			seen: false,
+ 			flagged: false,
+ 			has_attachment: false,
++			attachment_name: None,
+ 			size: 1,
+ 		}
+ 	}
+@@ -1227,7 +1662,7 @@ mod tests {
  				download_url: "",
  				upload_url: "",
  				jmap_account_id: "u1",
@@ -6366,10 +7402,124 @@ index 632cb8c..88c4567 100644
  			.unwrap();
  		let mailbox = |id: &str, role: Option<&str>| Mailbox {
  			id: id.into(),
-@@ -1243,6 +1463,83 @@ mod tests {
+@@ -1239,10 +1674,196 @@ mod tests {
+ 			total_emails: 0,
+ 			unread_emails: 3,
+ 		};
+-		store.replace_mailboxes("a", &[mailbox("mb~inbox", Some("inbox")), mailbox("mb~trash", Some("trash"))]).unwrap();
++		let inbox = mailbox("mb~inbox", Some("inbox"));
++		let snapshot = store.stage_mailboxes("a", vec![inbox, mailbox("mb~trash", Some("trash"))]).unwrap();
++		store.store_summary_page("a", &[], &snapshot.inbox_counts).unwrap();
  		(dir, store)
  	}
  
++	#[test]
++	fn local_search_applies_mailbox_scope_before_result_limit() {
++		let (_dir, store) = store();
++		store.upsert_messages("a", &[message("one", "a~inbox", 1), message("two", "b~sent", 2), message("three", "b~trash", 3)]).unwrap();
++		assert_eq!(store.search("a", "Quarterly", 1).unwrap()[0].id, "three");
++		assert_eq!(store.search_scoped("a", "Quarterly", Some(&["a~inbox".into()]), 1).unwrap()[0].id, "one");
++		assert_eq!(store.search_scoped("a", "Quarterly", Some(&["a~inbox".into(), "b~sent".into()]), 1).unwrap()[0].id, "two");
++		assert!(store.search_scoped("a", "Quarterly", Some(&[]), 1).unwrap().is_empty());
++	}
++
++	#[test]
++	fn gmail_search_identity_handles_cached_headers_and_distinct_provider_ids() {
++		let (_dir, store) = store();
++		let mut current = message("inbox", "inbox", 10);
++		current.gmail_message_id = Some(u64::MAX.to_string());
++		current.rfc_message_id = Some("item@example.com".into());
++		let archive = message("legacy", "all", 10);
++		let unknown = message("unknown", "all", 10);
++		store.upsert_messages("a", &[current.clone(), archive.clone(), unknown]).unwrap();
++		store.write(|conn| {
++			conn.execute("INSERT INTO bodies (account_id, id, html, message_id, fetched_at)
++				VALUES ('a', 'legacy', '', '<item@example.com>', 1)", [])?;
++			Ok(())
++		}).unwrap();
++		let ids = vec![current.id.clone(), archive.id.clone(), "unknown".into()];
++		let found = store.gmail_message_ids("a", &ids).unwrap();
++		assert_eq!(found.get("inbox"), found.get("legacy"));
++		assert_eq!(found.get("inbox").unwrap(), &format!("g:{}", u64::MAX));
++		assert!(!found.contains_key("unknown"));
++		assert!(store.gmail_message_ids("another-account", &ids).unwrap().is_empty());
++
++		let mut different = message("different-size", "all", 10);
++		different.size = 8;
++		different.rfc_message_id = current.rfc_message_id.clone();
++		store.upsert_messages("a", &[different.clone()]).unwrap();
++		let sized = store.gmail_message_ids("a", &[current.id.clone(), different.id]).unwrap();
++		assert_ne!(sized.get("inbox"), sized.get("different-size"));
++
++		let mut other = message("distinct", "inbox", 10);
++		other.gmail_message_id = Some("23".into());
++		other.rfc_message_id = current.rfc_message_id.clone();
++		store.upsert_messages("a", &[other.clone()]).unwrap();
++		let found = store.gmail_message_ids("a", &[current.id.clone(), archive.id.clone(), other.id]).unwrap();
++		assert_ne!(found.get("inbox"), found.get("distinct"));
++		assert!(!found.contains_key("legacy"));
++
++		current.gmail_message_id = None;
++		current.rfc_message_id = None;
++		store.upsert_messages("a", &[current]).unwrap();
++		assert_eq!(store.gmail_message_ids("a", &ids).unwrap().get("inbox"), found.get("inbox"));
++		assert_eq!(store.gmail_message_ids("a", &[archive.id]).unwrap()["legacy"], "r:1:10:item@example.com");
++	}
++
++	#[test]
++	fn attachment_names_survive_summary_updates_and_old_cached_bodies() {
++		let (dir, store) = store();
++		let mut row = message("legacy", "mb~inbox", 1);
++		row.has_attachment = true;
++		row.attachment_name = Some("first.pdf".into());
++		store.upsert_messages("a", &[row.clone()]).unwrap();
++		row.attachment_name = None;
++		row.seen = true;
++		store.upsert_messages("a", &[row]).unwrap();
++		let summary = store.summary("a", "legacy").unwrap().unwrap();
++		assert!(summary.seen);
++		assert_eq!(summary.attachment_name.as_deref(), Some("first.pdf"));
++		store.upsert_messages("a", &[message("unnamed", "mb~inbox", 2)]).unwrap();
++		store.save_attachment_names("a", &[("unnamed".into(), String::new())].into()).unwrap();
++		let no_name = store.summary("a", "unnamed").unwrap().unwrap();
++		assert_eq!(no_name.attachment_name.as_deref(), Some(""));
++		assert!(!no_name.has_attachment);
++
++		store.write(|conn| {
++			conn.execute("INSERT INTO bodies (account_id, id, html, attachments_json, fetched_at) VALUES ('a', 'legacy', '', ?1, 1)",
++				[r#"[{"name":"cached.pdf"}]"#])?;
++			conn.execute_batch("ALTER TABLE messages DROP COLUMN attachment_name;
++				ALTER TABLE messages DROP COLUMN gmail_message_id;
++				ALTER TABLE messages DROP COLUMN rfc_message_id; PRAGMA user_version = 12;")?;
++			Ok(())
++		}).unwrap();
++		drop(store);
++		let store = Store::open(&dir.path().join("t.sqlite")).unwrap();
++		assert_eq!(store.summary("a", "legacy").unwrap().unwrap().attachment_name.as_deref(), Some("cached.pdf"));
++	}
++
++	#[test]
++	fn folder_metadata_waits_for_rows_and_preserves_intervening_read() {
++		let (_dir, store) = store();
++		let inbox = "mb~inbox";
++		let folder = Folder::Mailbox { id: inbox.into() };
++		store.upsert_messages("a", &[message("existing", inbox, 1)]).unwrap();
++		let mut folders = store.mailboxes("a").unwrap();
++		let mailbox = folders.iter_mut().find(|m| m.id == inbox).unwrap();
++		mailbox.unread_emails = 4;
++		mailbox.total_emails = 10;
++		// A failed summary fetch leaves the published count and the old rows.
++		drop(store.stage_mailboxes("a", folders.clone()).unwrap());
++		let retry = store.stage_mailboxes("a", folders).unwrap();
++		assert_eq!(store.server_unread("a", &folder).unwrap(), 3);
++		assert!(store.summary("a", "new").unwrap().is_none());
++		store.apply_keyword("a", &["existing".into()], "$seen", true, "read", "{}").unwrap();
++		assert_eq!(store.server_unread("a", &folder).unwrap(), 2);
++		store.store_summary_page("a", &[message("new", inbox, 2)], retry.counts_for(inbox)).unwrap();
++		assert_eq!(store.server_unread("a", &folder).unwrap(), 3);
++		assert_eq!(store.messages("a", &folder, 0, 1).unwrap()[0].id, "new");
++	}
++
 +	#[test]
 +	fn registering_replacement_device_key_and_revoking_the_old_one_is_atomic() {
 +		let (_dir, store) = store();
@@ -6451,10 +7601,26 @@ index 632cb8c..88c4567 100644
  	fn pages_newest_first_and_prunes_window() {
  		let (_dir, store) = store();
 diff --git a/src/sync.rs b/src/sync.rs
-index fe155d8..9f648fa 100644
+index fe155d8..2cb38fb 100644
 --- a/src/sync.rs
 +++ b/src/sync.rs
-@@ -18,6 +18,8 @@ use crate::types::{Attachment, EmailAddress, Folder, Identity, Mailbox, MessageD
+@@ -4,12 +4,14 @@
+ //! progress after each request, so the list fills in before the rest has
+ //! arrived. Older mail is paged in on demand with `fetch_older`.
+ 
++use std::collections::HashMap;
++
+ use serde_json::{json, Value};
+ 
+ use crate::error::{CoreError, Result};
+ use crate::jmap::{self, Credentials};
+ use crate::sanitize;
+-use crate::store::{AccountEndpoint, StoredBody, StoredMessage, Store};
++use crate::store::{AccountEndpoint, MailboxSnapshot, StoredBody, StoredMessage, Store};
+ use crate::types::{Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
+ 
+ /// Newest messages kept in sync per mailbox. Small on purpose: the first sync
+@@ -18,11 +20,13 @@ use crate::types::{Attachment, EmailAddress, Folder, Identity, Mailbox, MessageD
  pub const WINDOW: u32 = 50;
  /// Messages per `fetch_older` page.
  pub const PAGE: u32 = 100;
@@ -6463,18 +7629,73 @@ index fe155d8..9f648fa 100644
  /// Two calls per mailbox; Mailflare allows 32 calls per request.
  const MAILBOXES_PER_REQUEST: usize = 15;
  
-@@ -115,6 +117,7 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
+-const SUMMARY_PROPERTIES: [&str; 11] =
+-	["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "preview", "receivedAt", "hasAttachment", "size"];
++const SUMMARY_PROPERTIES: [&str; 12] =
++	["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "preview", "receivedAt", "hasAttachment", "size", "attachments"];
+ 
+ pub struct Context<'a> {
+ 	pub account_id: String,
+@@ -92,6 +96,28 @@ fn keyword(email: &Value, name: &str) -> bool {
+ 	email["keywords"][name].as_bool().unwrap_or(false)
+ }
+ 
++fn attachment_name(email: &Value) -> Option<String> {
++	let parts = email["attachments"].as_array()?;
++	let name = parts.iter().filter(|part| !part["disposition"].as_str().is_some_and(|value| value.eq_ignore_ascii_case("inline")))
++		.filter_map(|part| part["name"].as_str()).map(str::trim).find(|name| !name.is_empty());
++	Some(name.unwrap_or_default().to_string())
++}
++
++pub async fn attachment_names(ctx: &Context<'_>, ids: &[String]) -> Result<HashMap<String, String>> {
++	let responses = ctx.call(vec![("Email/get".into(), json!({
++		"accountId": ctx.account(), "ids": ids, "properties": ["id", "attachments"], "bodyProperties": ["name", "disposition"],
++	}), "names".into())]).await?;
++	let data = jmap::response(&responses, "names", "Email/get")?;
++	let mut names = HashMap::new();
++	for email in data["list"].as_array().into_iter().flatten() {
++		let id = email["id"].as_str().filter(|id| ids.iter().any(|requested| requested == id));
++		if let (Some(id), Some(name)) = (id, attachment_name(email)) {
++			names.insert(id.to_string(), name);
++		}
++	}
++	Ok(names)
++}
++
+ /// A summary row from an Email object. `preferred_mailbox` wins when the
+ /// message is in it; otherwise the first of its `mailboxIds`.
+ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<StoredMessage> {
+@@ -115,6 +141,9 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
  		to_display.push_str(&format!(" +{}", to.len() - 3));
  	}
  	Some(StoredMessage {
++		gmail_message_id: None,
++		rfc_message_id: None,
 +		bimi_selector: None,
  		to_display,
  		thread_id: email["threadId"].as_str().unwrap_or(&id).to_string(),
  		mailbox_id,
-@@ -185,6 +188,21 @@ fn read_page(responses: &[jmap::Invocation], tag: &str, mailbox: Option<&str>) -
+@@ -126,6 +155,7 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
+ 		seen: keyword(email, "$seen"),
+ 		flagged: keyword(email, "$flagged"),
+ 		has_attachment: email["hasAttachment"].as_bool().unwrap_or(false),
++		attachment_name: attachment_name(email),
+ 		size: email["size"].as_i64().unwrap_or(0),
+ 		id,
+ 	})
+@@ -165,6 +195,7 @@ fn query_and_get(ctx: &Context<'_>, tag: &str, filter: Value, position: u32, lim
+ 				"accountId": ctx.account(),
+ 				"#ids": { "resultOf": query_id, "name": "Email/query", "path": "/ids" },
+ 				"properties": SUMMARY_PROPERTIES,
++				"bodyProperties": ["name", "disposition"],
+ 			}),
+ 			format!("g{tag}"),
+ 		),
+@@ -185,7 +216,22 @@ fn read_page(responses: &[jmap::Invocation], tag: &str, mailbox: Option<&str>) -
  	Ok(Page { ids, total: query["total"].as_u64(), rows })
  }
  
+-pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<Mailbox>> {
 +/// Query both states in a single request. Other JMAP servers may track mail and folders separately.
 +pub async fn unchanged(ctx: &Context<'_>, account_id: &str) -> Result<bool> {
 +	let (Some(email), Some(mailbox)) = (ctx.store.email_state(account_id)?, ctx.store.mailbox_state(account_id)?) else {
@@ -6490,32 +7711,48 @@ index fe155d8..9f648fa 100644
 +	}))
 +}
 +
- pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<Mailbox>> {
++pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<(MailboxSnapshot, Option<String>)> {
  	let responses = ctx
  		.call(vec![
-@@ -215,6 +233,7 @@ pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<M
+ 			("Mailbox/get".into(), json!({ "accountId": ctx.account(), "ids": null }), "m".into()),
+@@ -214,8 +260,8 @@ pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<M
+ 	}
  	let mailboxes: Vec<Mailbox> =
  		list["list"].as_array().map(|items| items.iter().filter_map(|item| parse_mailbox(account_id, item)).collect()).unwrap_or_default();
- 	ctx.store.replace_mailboxes(account_id, &mailboxes)?;
-+	ctx.store.set_mailbox_state(account_id, list["state"].as_str())?;
- 	Ok(mailboxes)
+-	ctx.store.replace_mailboxes(account_id, &mailboxes)?;
+-	Ok(mailboxes)
++	let snapshot = ctx.store.stage_mailboxes(account_id, mailboxes)?;
++	Ok((snapshot, list["state"].as_str().map(str::to_owned)))
  }
  
-@@ -299,26 +318,51 @@ fn body_html(email: &Value, parts_key: &str) -> Option<String> {
+ /// Mailboxes that hold messages directly. Mailflare's top-level mailbox per
+@@ -226,9 +272,9 @@ pub fn leaf_mailboxes(mailboxes: &[Mailbox]) -> Vec<&Mailbox> {
+ 
+ /// Re-queries the newest `WINDOW` messages of every mailbox, inboxes first.
+ /// `on_progress` runs after each request has been stored.
+-pub async fn sync_messages(ctx: &Context<'_>, account_id: &str, mailboxes: &[Mailbox], on_progress: &(dyn Fn() + Sync)) -> Result<()> {
++pub async fn sync_messages(ctx: &Context<'_>, account_id: &str, snapshot: &MailboxSnapshot, on_progress: &(dyn Fn() + Sync)) -> Result<()> {
+ 	let (inboxes, others): (Vec<&Mailbox>, Vec<&Mailbox>) =
+-		leaf_mailboxes(mailboxes).into_iter().partition(|m| m.role.as_deref() == Some("inbox"));
++		leaf_mailboxes(&snapshot.folders).into_iter().partition(|m| m.role.as_deref() == Some("inbox"));
+ 	let mut batches: Vec<Vec<&Mailbox>> = Vec::new();
+ 	for group in [inboxes, others] {
+ 		batches.extend(group.chunks(MAILBOXES_PER_REQUEST).map(<[&Mailbox]>::to_vec));
+@@ -241,7 +287,7 @@ pub async fn sync_messages(ctx: &Context<'_>, account_id: &str, mailboxes: &[Mai
+ 		let responses = ctx.call(calls).await?;
+ 		for (index, mailbox) in chunk.iter().enumerate() {
+ 			let page = read_page(&responses, &index.to_string(), Some(&mailbox.id))?;
+-			ctx.store.upsert_messages(account_id, &page.rows)?;
++			ctx.store.store_summary_page(account_id, &page.rows, snapshot.counts_for(&mailbox.id))?;
+ 			let complete = (page.ids.len() as u32) < WINDOW || page.total.is_some_and(|t| t as usize <= page.ids.len());
+ 			let since = if complete { None } else { page.rows.iter().map(|r| r.received_at).min() };
+ 			ctx.store.prune_mailbox(account_id, &mailbox.id, &page.ids, since)?;
+@@ -299,26 +345,51 @@ fn body_html(email: &Value, parts_key: &str) -> Option<String> {
  }
  
  pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<MessageDetail> {
 -	let mut properties: Vec<&str> = SUMMARY_PROPERTIES.to_vec();
-+	load_body(ctx, account_id, message_id, false).await?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
-+}
-+
-+pub async fn prefetch_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<Option<MessageDetail>> {
-+	load_body(ctx, account_id, message_id, true).await
-+}
-+
-+async fn load_body(ctx: &Context<'_>, account_id: &str, message_id: &str, prefetch: bool) -> Result<Option<MessageDetail>> {
-+	let mut properties = if prefetch { vec!["id"] } else { SUMMARY_PROPERTIES.to_vec() };
- 	properties.extend(["to", "cc", "replyTo", "htmlBody", "textBody", "attachments", "bodyValues", "messageId", "references"]);
+-	properties.extend(["to", "cc", "replyTo", "htmlBody", "textBody", "attachments", "bodyValues", "messageId", "references"]);
 -	let responses = ctx
 -		.call(vec![(
 -			"Email/get".into(),
@@ -6529,6 +7766,16 @@ index fe155d8..9f648fa 100644
 -			"b".into(),
 -		)])
 -		.await?;
++	load_body(ctx, account_id, message_id, false).await?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++}
++
++pub async fn prefetch_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<Option<MessageDetail>> {
++	load_body(ctx, account_id, message_id, true).await
++}
++
++async fn load_body(ctx: &Context<'_>, account_id: &str, message_id: &str, prefetch: bool) -> Result<Option<MessageDetail>> {
++	let mut properties = if prefetch { vec!["id", "to", "attachments"] } else { SUMMARY_PROPERTIES.to_vec() };
++	properties.extend(["cc", "replyTo", "htmlBody", "textBody", "bodyValues", "messageId", "references"]);
 +	let mut args = json!({
 +		"accountId": ctx.account(),
 +		"ids": [message_id],
@@ -6571,20 +7818,177 @@ index fe155d8..9f648fa 100644
  
  	let raw = body_html(email, "htmlBody").or_else(|| body_html(email, "textBody")).unwrap_or_default();
  	let html = sanitize::sanitize_html(&raw);
-@@ -352,7 +396,7 @@ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str)
+@@ -351,8 +422,8 @@ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str)
+ 			.map(|ids| ids.iter().filter_map(Value::as_str).map(|id| id.trim_matches(['<', '>']).to_string()).collect())
  			.unwrap_or_default(),
  	};
- 	ctx.store.save_body(account_id, message_id, &body)?;
+-	ctx.store.save_body(account_id, message_id, &body)?;
 -	ctx.store.detail(account_id, message_id)?.ok_or_else(|| CoreError::not_found("This message no longer exists"))
++	ctx.store.save_body(account_id, message_id, &body, attachment_name(email).as_deref())?;
 +	ctx.store.detail(account_id, message_id)
  }
  
  /// The account's current Email state (an `Email/get` for no ids).
+@@ -368,7 +439,7 @@ const CHANGES_PAGE: u32 = 200;
+ /// Applies `Email/changes` since `since` until the server has no more.
+ /// Returns the new state, or `None` when the server cannot continue from
+ /// `since` (unknown or expired state, or a server without a change log).
+-pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Result<Option<String>> {
++pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str, snapshot: &MailboxSnapshot) -> Result<Option<String>> {
+ 	let mut state = since.to_string();
+ 	for _ in 0..50 {
+ 		let get = |path: &str, call: &str| {
+@@ -378,6 +449,7 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
+ 					"accountId": ctx.account(),
+ 					"#ids": { "resultOf": "c", "name": "Email/changes", "path": path },
+ 					"properties": SUMMARY_PROPERTIES,
++					"bodyProperties": ["name", "disposition"],
+ 				}),
+ 				call.to_string(),
+ 			)
+@@ -401,12 +473,14 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
+ 			let list = jmap::response(&responses, call, "Email/get")?;
+ 			rows.extend(list["list"].as_array().into_iter().flatten().filter_map(|email| parse_summary(email, None)));
+ 		}
+-		ctx.store.upsert_messages(account_id, &rows)?;
++		let more = changes["hasMoreChanges"].as_bool().unwrap_or(false);
++		let counts = if more { &[][..] } else { &snapshot.inbox_counts };
++		ctx.store.store_summary_page(account_id, &rows, counts)?;
+ 		let destroyed: Vec<String> =
+ 			changes["destroyed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+ 		ctx.store.remove_messages(account_id, &destroyed)?;
+ 		state = changes["newState"].as_str().ok_or_else(|| CoreError::server("Email/changes has no newState"))?.to_string();
+-		if !changes["hasMoreChanges"].as_bool().unwrap_or(false) {
++		if !more {
+ 			return Ok(Some(state));
+ 		}
+ 	}
+@@ -414,16 +488,72 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
+ 	Ok(Some(state))
+ }
+ 
++fn search_filter(text: &str, mailbox_ids: Option<&[String]>, workspace: bool) -> Value {
++	let Some(ids) = mailbox_ids else { return json!({ "text": text }) };
++	// Workspace address roots match all descendants. Other JMAP mailbox IDs are opaque.
++	let folders: Vec<_> = ids.iter().filter(|id| {
++		!workspace || !id.split_once('~').is_some_and(|(root, _)| ids.iter().any(|item| item == root))
++	}).collect();
++	if let [id] = folders.as_slice() { return json!({ "text": text, "inMailbox": id }); }
++	let terms: Vec<_> = folders.into_iter().map(|id| json!({ "inMailbox": id })).collect();
++	json!({ "operator": "AND", "conditions": [
++		{ "text": text }, { "operator": "OR", "conditions": terms }
++	] })
++}
++
+ /// Full-text search on the server (`text` filter), for mail outside the
+ /// synced windows. Results are cached like any other rows.
+-pub async fn search_server(ctx: &Context<'_>, account_id: &str, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+-	let responses = ctx.call(query_and_get(ctx, "x", json!({ "text": query }), 0, limit.min(WINDOW))).await?;
+-	let page = read_page(&responses, "x", None)?;
+-	ctx.store.upsert_messages(account_id, &page.rows)?;
+-	let mut results = Vec::with_capacity(page.ids.len());
+-	for id in &page.ids {
+-		if let Some(summary) = ctx.store.summary(account_id, id)? {
+-			results.push(summary);
++pub async fn search_server(ctx: &Context<'_>, account_id: &str, query: &str, mailbox_ids: Option<&[String]>, limit: u32) -> Result<Vec<MessageSummary>> {
++	let workspace = mailbox_ids.is_some() && url::Url::parse(&ctx.endpoint.api_url).ok()
++		.is_some_and(|url| url.host_str() == Some("workspace.sentlu.com"));
++	let filter = search_filter(query, mailbox_ids, workspace);
++	let allowed = |id: &String| mailbox_ids.is_none_or(|scope| scope.contains(id));
++	let responses = ctx.call(query_and_get(ctx, "x", filter, 0, limit.min(WINDOW))).await?;
++	let query = jmap::response(&responses, "qx", "Email/query")?;
++	let get = jmap::response(&responses, "gx", "Email/get")?;
++	let emails = get["list"].as_array().map(Vec::as_slice).unwrap_or_default();
++	let mut special_folders = Vec::new();
++	if emails.iter().any(|e| e["mailboxIds"].as_object().is_some_and(|ids| ids.len() > 1)) {
++		for folder in ctx.store.mailboxes(account_id)? {
++			match folder.role.as_deref() {
++				Some("trash") => special_folders.push((0, folder.id)),
++				Some("junk") => special_folders.push((1, folder.id)),
++				_ => {}
++			}
++		}
++		special_folders.sort();
++	}
++	let mut rows = Vec::with_capacity(emails.len());
++	let mut placements = HashMap::new();
++	for email in emails {
++		let Some(mut row) = parse_summary(email, None) else { continue };
++		if let Some(ids) = email["mailboxIds"].as_object().filter(|ids| ids.len() > 1) {
++			let special = special_folders.iter().map(|(_, id)| id).find(|id| ids.contains_key(id.as_str()) && allowed(id));
++			// A global query must not evict a message from its existing, still-valid mailbox.
++			if let Some(stored) = ctx.store.summary(account_id, &row.id)?.filter(|m| ids.contains_key(&m.mailbox_id)) {
++				row.mailbox_id = stored.mailbox_id;
++			} else if let Some(id) = special {
++				row.mailbox_id.clone_from(id);
++			}
++			let matched = special.or_else(|| {
++				if allowed(&row.mailbox_id) { None } else { ids.keys().find(|id| allowed(id)) }
++			});
++			if let Some(id) = matched.filter(|id| **id != row.mailbox_id) {
++				placements.insert(row.id.clone(), (row.mailbox_id.clone(), id.clone()));
++			}
++		}
++		rows.push(row);
++	}
++	ctx.store.upsert_messages(account_id, &rows)?;
++	let mut results = Vec::with_capacity(rows.len());
++	for id in query["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
++		if let Some(mut summary) = ctx.store.summary(account_id, id)? {
++			if let Some((original, folder)) = placements.get(id) {
++				if &summary.mailbox_id == original && !ctx.store.has_pending_move(account_id, id)? {
++					summary.mailbox_id.clone_from(folder);
++				}
++			}
++			if allowed(&summary.mailbox_id) { results.push(summary); }
+ 		}
+ 	}
+ 	Ok(results)
+@@ -433,6 +563,29 @@ pub async fn search_server(ctx: &Context<'_>, account_id: &str, query: &str, lim
+ mod tests {
+ 	use super::*;
+ 
++	#[test]
++	fn mailbox_filters_keep_sibling_addresses_out_of_the_query() {
++		let address = vec!["address-A".into(), "address-A~inbox".into(), "address-A~trash".into()];
++		assert_eq!(search_filter("invoice", Some(&address), true), json!({"text":"invoice","inMailbox":"address-A"}));
++		let others = vec!["root".into(),"root~child".into()];
++		assert_eq!(search_filter("invoice", Some(&others), false), json!({"operator":"AND","conditions":[
++			{"text":"invoice"},{"operator":"OR","conditions":[{"inMailbox":"root"},{"inMailbox":"root~child"}]}
++		]}));
++		assert_eq!(search_filter("invoice", None, false), json!({"text":"invoice"}));
++	}
++
++	#[test]
++	fn attachment_name_ignores_inline_attachments() {
++		let email = json!({"attachments": [
++			{"name": "logo.png", "disposition": "inline"},
++			{"name": " ", "disposition": "attachment"},
++			{"name": "Report.pdf", "disposition": "attachment"}
++		]});
++		assert_eq!(attachment_name(&email).as_deref(), Some("Report.pdf"));
++		assert_eq!(attachment_name(&json!({"attachments": [{"name": "logo.png", "disposition": "inline"}]})).as_deref(), Some(""));
++		assert_eq!(attachment_name(&json!({})), None);
++	}
++
+ 	#[test]
+ 	fn summary_prefers_queried_mailbox() {
+ 		let email = json!({
 diff --git a/src/types.rs b/src/types.rs
-index 396dcf4..f07cb85 100644
+index 396dcf4..0b859b9 100644
 --- a/src/types.rs
 +++ b/src/types.rs
-@@ -81,11 +81,13 @@ pub struct MessageDetail {
+@@ -47,6 +47,9 @@ pub struct MessageSummary {
+ 	pub seen: bool,
+ 	pub flagged: bool,
+ 	pub has_attachment: bool,
++	/// First named attachment. Empty if checked without a name, None if unknown.
++	#[uniffi(default = None)]
++	pub attachment_name: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]
+@@ -81,11 +84,13 @@ pub struct MessageDetail {
  
  #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
  pub enum CoreEvent {
@@ -6595,19 +7999,7 @@ index 396dcf4..f07cb85 100644
 -	MessageSent { account_id: String, subject: String },
 +	MessageSent { account_id: String, client_id: String, subject: String },
  	MessagesChanged { account_id: String },
-+	GmailInboxArrivals { account_id: String, message_ids: Vec<String> },
++	ImapInboxArrivals { account_id: String, message_ids: Vec<String> },
  	/// A message arrived since the last sync (IMAP accounts, which have no
  	/// server push): the app shows a local notification.
  	NewMail { account_id: String, message_id: String, from: String, subject: String },
-diff --git a/src/error.rs b/src/error.rs
-index 1be7a99..c47c86d 100644
---- a/src/error.rs
-+++ b/src/error.rs
-@@ -1,6 +1,6 @@
- /// Errors crossing the FFI boundary. Each variant carries a message the UI can
- /// show; the variant tells the UI how to react (re-auth, retry, give up).
--#[derive(Debug, thiserror::Error, uniffi::Error)]
-+#[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
- pub enum CoreError {
- 	/// The server rejected the credentials.
- 	#[error("{message}")]

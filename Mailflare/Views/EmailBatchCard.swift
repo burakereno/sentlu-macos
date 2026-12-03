@@ -51,7 +51,11 @@ struct EmailBatchCard: View {
 					Button {
 						chat.updateBatch(runID) { $0.accountID = option.accountID; $0.identityID = option.identity.id; $0.from = option.identity.email }
 					} label: {
-						if option.identity.id == batch.identityID { Label(label(option.identity), systemImage: "checkmark") } else { Text(label(option.identity)) }
+						if option.identity.id == batch.identityID {
+							Label(label(option.identity), image: AppIcon.check.assetName)
+						} else {
+							Text(label(option.identity))
+						}
 					}
 				}
 			} label: {

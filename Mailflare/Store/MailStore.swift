@@ -44,6 +44,10 @@ final class MailStore {
 	private var accountDisplayOrder = UserDefaults.standard.stringArray(forKey: MailStore.accountOrderKey) ?? [] {
 		didSet { UserDefaults.standard.set(accountDisplayOrder, forKey: Self.accountOrderKey) }
 	}
+	private static let sidebarOrderKey = "sidebarMailboxOrder"
+	private var sidebarDisplayOrder = UserDefaults.standard.stringArray(forKey: MailStore.sidebarOrderKey) ?? [] {
+		didSet { UserDefaults.standard.set(sidebarDisplayOrder, forKey: Self.sidebarOrderKey) }
+	}
 	var displayedAccounts: [Account] { inAccountDisplayOrder(accountList, by: \.id) }
 
 	/// Keep the order used for sending and account restoration independent of the lists on screen.
@@ -73,7 +77,7 @@ final class MailStore {
 	@ObservationIgnored weak var mailUndoManager: UndoManager?
 	@ObservationIgnored private var selectionRecovery: (anchor: String, candidates: [String])?
 	@ObservationIgnored private var markReadTask: Task<Void, Never>?
-	let notifier = MailNotifier()
+	let notifier: MailNotifier
 	@ObservationIgnored var presentMailWindow: () -> Void = {}
 	var backgroundNotificationLaunch = false
 	@ObservationIgnored private var restoreTask: Task<Void, Never>?
@@ -97,7 +101,6 @@ final class MailStore {
 	var mailboxes: [Mailbox] = []
 	var identities: [Identity] = []
 	var flaggedCount = 0
-	var inboxUnread = 0
 	/// The address mailbox the sidebar is scoped to; nil means all inboxes.
 	var scopeID: String? = UserDefaults.standard.string(forKey: "scopeInbox")
 	var brandName = "Sentlu"
@@ -134,8 +137,8 @@ final class MailStore {
 	/// The rewrite prompts offered in the reply box: built in, and the user's own.
 	let aiPrompts = AIPromptLibrary()
 	@ObservationIgnored private let messageBrands = MessageBrandCache()
-	@ObservationIgnored private lazy var gmailSenderBrands = GmailSenderBrands { [weak self] key in
-		await self?.loadGmailBrand(key)
+	@ObservationIgnored private(set) lazy var imapSenderBrands = IMAPSenderBrands { [weak self] key in
+		await self?.loadIMAPBrand(key)
 	}
 	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-avatars", isDirectory: true))
 
@@ -146,6 +149,7 @@ final class MailStore {
 	/// Several messages picked at once with Shift or Command; empty when one message (or none) is.
 	/// `selectedID` stays the anchor a Shift click extends from.
 	var multiSelection: Set<String> = []
+	let readerPalette = MessagePalette()
 	var detail: MessageDetail?
 	var searchText = ""
 	/// Whether the open message's colors are re-made for the dark window (see `MessageAppearance`);
@@ -224,27 +228,110 @@ final class MailStore {
 		var focus: SidebarFocus { SidebarFocus(accountID: account.id, inboxID: inbox?.id) }
 	}
 
-	/// The groups of the inboxes in view, one level deep: "Account" or "Account / Inbox".
+	// A literal colon separates the account from the opaque mailbox ID in the saved sidebar order.
+	private static func sidebarAccountKey(_ id: String) -> String {
+		id.replacingOccurrences(of: "%", with: "%25").replacingOccurrences(of: ":", with: "%3A")
+	}
+
+	private static func sidebarOwner(of key: String) -> String {
+		String(key.prefix { $0 != ":" })
+	}
+
+	private func defaultSidebarGroups() -> [SidebarGroup] {
+		_ = mailRevision
+		let accounts = sidebarDisplayOrder.isEmpty ? displayedAccounts : accountList
+		return accounts.flatMap { owner -> [SidebarGroup] in
+			let ownerKey = Self.sidebarAccountKey(owner.id)
+			let addresses = lockedAccounts.contains(owner.id) ? [] : inboxAddresses(of: owner.id)
+			guard !addresses.isEmpty else {
+				return [SidebarGroup(id: ownerKey, title: accountName(owner), help: owner.email,
+									 avatarKey: AvatarCache.key(account: owner.id), account: owner, inbox: nil)]
+			}
+			let names = addresses.map(ownLabel)
+			let counts = names.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+			return zip(addresses, names).map { inbox, name in
+				let leaf = addresses.count > 1 ? inbox : nil
+				return SidebarGroup(id: ownerKey + ":" + inbox.id, title: counts[name] == 1 ? name : inbox.inboxEmail,
+									help: inbox.inboxEmail, avatarKey: AvatarCache.key(account: owner.id, mailbox: leaf?.id),
+									account: owner, inbox: leaf)
+			}
+		}
+	}
+
+	/// Keep unavailable rows in the saved order. A locked account stands in for its first ranked
+	/// mailbox, and mailboxes first loaded after unlock can inherit a saved account placeholder.
+	private func sidebarOrder(including current: [String]) -> [String] {
+		guard !sidebarDisplayOrder.isEmpty else { return current }
+		var ranks: [String: Int] = [:], firstOwnerRank: [String: Int] = [:]
+		var keys: [String] = []
+		for id in sidebarDisplayOrder where ranks[id] == nil {
+			let owner = Self.sidebarOwner(of: id)
+			if firstOwnerRank[owner] == nil { firstOwnerRank[owner] = keys.count }
+			ranks[id] = keys.count
+			keys.append(id)
+		}
+		let storedCount = keys.count
+		for id in current where ranks[id] == nil {
+			let owner = Self.sidebarOwner(of: id)
+			ranks[id] = (id == owner ? firstOwnerRank[owner] : ranks[owner]) ?? Int.max
+			keys.append(id)
+		}
+		guard keys.count != storedCount else { return keys }
+		// Newly discovered mailboxes follow the sidebar order of their accounts. For entirely new
+		// accounts the stable sort retains the local account list's insertion order.
+		func rank(_ id: String) -> (Int, Int) {
+			(ranks[id, default: .max], firstOwnerRank[Self.sidebarOwner(of: id), default: .max])
+		}
+		return keys.sorted { rank($0) < rank($1) }
+	}
+
+	var allSidebarGroups: [SidebarGroup] {
+		let rows = defaultSidebarGroups()
+		guard !sidebarDisplayOrder.isEmpty else { return rows }
+		let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+		return sidebarOrder(including: rows.map(\.id)).compactMap { byID[$0] }
+	}
+
 	var sidebarGroups: [SidebarGroup] {
-		func groups(of account: Account, wanted: Set<String>?) -> [SidebarGroup] {
-			let addresses = inboxAddresses(of: account.id)
-			guard addresses.count > 1 else {
-				return [SidebarGroup(id: account.id, title: accountName(account), help: account.email,
-									 avatarKey: AvatarCache.key(account: account.id), account: account, inbox: nil)]
-			}
-			return addresses.filter { wanted?.contains($0.id) ?? true }.map { inbox in
-				SidebarGroup(id: account.id + ":" + inbox.id, title: activeView == nil ? label(inbox) : "\(switcherName(account)) / \(label(inbox))", help: inbox.inboxEmail,
-							 avatarKey: AvatarCache.key(account: account.id, mailbox: inbox.id), account: account, inbox: inbox)
+		guard let view = activeView else {
+			return allSidebarGroups.filter { $0.account.id == account?.id && !lockedAccounts.contains($0.account.id) }
+		}
+		var accounts = Set<String>(), mailboxKeys = Set<String>()
+		for member in view.members {
+			if let id = member.inboxID {
+				mailboxKeys.insert(Self.sidebarAccountKey(member.accountID) + ":" + id)
+			} else {
+				accounts.insert(member.accountID)
 			}
 		}
-		if let view = activeView {
-			let accounts = inAccountDisplayOrder(view.accountIDs, by: \.self)
-			return accounts.compactMap { id in accountList.first { $0.id == id } }.flatMap { account -> [SidebarGroup] in
-				let members = view.members.filter { $0.accountID == account.id }
-				return groups(of: account, wanted: members.contains { $0.inboxID == nil } ? nil : Set(members.compactMap(\.inboxID)))
-			}
+		return allSidebarGroups.filter { accounts.contains($0.account.id) || mailboxKeys.contains($0.id) }
+	}
+
+	@discardableResult
+	func moveSidebarGroup(_ id: String, relativeTo target: String, before: Bool) -> Bool {
+		guard id != target else { return false }
+		let current = defaultSidebarGroups().map(\.id)
+		let live = Set(current)
+		guard live.contains(id), live.contains(target) else { return false }
+		let rows = sidebarOrder(including: current)
+		func represented(_ key: String, by row: String) -> Bool {
+			key == row || Self.sidebarOwner(of: key) == row
 		}
-		return account.map { groups(of: $0, wanted: nil) } ?? []
+		let moving = rows.filter { represented($0, by: id) }
+		var order = rows.filter { !represented($0, by: id) }
+		guard let at = order.firstIndex(of: target) else { return false }
+		if target == Self.sidebarOwner(of: target) {
+			// A drop against a locked account refers to all the mailboxes it will reveal on unlock.
+			let insertAt = order[..<at].filter { !represented($0, by: target) }.count
+			let targetRows = order.filter { represented($0, by: target) }
+			order.removeAll { represented($0, by: target) }
+			order.insert(contentsOf: before ? moving + targetRows : targetRows + moving, at: insertAt)
+		} else {
+			order.insert(contentsOf: moving, at: before ? at : at + 1)
+		}
+		guard order.filter(live.contains) != rows.filter(live.contains) else { return false }
+		sidebarDisplayOrder = order
+		return true
 	}
 
 	/// The inbox a sidebar group narrows to inside the current account (no view in play).
@@ -258,7 +345,13 @@ final class MailStore {
 	/// The view as it is loaded: narrowed to the focused group when there is one.
 	var loadView: InboxView? {
 		guard var view = activeView else { return nil }
-		if let focus { view.members = [.init(accountID: focus.accountID, inboxID: focus.inboxID)] }
+		if let focus {
+			view.members.removeAll { $0.accountID != focus.accountID }
+			if let inbox = focus.inboxID {
+				let includesInbox = view.members.contains { $0.inboxID == nil || $0.inboxID == inbox }
+				view.members = includesInbox ? [.init(accountID: focus.accountID, inboxID: inbox)] : []
+			}
+		}
 		return view
 	}
 
@@ -279,7 +372,7 @@ final class MailStore {
 	private func go(to item: SidebarItem) {
 		sidebar = item
 		searchText = ""
-		selectedID = nil; detail = nil
+		select(nil)
 		pageLimit = pageSize
 		// At once, so the old list never shows under the new title; `sidebarChanged` then reads the cache.
 		reload()
@@ -341,7 +434,10 @@ final class MailStore {
 	func setUnified(_ accountID: String, included: Bool) {
 		if included { unifiedExcluded.remove(accountID) } else { unifiedExcluded.insert(accountID) }
 		UserDefaults.standard.set(Array(unifiedExcluded), forKey: "unifiedExcludedAccounts")
-		if isAllAccounts { pageLimit = pageSize; reload() }
+		if isAllAccounts {
+			if !included, focus?.accountID == accountID { focus = nil; select(nil) }
+			pageLimit = pageSize; reload()
+		}
 	}
 	var isAllAccounts: Bool { activeViewID == Self.allAccountsID }
 
@@ -371,6 +467,9 @@ final class MailStore {
 	@ObservationIgnored private var bodyPrefetch: (key: String, task: Task<MessageDetail?, Never>)?
 	@ObservationIgnored private var bodyLoads: [String: Task<MessageDetail, Error>] = [:]
 	@ObservationIgnored private var recentBodyPrefetches: [String: ContinuousClock.Instant] = [:]
+	@ObservationIgnored private var attachmentNameLookup: Task<Bool, Never>?
+	@ObservationIgnored private var attachmentLookupCooldowns: [String: (attempt: ContinuousClock.Instant, retry: ContinuousClock.Instant)] = [:]
+	@ObservationIgnored private var attachmentLookupBackoffs: [String: ContinuousClock.Instant] = [:]
 	@ObservationIgnored private var pollTask: Task<Void, Never>?
 	@ObservationIgnored private lazy var realtime = MailRealtime(
 		secret: { [weak self] in self?.credentials.load(accountId: $0) },
@@ -378,7 +477,7 @@ final class MailStore {
 			guard let core = self?.core else { return 300 }
 			return try await GmailInboxListener.listen(core, accountID: id, event: event)
 		},
-		availabilityChanged: { [weak self] in self?.gmailSenderBrands.setOnline($0) },
+		availabilityChanged: { [weak self] in self?.imapSenderBrands.setOnline($0) },
 		eventReceived: { [weak self] id, event in
 			guard let self else { return }
 			switch event {
@@ -401,11 +500,19 @@ final class MailStore {
 	@ObservationIgnored private var pageLimit = 50
 	private let pageSize = 50
 
-	init(credentials: any CredentialStore = KeychainCredentialStore()) {
+	init(credentials: any CredentialStore = KeychainCredentialStore(), notifier: MailNotifier? = nil,
+		 fetchServerSearch: @escaping @MainActor (MailCore, String, String, [String]?, UInt32) async throws -> [MessageSummary] = { core, account, query, mailboxIDs, limit in
+			 if let mailboxIDs {
+				 return try await core.searchServerInMailboxes(accountId: account, query: query, mailboxIds: mailboxIDs, limit: limit)
+			 }
+			 return try await core.searchServer(accountId: account, query: query, limit: limit)
+		 }) {
+		self.notifier = notifier ?? MailNotifier()
 		self.profiles = AccountProfiles(credentials: credentials)
 		self.credentials = credentials
+		self.fetchServerSearch = fetchServerSearch
 		events.store = self
-		notifier.handle = { [weak self] action in await self?.handleNotification(action) }
+		self.notifier.handle = { [weak self] action in await self?.handleNotification(action) }
 		do {
 			let base = LocalProfile.directory
 			draftShelf = DraftShelf(directory: base.appendingPathComponent("minimized-drafts", isDirectory: true))
@@ -490,7 +597,7 @@ final class MailStore {
 			restoreAvailableAccount()
 		} else if phase == .ready, !recovered.isEmpty {
 			for id in recovered {
-				checkNewMail(accountID: id)
+				seedNotificationInbox(id)
 				refreshOutbox(account: id)
 				requestLiveSync(id)
 			}
@@ -567,7 +674,7 @@ final class MailStore {
 
 	private func finishSignIn(_ signedIn: Account) {
 		messageBrands.forget(account: signedIn.id)
-		gmailSenderBrands.forget(account: signedIn.id)
+		imapSenderBrands.forget(account: signedIn.id)
 		unavailableKeychains.remove(signedIn.id)
 		let wasLocked = lockedAccounts.remove(signedIn.id) != nil
 		pollBackoff.removeValue(forKey: signedIn.id)
@@ -579,7 +686,7 @@ final class MailStore {
 			showAddAccount = false
 			mailboxCache.removeValue(forKey: signedIn.id)
 			identityCache.removeValue(forKey: signedIn.id)
-			checkNewMail(accountID: signedIn.id)
+			seedNotificationInbox(signedIn.id)
 			refreshOutbox(account: signedIn.id)
 			if signedIn.serverUrl.hasPrefix("imap://"), (try? core.hasReplayableActions(accountId: signedIn.id)) == true {
 				core.flushActions(accountId: signedIn.id)
@@ -757,7 +864,7 @@ final class MailStore {
 		refreshMailboxes()
 		reload()
 		// Record what each inbox holds now, so only mail arriving after this is announced.
-		for a in availableAccounts { checkNewMail(accountID: a.id); refreshOutbox(account: a.id) }
+		for a in availableAccounts { seedNotificationInbox(a.id); refreshOutbox(account: a.id) }
 		sync()
 		startPolling()
 		// Nothing below is needed to show the inbox, so it waits for the first frame.
@@ -812,8 +919,15 @@ final class MailStore {
 		searchTask?.cancel(); serverSearchTask?.cancel(); olderTask?.cancel()
 		selectionRecovery = nil
 		opened.removeAll(); multiSelection.removeAll(); summaries.removeAll()
-		summaryError = nil; summarizingID = nil; original = nil; serverHits = nil
-		pendingRefresh = nil; isSearchingServer = false
+		summaryError = nil; summarizingID = nil; original = nil
+		runningSearch = nil; serverSearchHits.removeAll(); searchSelectionToCheck = nil
+		if availableAccounts.isEmpty {
+			pendingRefresh = nil
+			heldBadges = nil
+			notificationInboxes.removeAll()
+			arrivalNotices.removeAll()
+		}
+		isSearchingServer = false
 		dropCaches()
 		messages = []; mailboxes = []; identities = []; detail = nil; selectedID = nil
 		if !keepComposer { compose = nil }
@@ -844,12 +958,15 @@ final class MailStore {
 		catch { cleanupNotice = "Mail account removed. Could not remove all saved assistant files: \(error.localizedDescription)" }
 		pollBackoff.removeValue(forKey: target.id)
 		retryDate.removeValue(forKey: target.id)
+		attachmentLookupBackoffs.removeValue(forKey: target.id)
 		safetyCheck.removeValue(forKey: target.id)
 		liveTimers.removeValue(forKey: target.id)?.cancel()
 		trailingLiveSync.remove(target.id)
 		mailChanges.removeValue(forKey: target.id)
 		identityCache.removeValue(forKey: target.id)
 		folderSupportCache.removeValue(forKey: target.id)
+		notificationInboxes.removeValue(forKey: target.id)
+		arrivalNotices.removeValue(forKey: target.id)
 		notifier.forget(account: target.id)
 		if unifiedExcluded.remove(target.id) != nil { UserDefaults.standard.set(Array(unifiedExcluded), forKey: "unifiedExcludedAccounts") }
 		inboxViews = inboxViews.compactMap { original in
@@ -864,7 +981,7 @@ final class MailStore {
 		quickReplies.forget(account: target.id)
 		avatars.forget(account: target.id)
 		messageBrands.forget(account: target.id)
-		gmailSenderBrands.forget(account: target.id)
+		imapSenderBrands.forget(account: target.id)
 		do { try draftShelf?.forget(target.id) } catch { cleanupNotice = "Could not remove the saved drafts for \(target.email): \(error.localizedDescription)" }
 		outboxes[target.id] = nil
 		heldDrafts.removeAll { $0.accountID == target.id || $0.senderAccountID == target.id }
@@ -875,6 +992,10 @@ final class MailStore {
 		unavailableKeychains.remove(target.id)
 		lockedAccounts.remove(target.id)
 		if accountDisplayOrder.contains(target.id) { accountDisplayOrder.removeAll { $0 == target.id } }
+		let ownerKey = Self.sidebarAccountKey(target.id)
+		if sidebarDisplayOrder.contains(where: { Self.sidebarOwner(of: $0) == ownerKey }) {
+			sidebarDisplayOrder.removeAll { Self.sidebarOwner(of: $0) == ownerKey }
+		}
 		configureRealtime()
 		license.retain(accountIDs: accountList.map(\.id))
 		if let draft = compose, draft.accountID == target.id || composeAccount(for: draft) == target.id {
@@ -926,35 +1047,35 @@ final class MailStore {
 		}
 	}
 
-	func gmailBrandKey(for message: MessageSummary, role: String?) -> GmailSenderBrands.Key? {
+	func imapBrandKey(for message: MessageSummary, role: String?) -> IMAPSenderBrands.Key? {
 		guard !message.fromEmail.isEmpty, role != "drafts", role != "sent", role != "junk", role != "trash" else { return nil }
 		let source = owner(of: message.id)
 		guard !lockedAccounts.contains(source.account), !removingAccounts.contains(source.account),
 			  let account = accountList.first(where: { $0.id == source.account }),
-			  MailRealtime.Account(id: account.id, email: account.email, serverURL: account.serverUrl)?.transport == .gmail else { return nil }
-		return GmailSenderBrands.Key(account: account.id, message: source.message)
+			  account.serverUrl.hasPrefix("imap://") else { return nil }
+		return IMAPSenderBrands.Key(account: account.id, message: source.message)
 	}
 
-	func cachedGmailBrand(for message: MessageSummary, role: String?) -> NSImage? {
-		guard let key = gmailBrandKey(for: message, role: role) else { return nil }
-		return gmailSenderBrands.image(for: key)
+	func cachedIMAPBrand(for message: MessageSummary, role: String?) -> NSImage? {
+		guard let key = imapBrandKey(for: message, role: role) else { return nil }
+		return imapSenderBrands.image(for: key)
 	}
 
-	func verifyOpenedGmailBrand(_ key: GmailSenderBrands.Key) async {
+	func verifyOpenedIMAPBrand(_ key: IMAPSenderBrands.Key) async {
 		do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
-		guard let message = selectedMessage, gmailBrandKey(for: message, role: role(of: message)) == key else { return }
-		gmailSenderBrands.prioritizeOpened(key)
+		guard let message = selectedMessage, imapBrandKey(for: message, role: role(of: message)) == key else { return }
+		imapSenderBrands.prioritizeOpened(key)
 	}
 
-	func setVisibleGmailBrands(_ keys: [GmailSenderBrands.Key]) {
-		gmailSenderBrands.setVisible(keys)
+	func setVisibleIMAPBrands(_ keys: [IMAPSenderBrands.Key]) {
+		imapSenderBrands.setVisible(keys)
 	}
 
-	private func loadGmailBrand(_ key: GmailSenderBrands.Key) async -> VerifiedBrand? {
+	private func loadIMAPBrand(_ key: IMAPSenderBrands.Key) async -> VerifiedBrand? {
 		guard !Task.isCancelled, let core, realtime.canReach(key.account),
 			  !lockedAccounts.contains(key.account), !removingAccounts.contains(key.account),
 			  accountList.contains(where: { $0.id == key.account }) else { return nil }
-		return try? await core.gmailMessageBrand(accountId: key.account, messageId: key.message)
+		return try? await core.imapMessageBrand(accountId: key.account, messageId: key.message)
 	}
 
 	private static func tagged(_ detail: MessageDetail, id: String) -> MessageDetail {
@@ -986,7 +1107,10 @@ final class MailStore {
 	func saveInboxView(_ view: InboxView) {
 		if let index = inboxViews.firstIndex(where: { $0.id == view.id }) { inboxViews[index] = view } else { inboxViews.append(view) }
 		persistInboxViews()
-		if activeViewID == view.id { pageLimit = pageSize; reload() }
+		if activeViewID == view.id {
+			if focus != nil, loadView?.members.isEmpty == true { focus = nil; select(nil) }
+			pageLimit = pageSize; reload()
+		}
 	}
 
 	func deleteInboxView(_ id: String) {
@@ -1007,6 +1131,7 @@ final class MailStore {
 		UserDefaults.standard.set(try? JSONEncoder().encode(customTabs), forKey: "customTabs")
 		countJobs.values.forEach { $0.cancel() }; countJobs.removeAll()
 		tabCounts.removeAll()
+		lastTodayBadge = nil
 	}
 
 	/// Today, or the custom tab with this id.
@@ -1062,6 +1187,16 @@ final class MailStore {
 		_ = mailRevision
 		let day = Calendar.current.startOfDay(for: .now).timeIntervalSince1970
 		let key = "\(activeViewID ?? "-")|\(scopeID ?? "-")|\(accountID)|\(tab.id)|\(tab.hashValue)|\(day)"
+		if tab == .today, let held = heldBadges?.today, held.key == key { return held.value }
+		if tab == .today, let core, let interval = Calendar.current.dateInterval(of: .day, for: .now) {
+			if let cached = lastTodayBadge, cached.key == key { return cached.value }
+			let count = scopeSources().reduce(0) { total, source in
+				total + Int((try? core.unreadInPeriod(accountId: source.0, folder: source.1,
+					start: Int64(interval.start.timeIntervalSince1970), end: Int64(interval.end.timeIntervalSince1970))) ?? 0)
+			}
+			lastTodayBadge = (key, count)
+			return count
+		}
 		if let hit = tabCounts[key] { return hit }
 		guard countJobs[key] == nil, let core else { return 0 }
 		let sources = scopeSources()
@@ -1097,11 +1232,7 @@ final class MailStore {
 		activeViewID = id
 		focus = nil
 		settingsPage = nil
-		sidebar = .allInboxes
-		searchText = ""
-		selectedID = nil; detail = nil
-		pageLimit = pageSize
-		reload()
+		go(to: .allInboxes)
 	}
 
 	/// Opens `item` across every account (the sidebar's Unified section and the switcher's Unified Inbox).
@@ -1109,11 +1240,7 @@ final class MailStore {
 		activeViewID = Self.allAccountsID
 		focus = nil
 		settingsPage = nil
-		sidebar = item
-		searchText = ""
-		selectedID = nil; detail = nil
-		pageLimit = pageSize
-		reload()
+		go(to: item)
 	}
 
 	/// Opens `item` in one account (all of its inboxes), switching to the account first when needed.
@@ -1132,18 +1259,6 @@ final class MailStore {
 		reload()
 	}
 
-	/// Custom folders and labels of an account, for the sidebar's Accounts section.
-	func customFolders(of accountID: String, inbox: Mailbox? = nil) -> [Mailbox] {
-		let boxes = mailboxes(of: accountID)
-		if let inbox {
-			return boxes.filter { $0.parentId == inbox.id && $0.role == nil && !$0.name.hasPrefix("[") }
-				.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-		}
-		let addresses = Set(Self.addressMailboxes(in: boxes).map(\.id))
-		return boxes.filter { $0.role == nil && !addresses.contains($0.id) && !$0.name.hasPrefix("[") }
-			.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-	}
-
 	/// The system mailbox with `role` in an account, when it has one.
 	func hasRole(_ role: String, accountID: String, inbox: Mailbox? = nil) -> Bool {
 		mailboxes(of: accountID).contains { $0.role == role && (inbox == nil || $0.parentId == inbox?.id) }
@@ -1152,12 +1267,12 @@ final class MailStore {
 	/// Unread inbox mail in every account.
 	var unreadAllAccounts: Int { availableAccounts.filter { unifiedIncludes($0.id) }.reduce(0) { $0 + unreadCount(accountID: $1.id, inbox: nil) } }
 
-	/// Unread inbox mail across the view's inboxes.
-	func unreadCount(of view: InboxView) -> Int {
-		view.members.reduce(0) { total, member in
-			guard let inboxID = member.inboxID else { return total + unreadCount(accountID: member.accountID, inbox: nil) }
-			guard let inbox = inboxAddresses(of: member.accountID).first(where: { $0.id == inboxID }) else { return total }
-			return total + unreadCount(accountID: member.accountID, inbox: inbox)
+	/// Count each matching folder once across the full dropdown scope, including overlapping members.
+	func unreadCount(of view: InboxView, role: String = "inbox") -> Int {
+		view.accountIDs.reduce(0) { count, id in
+			count + badgeMailboxes(accountID: id).reduce(0) { subtotal, box in
+				box.role == role && Self.isMember(box, of: id, in: view) ? subtotal + Int(box.unreadEmails) : subtotal
+			}
 		}
 	}
 
@@ -1219,11 +1334,13 @@ final class MailStore {
 			  !removingAccounts.contains(id), core?.accountRequiresSignIn(accountId: id) == true,
 			  lockedAccounts.insert(id).inserted else { return }
 		messageBrands.forget(account: id)
-		gmailSenderBrands.forget(account: id)
+		imapSenderBrands.forget(account: id)
 		liveTimers.removeValue(forKey: id)?.cancel()
 		trailingLiveSync.remove(id)
 		outboxes[id] = nil
 		hideLockedContent(id)
+		notificationInboxes.removeValue(forKey: id)
+		arrivalNotices.removeValue(forKey: id)
 		notifier.clearNotifications(accounts: [id])
 		if account?.id == id {
 			isSyncing = false
@@ -1243,7 +1360,7 @@ final class MailStore {
 				reauthenticationAccount = saved
 			}
 		} else {
-			if focus?.accountID == id { focus = nil }
+			if focus?.accountID == id { focus = nil; searchText = "" }
 			configureRealtime()
 			reload()
 		}
@@ -1266,9 +1383,7 @@ final class MailStore {
 		}
 		messages.removeAll { owner(of: $0.id).account == id }
 		multiSelection = multiSelection.filter { owner(of: $0).account != id }
-		serverSearchTask?.cancel()
-		isSearchingServer = false
-		serverHits = nil
+		serverSearchHits[id] = nil
 		toastTask?.cancel()
 		toast = nil
 		if let prefetch = bodyPrefetch, ViewMessageID.split(prefetch.key).account == id {
@@ -1279,12 +1394,14 @@ final class MailStore {
 	}
 
 	private func configureRealtime() {
-		realtime.setAccounts(accountList.compactMap { account in
+		let liveAccounts = accountList.compactMap { account -> MailRealtime.Account? in
 			guard !lockedAccounts.contains(account.id),
 				  let live = MailRealtime.Account(id: account.id, email: account.email, serverURL: account.serverUrl),
 				  live.transport != .gmail || !removingAccounts.contains(account.id) else { return nil }
 			return live
-		})
+		}
+		let monitorIMAP = availableAccounts.contains { !removingAccounts.contains($0.id) && $0.serverUrl.hasPrefix("imap://") }
+		realtime.setAccounts(liveAccounts, monitorIMAP: monitorIMAP)
 	}
 
 	/// A burst costs one delta lookup. A hint received during the lookup needs one more pass,
@@ -1351,20 +1468,22 @@ final class MailStore {
 		let delay = MailPoll.delay(previous: nil, active: id == accountID && NSApp.isActive, failed: false)
 		pollBackoff[id] = (delay, Date().addingTimeInterval(delay))
 		let current = id == accountID
-		scheduleRefresh(mailboxes: current, list: current || activeView?.accountIDs.contains(id) == true,
-						names: current && !folders, newMailOf: folders ? nil : id)
+		scheduleRefresh(account: id, folders: folders)
 		if folders, !current, let account = availableAccounts.first(where: { $0.id == id }) {
 			loadAvatars(for: account)
 		}
 	}
 
-	/// Hands an account's inbox, across all of its addresses, to the notifier and refreshes the Dock badge.
-	private func checkNewMail(accountID id: String) {
-		guard let core, let account = availableAccounts.first(where: { $0.id == id }) else { return }
-		// Never synced yet: its first look must come after the first sync, or that sync's mail is announced.
-		guard mailboxes(of: id).contains(where: { $0.role == "inbox" }) else { updateBadge(); return }
-		let inbox = (try? core.messages(accountId: id, folder: .role(role: "inbox"), offset: 0, limit: 50)) ?? []
-		notifier.process(accountID: id, inbox: inbox, accountLabel: accountList.count > 1 ? accountName(account) : nil)
+	private func notificationInbox(_ id: String) -> [MessageSummary]? {
+		guard let core, availableAccounts.contains(where: { $0.id == id }),
+			  let inbox = try? core.messages(accountId: id, folder: .role(role: "inbox"), offset: 0, limit: 50) else { return nil }
+		// An account with no folders yet has no notification baseline.
+		if inbox.isEmpty && !mailboxes(of: id).contains(where: { $0.role == "inbox" }) { return nil }
+		return inbox
+	}
+
+	private func seedNotificationInbox(_ id: String) {
+		if let inbox = notificationInbox(id) { notifier.seed(accountID: id, inbox: inbox) }
 		updateBadge()
 	}
 
@@ -1436,11 +1555,11 @@ final class MailStore {
 				if error == nil { connectionNote = nil }
 			}
 		case .mailboxesChanged(let id): mailChanged(id, folders: true)
-		case .gmailInboxArrivals(let id, let messages):
+		case .imapInboxArrivals(let id, let messages):
 			guard ReadingSettings.showAvatars, !lockedAccounts.contains(id), !removingAccounts.contains(id),
 				  let account = accountList.first(where: { $0.id == id }),
-				  MailRealtime.Account(id: id, email: account.email, serverURL: account.serverUrl)?.transport == .gmail else { return }
-			gmailSenderBrands.enqueueArrivals(messages.map { .init(account: id, message: $0) })
+				  account.serverUrl.hasPrefix("imap://") else { return }
+			imapSenderBrands.enqueueArrivals(messages.map { .init(account: id, message: $0) })
 		case .messagesChanged(let id), .newMail(let id, _, _, _): mailChanged(id, folders: false)
 		case .outboxChanged(let id): refreshOutbox(account: id)
 		case .messageSent(let account, let clientID, let subject):
@@ -1481,21 +1600,30 @@ final class MailStore {
 
 	// MARK: Mailboxes
 
-	func refreshMailboxes() {
+	func refreshMailboxes(updateDock: Bool = true) {
 		guard let core, account != nil else { return }
-		if let loaded = (try? core.mailboxes(accountId: accountID)).map({ overlayingFolderChanges($0, accountID: accountID) }), loaded != mailboxes {
+		let snapshot = (try? core.mailboxes(accountId: accountID)).map { overlayingFolderChanges($0, accountID: accountID) }
+		if let loaded = snapshot, loaded != mailboxes {
 			mailboxes = loaded
 		}
 		if let loaded = try? core.identities(accountId: accountID), loaded != identities { identities = loaded }
 		if let a = account { loadAvatars(for: a) }
-		updateBadge()
-		if let id = scopeID, !mailboxes.contains(where: { $0.id == id && $0.isAccount }) { setScope(nil) }
-		if let scope = currentInbox {
+		if updateDock { updateBadge() }
+		if let id = scopeID, let snapshot,
+		   !snapshot.contains(where: { $0.id == id && ($0.isAccount || $0.role == "inbox") }) {
+			if activeViewID == nil {
+				// A missing mailbox must not widen a query to the account's other inboxes.
+				if !isSearchActive { setScope(nil) }
+			} else {
+				// Forgetting a previously selected inbox must not exit the current combined view.
+				scopeID = nil
+				UserDefaults.standard.removeObject(forKey: "scopeInbox")
+			}
+		}
+		if currentInbox != nil {
 			flaggedCount = (try? scan(accountID, .starred, retain: 0, matches: inScope).count) ?? 0
-			inboxUnread = Int(mailboxes.first { $0.parentId == scope.id && $0.role == "inbox" }?.unreadEmails ?? 0)
 		} else {
 			flaggedCount = Int((try? core.messageCount(accountId: accountID, folder: .starred)) ?? 0)
-			inboxUnread = Int((try? core.unreadCount(accountId: accountID, folder: .role(role: "inbox"))) ?? 0)
 		}
 	}
 
@@ -1652,6 +1780,7 @@ final class MailStore {
 	}
 
 	func setScope(_ id: String?) {
+		select(nil)
 		scopeID = id
 		activeViewID = nil
 		focus = nil
@@ -1684,10 +1813,18 @@ final class MailStore {
 		return Self.addressMailboxes(in: mailboxes(of: accountID))
 	}
 
-	/// Unread in an address's inbox, or across all of an account's inboxes when `inbox` is nil.
-	func unreadCount(accountID: String, inbox: Mailbox?) -> Int {
+	/// Counts unread mail from the same mailbox snapshot used by the sidebar during sync.
+	private func badgeMailboxes(accountID: String) -> [Mailbox] {
 		_ = mailRevision
-		return mailboxes(of: accountID).filter { $0.role == "inbox" && (inbox == nil || $0.parentId == inbox?.id) }.reduce(0) { $0 + Int($1.unreadEmails) }
+		guard !lockedAccounts.contains(accountID) else { return [] }
+		return heldBadges.map { $0.boxes[accountID] ?? [] } ?? mailboxes(of: accountID)
+	}
+
+	func unreadCount(accountID: String, inbox: Mailbox?, role: String = "inbox") -> Int {
+		badgeMailboxes(accountID: accountID).reduce(0) { count, box in
+			guard box.role == role, inbox == nil || box.parentId == inbox?.id else { return count }
+			return count + Int(box.unreadEmails)
+		}
 	}
 
 	/// Switches to `inbox` (or all of the account's inboxes), changing account first when needed.
@@ -1728,20 +1865,9 @@ final class MailStore {
 	/// An account's name: the server's when it has one (IMAP accounts are named after their address),
 	/// else the sent-mail name, else the part before the @.
 	func accountName(_ account: Account) -> String {
-		if let own = profiles.localName(account.id) { return own }
+		if let name = profiles.name(for: account) { return name }
 		guard account.displayName.contains("@") else { return account.displayName }
 		return knownNames[account.email.lowercased()] ?? account.shownName
-	}
-
-	/// An account's name in the switcher. An account with several inboxes keeps a name set here or by
-	/// the server; otherwise it takes its primary inbox's (the first), which carries the name the
-	/// mailbox was given ("Full Name <me@x.com>"). That comes before a name learned from sent mail,
-	/// which can be just the part of the address before the @.
-	func switcherName(_ account: Account) -> String {
-		let inboxes = inboxAddresses(of: account.id)
-		guard let primary = inboxes.first, inboxes.count > 1 else { return accountName(account) }
-		if profiles.localName(account.id) != nil || !account.displayName.contains("@") { return accountName(account) }
-		return label(primary)
 	}
 
 	/// Learns names from the Sent folder: each of the user's own addresses is paired with the display
@@ -1855,22 +1981,32 @@ final class MailStore {
 
 	func unreadCount(for item: SidebarItem) -> Int {
 		switch item {
-		case .allInboxes: activeView.map(unreadCount(of:)) ?? inboxUnread
-		case .flagged: activeViewID == nil ? flaggedCount : 0
-		case .mailbox(let id): mailbox(id).map { $0.role == "drafts" ? 0 : Int($0.unreadEmails) } ?? 0
-		case .smartToday: unreadCount(of: .today)
-		case .customTab(let id): customTab(id).map(unreadCount(of:)) ?? 0
-		default: 0
+		case .allInboxes: return activeView.map { unreadCount(of: $0) } ?? unreadCount(accountID: accountID, inbox: currentInbox)
+		case .allJunk:
+			guard let view = activeView else { return unreadCount(accountID: accountID, inbox: currentInbox, role: "junk") }
+			return unreadCount(of: view, role: "junk")
+		case .flagged: return activeViewID == nil ? flaggedCount : 0
+		case .mailbox(let id):
+			guard let box = mailbox(id), box.role != "drafts" else { return 0 }
+			if box.role == "inbox", let heldBadges {
+				return Int(heldBadges.boxes[box.accountId]?.first { $0.id == box.id }?.unreadEmails ?? 0)
+			}
+			return Int(box.unreadEmails)
+		case .smartToday: return unreadCount(of: .today)
+		case .customTab(let id): return customTab(id).map(unreadCount(of:)) ?? 0
+		default: return 0
 		}
 	}
 
-	/// What a sidebar group narrowed the list to: its inbox, or inside a view, its account and inbox.
+	/// The name of the sidebar group that narrowed the message list.
 	private var focusLabel: String? {
 		guard let focus, let owner = accountList.first(where: { $0.id == focus.accountID }) else { return nil }
-		if let id = focus.inboxID, let inbox = inboxAddresses(of: owner.id).first(where: { $0.id == id }) {
-			return activeView == nil ? label(inbox) : "\(switcherName(owner)) / \(label(inbox))"
+		let addresses = inboxAddresses(of: owner.id)
+		if let id = focus.inboxID, let inbox = addresses.first(where: { $0.id == id }) {
+			return label(inbox)
 		}
-		return activeView == nil ? nil : accountName(owner)
+		guard activeView != nil else { return nil }
+		return addresses.count == 1 ? label(addresses[0]) : accountName(owner)
 	}
 
 	private func scopedTitle(_ base: String, all: String) -> String {
@@ -1954,87 +2090,339 @@ final class MailStore {
 		}
 	}
 
-	private func matchesSidebar(_ m: MessageSummary) -> Bool {
-		switch sidebar {
-		case .allInboxes: role(of: m) == "inbox" && inScope(m)
-		case .allDrafts: role(of: m) == "drafts" && inScope(m)
-		case .allSent: role(of: m) == "sent" && inScope(m)
-		case .allJunk: role(of: m) == "junk" && inScope(m)
-		case .allTrash: role(of: m) == "trash" && inScope(m)
-		case .allArchive: role(of: m) == "archive" && inScope(m)
-		case .flagged: m.flagged && inScope(m)
-		case .mailbox(let id): m.mailboxId == id
-		case .vips: vips.contains(m.fromEmail.lowercased()) && inScope(m)
-		case .remindMe: reminders[m.id] != nil && inScope(m)
-		case .smartToday: role(of: m) == "inbox" && CustomTab.today.matches(m) && inScope(m)
-		case .customTab(let id): role(of: m) == "inbox" && inScope(m) && (customTab(id)?.matches(m) ?? false)
+	// MARK: Search
+
+	private struct SearchAccount: Equatable {
+		let id: String
+		let inboxIDs: [String]?
+	}
+
+	private struct SearchContext: Equatable {
+		let query: String
+		let accounts: [SearchAccount]
+		let tagged: Bool
+	}
+
+	struct SearchResultSection: Identifiable {
+		let id: String
+		let title: String
+		var messages: [MessageSummary] = []
+		var initiallyCollapsed: Bool { id == "role:junk" || id == "role:trash" }
+	}
+
+	private static let searchFolders = [
+		(role: "inbox", title: "Inbox"), (role: "sent", title: "Sent"),
+		(role: "drafts", title: "Drafts"), (role: "archive", title: "Archive"),
+		(role: "junk", title: "Spam"), (role: "trash", title: "Trash"),
+	]
+
+	private var searchQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+	var isSearchActive: Bool { !searchQuery.isEmpty }
+
+	private var searchAccounts: [SearchAccount] {
+		let members: [InboxView.Member]
+		if activeViewID != nil {
+			members = loadView?.members ?? []
+		} else {
+			members = account.map { owner in
+				let focusedInbox = focus.flatMap { $0.accountID == owner.id ? $0.inboxID : nil }
+				return [.init(accountID: owner.id, inboxID: scopeID ?? focusedInbox)]
+			} ?? []
+		}
+		let available = Set(availableAccounts.map(\.id))
+		let accounts = Dictionary(grouping: members, by: \.accountID).compactMap { id, entries -> SearchAccount? in
+			guard available.contains(id), !removingAccounts.contains(id) else { return nil }
+			let inboxIDs = entries.compactMap(\.inboxID)
+			return SearchAccount(id: id, inboxIDs: inboxIDs.count == entries.count ? Set(inboxIDs).sorted() : nil)
+		}
+		return accounts.sorted { $0.id < $1.id }
+	}
+
+	var searchScopeLabel: String { searchScope.label }
+	var searchScopeHelp: String { searchScope.help }
+
+	private var searchScope: (label: String, help: String) {
+		if let view = activeView, focus == nil { return (view.name, view.name) }
+		let scope = searchAccounts
+		guard scope.count == 1, let selected = scope.first,
+			  let owner = accountList.first(where: { $0.id == selected.id }) else { return (scopeTitle, scopeTitle) }
+		if let inboxes = selected.inboxIDs, inboxes.count == 1 {
+			let id = inboxes[0]
+			let mailbox = mailboxes(of: selected.id).first { $0.id == id }
+			if let inbox = mailbox, inbox.isAccount {
+				let address = inbox.inboxEmail
+				return (label(inbox), address.isEmpty ? owner.email : address)
+			}
+			if mailbox?.role != "inbox" {
+				return ("Selected Inbox", owner.email)
+			}
+		}
+		if let view = activeView, (selected.inboxIDs?.count ?? 0) > 1 { return (view.name, view.name) }
+		return (searchConnectionLabel(owner), owner.email)
+	}
+
+	private func searchConnectionLabel(_ owner: Account) -> String {
+		let provider = MailProviders.provider(for: owner)
+		if provider.kind == .sentlu || profiles.workspaceManagesName(owner) {
+			let inboxes = inboxAddresses(of: owner.id)
+			let sharesName = inboxes.count > 1 && inboxes.contains { label($0).localizedCaseInsensitiveCompare("Sentlu") == .orderedSame }
+			return sharesName ? Self.allInboxesTitle : "Sentlu"
+		}
+		if provider.id == "gmail" { return provider.name }
+		let name = accountName(owner).trimmingCharacters(in: .whitespacesAndNewlines)
+		let shared = accountList.contains {
+			$0.id != owner.id && accountName($0).trimmingCharacters(in: .whitespacesAndNewlines).localizedCaseInsensitiveCompare(name) == .orderedSame
+		}
+		return name.isEmpty || shared ? owner.email : name
+	}
+
+	private var searchContext: SearchContext? {
+		let query = searchQuery
+		guard !query.isEmpty else { return nil }
+		return SearchContext(query: query, accounts: searchAccounts, tagged: activeViewID != nil)
+	}
+
+	/// Include both a selected mailbox itself and its descendant folders.
+	private func searchMailboxIDs(for account: SearchAccount) -> Set<String>? {
+		guard let inboxes = account.inboxIDs else { return nil }
+		let children = Dictionary(grouping: mailboxes(of: account.id), by: \.parentId)
+		var remaining = inboxes
+		var allowed = Set(inboxes)
+		while let parent = remaining.popLast() {
+			for child in children[parent] ?? [] where allowed.insert(child.id).inserted { remaining.append(child.id) }
+		}
+		return allowed
+	}
+
+	var searchResultSections: [SearchResultSection] {
+		guard let context = searchContext, context == runningSearch else { return [] }
+		let roles = Dictionary(uniqueKeysWithValues: Self.searchFolders.map { ($0.role, $0.title) })
+		let boxes = Dictionary(uniqueKeysWithValues: context.accounts.map { account in
+			(account.id, Dictionary(mailboxes(of: account.id).map { ($0.id, $0) }, uniquingKeysWith: { old, _ in old }))
+		})
+		var sections: [String: SearchResultSection] = [:]
+		for message in messages {
+			let (account, rawID) = owner(of: message.id)
+			guard let accountBoxes = boxes[account] else { continue }
+			let folder = searchMailboxID(of: message, account: account, rawID: rawID)
+			let mailbox = accountBoxes[folder]
+			let id: String
+			let title: String
+			if let role = mailbox?.role, let systemTitle = roles[role] {
+				id = "role:\(role)"
+				title = systemTitle
+			} else if let mailbox {
+				id = "folder:\(mailbox.name)"
+				title = mailbox.name
+			} else {
+				id = "unknown"
+				title = "Other Folders"
+			}
+			sections[id, default: SearchResultSection(id: id, title: title)].messages.append(message)
+		}
+		let order = ["role:inbox": 0, "role:sent": 1, "role:drafts": 2, "role:archive": 3,
+					 "role:junk": 5, "role:trash": 6]
+		return sections.values.sorted { left, right in
+			let leftOrder = order[left.id, default: 4]
+			let rightOrder = order[right.id, default: 4]
+			if leftOrder != rightOrder { return leftOrder < rightOrder }
+			let comparison = left.title.localizedStandardCompare(right.title)
+			return comparison == .orderedSame ? left.id < right.id : comparison == .orderedAscending
 		}
 	}
 
-	// MARK: Search
-
-	/// What the server found for a search, kept beside the stored mail it was found beyond.
-	@ObservationIgnored private var serverHits: (query: String, list: [MessageSummary])?
+	private var runningSearch: SearchContext?
+	private struct ServerSearchHit {
+		var mailboxOverride: (original: String, matched: String)?
+	}
+	/// Keep IDs for text the server matched beyond local previews. JMAP can also report an extra
+	/// Spam or Trash membership. Apply that membership to search grouping only.
+	private var serverSearchHits: [String: [String: ServerSearchHit]] = [:]
 	@ObservationIgnored private var searchTask: Task<Void, Never>?
 	@ObservationIgnored private var serverSearchTask: Task<Void, Never>?
-	/// The server is being asked about the search in the box.
+	@ObservationIgnored private let fetchServerSearch: @MainActor (MailCore, String, String, [String]?, UInt32) async throws -> [MessageSummary]
+	@ObservationIgnored private var searchSelectionToCheck: String?
 	private(set) var isSearchingServer = false
 
-	/// The search box changed. Stored mail is searched at once, as the keystroke lands (several in
-	/// one turn of the run loop make one search); the server is asked when typing pauses, and only
-	/// when what is stored here does not already fill a screen.
 	func searchChanged() {
 		searchTask?.cancel()
-		serverSearchTask?.cancel()
-		let q = searchText.trimmingCharacters(in: .whitespaces)
-		if serverHits?.query != q { serverHits = nil }
-		if q.isEmpty { isSearchingServer = false }
 		searchTask = Task { [weak self] in
 			await Task.yield()
-			guard let self, !Task.isCancelled else { return }
-			self.reload()
-			guard q.count >= 3, self.activeView == nil, self.messages.count < 50, let core = self.core else {
-				self.isSearchingServer = false
-				return
-			}
-			self.isSearchingServer = false
-			self.serverSearchTask = Task { [weak self] in
-				try? await Task.sleep(for: .milliseconds(450))
-				guard let self, !Task.isCancelled else { return }
-				let id = self.accountID
-				self.isSearchingServer = true
-				let found = try? await core.searchServer(accountId: id, query: q, limit: 50)
-				guard !Task.isCancelled, self.accountID == id,
-					  self.searchText.trimmingCharacters(in: .whitespaces) == q else { return }
-				self.isSearchingServer = false
-				if let found, !found.isEmpty {
-					self.serverHits = (q, found)
-					self.invalidateCaches()
-					self.reload()
+			guard !Task.isCancelled else { return }
+			self?.reload()
+		}
+	}
+
+	private func resetServerSearch(_ context: SearchContext?) {
+		if let context, let selectedID {
+			let selected = owner(of: selectedID).account
+			let mailboxID = selectedMessage?.mailboxId ?? detail?.summary.mailboxId
+			let account = context.accounts.first { $0.id == selected }
+			let outsideInbox = account.flatMap(searchMailboxIDs).map { allowed in
+				mailboxID.map { !allowed.contains($0) } ?? false
+			} ?? false
+			if account == nil || outsideInbox { select(nil) }
+		} else if context == nil {
+			searchSelectionToCheck = selectedID
+		}
+		if serverSearchTask != nil { core?.cancelServerSearches() }
+		serverSearchTask?.cancel()
+		serverSearchTask = nil
+		serverSearchHits.removeAll()
+		runningSearch = context
+		isSearchingServer = false
+	}
+
+	private func startServerSearch(_ context: SearchContext, accounts: [SearchAccount], core: MailCore) {
+		guard context.query.count >= 3, !accounts.isEmpty else { return }
+		isSearchingServer = true
+		serverSearchTask = Task { [weak self] in
+			do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+			guard let self, !Task.isCancelled, self.searchContext == context else { return }
+			let jobs = accounts.map { ($0.id, self.searchMailboxIDs(for: $0)?.sorted()) }
+			let fetch = self.fetchServerSearch
+			await withTaskGroup(of: (String, [MessageSummary]).self) { group in
+				var remaining = jobs.makeIterator()
+				func enqueueNext() {
+					guard !Task.isCancelled, let (id, folders) = remaining.next() else { return }
+					group.addTask {
+						guard !Task.isCancelled else { return (id, []) }
+						return (id, (try? await fetch(core, id, context.query, folders, 50)) ?? [])
+					}
+				}
+				enqueueNext()
+				enqueueNext()
+				while let (id, found) = await group.next() {
+					guard !Task.isCancelled, self.searchContext == context else { group.cancelAll(); return }
+					enqueueNext()
+					guard !found.isEmpty, let account = accounts.first(where: { $0.id == id }),
+						  let rows = try? core.messageSummaries(accountId: id, messageIds: found.map(\.id)) else { continue }
+					let stored = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+					let allowed = self.searchMailboxIDs(for: account)
+					var matching: [String: ServerSearchHit] = [:]
+					for message in found where matching[message.id] == nil {
+						guard let row = stored[message.id] else { continue }
+						let belongs = allowed?.contains(message.mailboxId) ?? true
+						guard belongs || allowed?.contains(row.mailboxId) == true else { continue }
+						let membership = belongs && message.mailboxId != row.mailboxId ? (original: row.mailboxId, matched: message.mailboxId) : nil
+						matching[message.id] = ServerSearchHit(mailboxOverride: membership)
+					}
+					if !matching.isEmpty {
+						self.serverSearchHits[id] = matching
+						self.reload()
+					}
 				}
 			}
+			guard !Task.isCancelled, self.searchContext == context else { return }
+			self.isSearchingServer = false
+			self.serverSearchTask = nil
 		}
+	}
+
+	private func searchMailboxID(of message: MessageSummary, account: String, rawID: String) -> String {
+		guard let folder = serverSearchHits[account]?[rawID]?.mailboxOverride,
+			  folder.original == message.mailboxId else { return message.mailboxId }
+		return folder.matched
+	}
+
+	private func removingGmailArchiveReplicas(_ rows: [MessageSummary], account: String, core: MailCore) -> (rows: [MessageSummary], removed: [String]) {
+		// Gmail localizes the system folder name. Use its role and reserved namespace to
+		// distinguish the All Mail aggregate from a user-created label named Archive.
+		let archiveIDs = Set(mailboxes(of: account).lazy.filter { mailbox in
+			guard mailbox.role == "archive" else { return false }
+			let path = mailbox.id.lowercased()
+			return path.hasPrefix("m/[gmail]/") || path.hasPrefix("m/[googlemail]/") || path.hasPrefix("m/[google mail]/")
+		}.map(\.id))
+		func isAggregate(_ row: MessageSummary) -> Bool { archiveIDs.contains(row.mailboxId) }
+		guard rows.contains(where: isAggregate), rows.contains(where: { !isAggregate($0) }),
+			  let identities = try? core.gmailMessageIds(accountId: account, messageIds: rows.map(\.id)), !identities.isEmpty else { return (rows, []) }
+		let direct = Set(rows.lazy.filter { !isAggregate($0) }.compactMap { identities[$0.id] })
+		var removed: [String] = []
+		let visible = rows.filter { row in
+			guard isAggregate(row), identities[row.id].map(direct.contains) == true else { return true }
+			removed.append(row.id)
+			return false
+		}
+		return (visible, removed)
+	}
+
+	private func reloadSearch(_ context: SearchContext, core: MailCore) -> [SearchAccount] {
+		var incomplete: [SearchAccount] = []
+		var results: [MessageSummary] = []
+		var hiddenReplicas = Set<String>()
+		for account in context.accounts {
+			let allowed = searchMailboxIDs(for: account)
+			let gmail = folderSupport(accountID: account.id)?.noun == "label"
+			do {
+				var list: [MessageSummary]
+				if let allowed {
+					list = try core.searchInMailboxes(accountId: account.id, query: context.query, mailboxIds: allowed.sorted(), limit: 500)
+				} else {
+					list = try core.search(accountId: account.id, query: context.query, limit: gmail ? 500 : 300)
+				}
+				func isInScope(_ message: MessageSummary) -> Bool {
+					allowed?.contains(searchMailboxID(of: message, account: account.id, rawID: message.id)) ?? true
+				}
+				if allowed != nil { list.removeAll { !isInScope($0) } }
+				let missing = Set((serverSearchHits[account.id] ?? [:]).keys).subtracting(list.map(\.id))
+				if !missing.isEmpty {
+					let rows = try core.messageSummaries(accountId: account.id, messageIds: Array(missing))
+					list.append(contentsOf: rows.filter(isInScope))
+				}
+				if gmail {
+					let (visible, removed) = removingGmailArchiveReplicas(list, account: account.id, core: core)
+					list = visible
+					hiddenReplicas.formUnion(context.tagged ? removed.map { ViewMessageID.make(account: account.id, message: $0) } : removed)
+				}
+				if list.count < 50 { incomplete.append(account) }
+				results += context.tagged ? list.map { tag($0, account.id) } : list
+			} catch { banner = describe(error) }
+		}
+		results.sort { $0.receivedAt == $1.receivedAt ? $0.id < $1.id : $0.receivedAt > $1.receivedAt }
+		if messages != results { messages = results }
+		if total != results.count { total = results.count }
+		if !hiddenReplicas.isEmpty {
+			if selectedID.map(hiddenReplicas.contains) == true {
+				let stillSelected = results.filter { multiSelection.contains($0.id) }.map(\.id)
+				select(stillSelected.first)
+				if stillSelected.count > 1 { multiSelection = Set(stillSelected) }
+			} else {
+				multiSelection.subtract(hiddenReplicas)
+			}
+		}
+		if !multiSelection.isEmpty { multiSelection.formIntersection(results.map(\.id)) }
+		finishMailPresentation()
+		return incomplete
 	}
 
 	func reload() {
+		// Navigation can occur in the coalescing interval. Consume the same batch
+		// before reading the destination so rows never use the previous badges.
+		if pendingRefresh != nil { applyPendingRefresh(forceList: true); return }
 		guard let core, account != nil else { return }
+		let search = searchContext
+		let searchChanged = search != runningSearch
+		if searchChanged { resetServerSearch(search) }
 		resetOlderIfListChanged()
+		if let search {
+			let incomplete = reloadSearch(search, core: core)
+			if searchChanged { startServerSearch(search, accounts: incomplete, core: core) }
+			return
+		}
 		if activeView != nil { reloadView(); return }
 		let id = accountID
-		let q = searchText.trimmingCharacters(in: .whitespaces)
-		if q.isEmpty, serverHits != nil { serverHits = nil }
+		let folder = self.folder
+		if case .role = folder, scopeInbox != nil {
+			// The selected inbox has no folder with this role. Reading by role would include its siblings.
+			messages = []; total = 0
+			setOlderSources([])
+			finishMailPresentation()
+			return
+		}
 		var list: [MessageSummary]
 		var count: Int?
 		do {
-			if !q.isEmpty {
-				list = try core.search(accountId: id, query: q, limit: 300).filter(matchesSidebar)
-				// What the server found beyond what is stored here follows, newest first with the rest.
-				if let hits = serverHits, hits.query == q {
-					let have = Set(list.map(\.id))
-					list += hits.list.filter { !have.contains($0.id) && matchesSidebar($0) }
-					list.sort { $0.receivedAt > $1.receivedAt }
-				}
-			} else if sidebar == .remindMe {
+			if sidebar == .remindMe {
 				list = reminders.keys.compactMap { try? core.messageSummary(accountId: id, messageId: $0) }.filter(inScope).sorted { $0.receivedAt > $1.receivedAt }
 			} else if let folder, !unreadOnly {
 				let page = try fetch(id, folder, limit: UInt32(pageLimit))
@@ -2049,7 +2437,7 @@ final class MailStore {
 				return
 			}
 		} catch {
-			banner = describe(error)
+			mailPresentationFailed(error)
 			return
 		}
 		if unreadOnly { list = list.filter { !$0.seen } }
@@ -2057,9 +2445,10 @@ final class MailStore {
 		if messages != list { messages = list }
 		let newTotal = count ?? list.count
 		if total != newTotal { total = newTotal }
-		// Reminders refer to specific messages. Search has its own server request.
+		// Reminders refer to specific messages.
 		let source = folder ?? (sidebar == .flagged ? .starred : scopedFolder("inbox"))
-		setOlderSources(q.isEmpty && sidebar != .remindMe ? [OlderSource(account: id, folder: source)] : [])
+		setOlderSources(sidebar != .remindMe ? [OlderSource(account: id, folder: source)] : [])
+		finishMailPresentation()
 	}
 
 	// MARK: Opened mail stays listed
@@ -2070,7 +2459,8 @@ final class MailStore {
 
 	/// What the list is of: the same context keeps the opened mail, any other forgets it.
 	private var listContext: String {
-		"\(sidebar)|\(activeViewID ?? "")|\(scopeID ?? "")|\(String(describing: focus))|\(account?.id ?? "")|\(searchText)|\(unreadOnly)"
+		if let search = searchContext { return String(reflecting: search) }
+		return "\(sidebar)|\(activeViewID ?? "")|\(scopeID ?? "")|\(String(describing: focus))|\(account?.id ?? "")|\(unreadOnly)"
 	}
 
 	/// A list of unread mail (Today, a tab with an unread rule, the unread filter) would lose a message
@@ -2100,27 +2490,10 @@ final class MailStore {
 	/// carries its account (`ViewMessageID`).
 	private func reloadView() {
 		guard let view = loadView else { return }
-		let q = searchText.trimmingCharacters(in: .whitespaces)
 		let item = sidebar
 
 		/// Whether `box` of `account` is inside one of the view's inboxes.
 		func inView(_ account: String, _ box: Mailbox) -> Bool { Self.isMember(box, of: account, in: view) }
-		func matches(_ account: String, _ m: MessageSummary) -> Bool {
-			guard let box = mailboxes(of: account).first(where: { $0.id == m.mailboxId }), inView(account, box) else { return false }
-			switch item {
-			case .allInboxes: return box.role == "inbox"
-			case .allDrafts: return box.role == "drafts"
-			case .allSent: return box.role == "sent"
-			case .allJunk: return box.role == "junk"
-			case .allTrash: return box.role == "trash"
-			case .allArchive: return box.role == "archive"
-			case .flagged: return m.flagged
-			case .smartToday: return box.role == "inbox" && CustomTab.today.matches(m)
-			case .customTab(let id): return box.role == "inbox" && (customTab(id)?.matches(m) ?? false)
-			case .mailbox(let id): return ViewMessageID.split(id).message == m.mailboxId
-			case .vips, .remindMe: return false
-			}
-		}
 
 		let role: String? = switch item {
 		case .allInboxes: "inbox"
@@ -2147,8 +2520,7 @@ final class MailStore {
 			}
 		}
 
-		let filtered = !q.isEmpty || unreadOnly || !scanned.isEmpty
-		if filtered, q.isEmpty {
+		if unreadOnly || !scanned.isEmpty {
 			let allowed = Dictionary(uniqueKeysWithValues: Set(view.accountIDs).map { id in
 				(id, Set(mailboxes(of: id).filter { inView(id, $0) }.map(\.id)))
 			})
@@ -2158,29 +2530,21 @@ final class MailStore {
 		var list: [MessageSummary] = []
 		var count = 0
 		do {
-			if !q.isEmpty, let core {
-				for account in view.accountIDs where accountList.contains(where: { $0.id == account }) {
-					list += try core.search(accountId: account, query: q, limit: 300).filter { matches(account, $0) }.map { tag($0, account) }
-				}
-			} else {
-				for source in paged {
-					let page = try fetch(source.account, source.folder, limit: UInt32(pageLimit))
-					list += page.list.map { tag($0, source.account) }
-					count += page.count
-				}
+			for source in paged {
+				let page = try fetch(source.account, source.folder, limit: UInt32(pageLimit))
+				list += page.list.map { tag($0, source.account) }
+				count += page.count
 			}
 		} catch {
-			banner = describe(error)
+			mailPresentationFailed(error)
 			return
 		}
-		if unreadOnly { list = list.filter { !$0.seen } }
 		list.sort { $0.receivedAt > $1.receivedAt }
-		if q.isEmpty { list = Array(list.prefix(pageLimit)) }
-		list = keepingOpened(list)
+		list = keepingOpened(Array(list.prefix(pageLimit)))
 		if messages != list { messages = list }
-		let newTotal = q.isEmpty ? count : list.count
-		if total != newTotal { total = newTotal }
-		setOlderSources(!q.isEmpty ? [] : (paged + scanned).map { OlderSource(account: $0.account, folder: $0.folder) })
+		if total != count { total = count }
+		setOlderSources(paged.map { OlderSource(account: $0.account, folder: $0.folder) })
+		finishMailPresentation()
 	}
 
 	private func filteredList(_ sources: [OlderSource], allowed: [String: Set<String>], tagged: Bool) {
@@ -2235,12 +2599,13 @@ final class MailStore {
 		if total != count { total = count }
 		setOlderSources(sources)
 		recoverSelection()
+		finishMailPresentation()
 	}
 
 	private func failFilter(key: String, error: Error) {
 		guard filterKey == key, !Task.isCancelled else { return }
 		filterKey = nil; filtering = false
-		banner = describe(error)
+		mailPresentationFailed(error)
 	}
 
 	private func tag(_ message: MessageSummary, _ account: String) -> MessageSummary {
@@ -2266,44 +2631,141 @@ final class MailStore {
 		filterTask?.cancel(); filterKey = nil; filtering = false
 		countJobs.values.forEach { $0.cancel() }; countJobs.removeAll()
 		tabCounts.removeAll()
+		lastTodayBadge = nil
 		listCache.removeAll()
 		mailboxCache.removeAll()
 	}
 
+	private struct HeldBadges {
+		var boxes: [String: [Mailbox]]
+		var today: (key: String, value: Int)?
+	}
+	private var heldBadges: HeldBadges?
+	@ObservationIgnored private var lastTodayBadge: (key: String, value: Int)?
+	@ObservationIgnored private var notificationInboxes: [String: [MessageSummary]] = [:]
+
 	private struct PendingRefresh {
-		var mailboxes = false
-		var list = false
-		var names = false
-		/// Accounts whose inbox goes to the notifier, after the mailboxes are read again.
+		var changed: Set<String> = []
 		var newMail: Set<String> = []
 	}
 	/// What the next coalesced refresh re-reads; nil when none is scheduled.
 	@ObservationIgnored private var pendingRefresh: PendingRefresh?
 
-	/// Core events come in bursts (a sync reports mailboxes, then messages, then its end, for each
-	/// account), and each one used to re-read the store on the main thread and redraw the list and
-	/// sidebar. Caches are dropped at once, so direct reads stay current; the re-reads and the
-	/// sidebar's recount (`mailRevision`) run once for the whole burst.
-	private func scheduleRefresh(mailboxes: Bool = false, list: Bool = false, names: Bool = false, newMailOf account: String? = nil) {
-		let interruptedFilter = filtering
-		dropCaches()
+	/// Read once per burst. Keep the previous badges visible if the current list
+	/// needs an asynchronous filter, and retain the inbox samples until that list is ready.
+	private func scheduleRefresh(account: String, folders: Bool) {
 		let scheduled = pendingRefresh != nil
 		var pending = pendingRefresh ?? PendingRefresh()
-		pending.mailboxes = pending.mailboxes || mailboxes
-		pending.list = pending.list || list || interruptedFilter
-		pending.names = pending.names || names
-		if let account { pending.newMail.insert(account) }
+		pending.changed.insert(account)
+		if !folders { pending.newMail.insert(account) }
 		pendingRefresh = pending
 		guard !scheduled else { return }
 		Task { [weak self] in
 			try? await Task.sleep(for: .milliseconds(50))
-			guard let self, let pending = self.pendingRefresh else { return }
-			self.pendingRefresh = nil
-			self.mailRevision += 1
-			if pending.mailboxes { self.refreshMailboxes() }
-			if pending.names, let current = self.account { self.loadNames(for: current) }
-			for id in pending.newMail { self.checkNewMail(accountID: id) }
-			if pending.list { self.reload() }
+			self?.applyPendingRefresh(forceList: false)
+		}
+	}
+
+	private func applyPendingRefresh(forceList: Bool) {
+		guard let pending = pendingRefresh else { return }
+		pendingRefresh = nil
+		guard account != nil else { return }
+		guard !pending.changed.isDisjoint(with: availableAccounts.map(\.id)) else {
+			if forceList { reload() }
+			return
+		}
+		let unfinishedList = heldBadges != nil || filtering
+		if heldBadges == nil {
+			var boxes = mailboxCache
+			if let id = account?.id { boxes[id] = mailboxes }
+			heldBadges = HeldBadges(boxes: boxes, today: lastTodayBadge)
+		}
+		let currentChanged = account.map { pending.changed.contains($0.id) } ?? false
+		let reloadList = forceList || currentChanged || unfinishedList || !pending.changed.isDisjoint(with: activeView?.accountIDs ?? [])
+		invalidateCaches()
+		// Sample candidates before reading the badges and list. An arrival during
+		// those reads goes through the next batch rather than an early banner.
+		for id in pending.newMail {
+			if let inbox = notificationInbox(id) { notificationInboxes[id] = inbox }
+		}
+		if currentChanged { refreshMailboxes(updateDock: false) }
+		if reloadList { reload() } else { finishMailPresentation() }
+		if let current = account, pending.newMail.contains(current.id) { loadNames(for: current) }
+	}
+
+	private(set) var arrivalPresentation = 0
+	@ObservationIgnored private var arrivalNotices: [String: Set<String>] = [:]
+	@ObservationIgnored private let listFrames = NSMapTable<NSView, NSNumber>(keyOptions: .weakMemory, valueOptions: .strongMemory)
+	@ObservationIgnored private var deliveryScheduled = false
+
+	@ObservationIgnored private var presentationRetry: Task<Void, Never>?
+
+	private func mailPresentationFailed(_ error: Error) {
+		banner = describe(error)
+		guard heldBadges != nil else { return }
+		if presentationRetry != nil {
+			// After one retry, present the read error and current badges. A failed
+			// view must not suppress notifications for healthy accounts indefinitely.
+			finishMailPresentation()
+			return
+		}
+		presentationRetry = Task { [weak self] in
+			do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+			self?.reload()
+		}
+	}
+
+	private func finishMailPresentation() {
+		presentationRetry?.cancel()
+		presentationRetry = nil
+		if let selection = searchSelectionToCheck, !filtering {
+			searchSelectionToCheck = nil
+			if selectedID == selection, !messages.contains(where: { $0.id == selection }) { select(nil) }
+		}
+		guard heldBadges != nil || !notificationInboxes.isEmpty else { return }
+		heldBadges = nil
+		updateBadge()
+		for (id, inbox) in notificationInboxes {
+			for fresh in notifier.newMessages(accountID: id, inbox: inbox) {
+				arrivalNotices[id, default: []].insert(fresh.id)
+			}
+		}
+		notificationInboxes.removeAll()
+		guard !arrivalNotices.isEmpty else { return }
+		arrivalPresentation += 1
+		checkMailListPresentation()
+	}
+
+	func mailListUpdated(_ view: NSView, revision: Int) {
+		listFrames.setObject(NSNumber(value: revision), forKey: view)
+		checkMailListPresentation()
+	}
+
+	/// A visible SwiftUI list acknowledges the revision containing the new rows.
+	/// With no visible list, a background notification can be submitted immediately.
+	func checkMailListPresentation() {
+		guard !arrivalNotices.isEmpty, !deliveryScheduled else { return }
+		deliveryScheduled = true
+		DispatchQueue.main.async { [weak self] in
+			guard let self else { return }
+			self.deliveryScheduled = false
+			guard self.heldBadges == nil, let core = self.core else { return }
+			let visible = self.listFrames.keyEnumerator().allObjects.compactMap { $0 as? NSView }.filter {
+				guard let window = $0.window else { return false }
+				return !($0.isHiddenOrHasHiddenAncestor || window.isMiniaturized) && window.isVisible && window.occlusionState.contains(.visible)
+			}
+			guard visible.allSatisfy({ self.listFrames.object(forKey: $0)?.intValue == self.arrivalPresentation }) else { return }
+			for view in visible { view.window?.displayIfNeeded() }
+			let notices = self.arrivalNotices
+			self.arrivalNotices.removeAll()
+			for (id, candidates) in notices {
+				guard let account = self.availableAccounts.first(where: { $0.id == id }) else { continue }
+				let inboxes = Set(self.mailboxes(of: id).filter { $0.role == "inbox" }.map(\.id))
+				let unread = candidates.compactMap { try? core.messageSummary(accountId: id, messageId: $0) }
+					.filter { !$0.seen && inboxes.contains($0.mailboxId) }
+					.sorted { $0.receivedAt > $1.receivedAt }
+				self.notifier.deliver(unread, accountID: id, accountLabel: self.accountList.count > 1 ? self.accountName(account) : nil)
+			}
 		}
 	}
 
@@ -2371,10 +2833,14 @@ final class MailStore {
 
 	/// The list is empty for now but mail is on its way, so it shows placeholder rows, not "No Messages".
 	var needsManualOlder: Bool {
-		guard searchText.isEmpty, !reachedEnd, !olderSources.isEmpty else { return false }
+		guard !isSearchActive, !reachedEnd, !olderSources.isEmpty else { return false }
 		return unreadOnly || folder == nil || sidebar == .flagged
 	}
-	var isAwaitingMail: Bool { messages.isEmpty && (filtering || isSyncing || isLoadingMore || (canLoadMore && !loadMoreFailed && !needsManualOlder)) }
+	var isAwaitingMail: Bool {
+		guard messages.isEmpty else { return false }
+		if isSearchActive { return isSearchingServer }
+		return filtering || isSyncing || isLoadingMore || (canLoadMore && !loadMoreFailed && !needsManualOlder)
+	}
 
 	/// Starts the older-mail state over when the list is of something else.
 	private func resetOlderIfListChanged() {
@@ -2498,7 +2964,9 @@ final class MailStore {
 
 	// MARK: Selection and body
 
-	static let bodyPrefetchLimit = 6
+	private static let bodyPrefetchLimit = 6
+	private static let attachmentBatchLimit = 12
+	private static let attachmentViewportLimit = 24
 
 	var bodyPrefetchContext: String? {
 		phase == .ready && settingsPage == nil && !isAwaitingMail ? listContext : nil
@@ -2508,13 +2976,10 @@ final class MailStore {
 	func prefetchBodies(_ visibleIDs: [String], in context: String?) async {
 		guard !visibleIDs.isEmpty, let context, let core else { return }
 		do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+		guard !Task.isCancelled, context == bodyPrefetchContext else { return }
+		await prefetchAttachmentNames(visibleIDs, in: context, core: core)
 		for id in visibleIDs.prefix(Self.bodyPrefetchLimit) {
-			if let detailTask { await detailTask.value }
-			while let inFlight = bodyPrefetch {
-				guard !Task.isCancelled, context == bodyPrefetchContext else { return }
-				_ = await inFlight.task.value
-			}
-			guard !Task.isCancelled, context == bodyPrefetchContext else { return }
+			guard await waitToPrefetch(in: context) else { return }
 			guard id != selectedID, let message = messages.first(where: { $0.id == id }),
 				  !["drafts", "junk", "trash"].contains(role(of: message)) else { continue }
 			let (acct, raw) = owner(of: id)
@@ -2531,10 +2996,114 @@ final class MailStore {
 			let task = Task(priority: .utility) { [weak self] in
 				defer { self?.bodyPrefetch = nil }
 				guard !Task.isCancelled else { return nil as MessageDetail? }
-				return try? await core.prefetchMessage(accountId: acct, messageId: raw)
+				let body = try? await core.prefetchMessage(accountId: acct, messageId: raw)
+				if let body { self?.learnAttachmentName(from: body, account: acct) }
+				return body
 			}
 			bodyPrefetch = (key, task)
 			_ = await task.value
+		}
+	}
+
+	private func waitToPrefetch(in context: String) async -> Bool {
+		if let detailTask { await detailTask.value }
+		while !Task.isCancelled, context == bodyPrefetchContext {
+			if let inFlight = bodyPrefetch { _ = await inFlight.task.value }
+			else if let inFlight = attachmentNameLookup { _ = await inFlight.value }
+			else { return true }
+		}
+		return false
+	}
+
+	private func prefetchAttachmentNames(_ visibleIDs: [String], in context: String, core: MailCore) async {
+		let visible = Set(visibleIDs)
+		let imapAccounts = Set(accountList.lazy.filter { $0.serverUrl.hasPrefix("imap://") }.map(\.id))
+		let now = ContinuousClock.now
+		let candidates = messages.lazy.filter { message in
+			// Older IMAP summaries can lack the attachment flag for a single-part attachment.
+			guard visible.contains(message.id), message.attachmentName == nil,
+				  message.hasAttachment || imapAccounts.contains(self.owner(of: message.id).account),
+				  PreviewText.forMessageList(message.preview, attachmentName: nil).isEmpty else { return false }
+			return self.attachmentLookupCooldowns[self.qualifiedID(message.id)].map { $0.retry <= now } ?? true
+		}
+		var byAccount: [String: [String]] = [:]
+		for message in candidates.prefix(Self.attachmentViewportLimit) {
+			let (account, raw) = owner(of: message.id)
+			byAccount[account, default: []].append(raw)
+		}
+		for (account, rawIDs) in byAccount {
+			for offset in stride(from: 0, to: rawIDs.count, by: Self.attachmentBatchLimit) {
+				guard await waitToPrefetch(in: context) else { return }
+				let now = ContinuousClock.now
+				guard !lockedAccounts.contains(account), !removingAccounts.contains(account), realtime.canReach(account),
+					  (retryDate[account] ?? .distantPast) <= Date(),
+					  attachmentLookupBackoffs[account].map({ $0 <= now }) ?? true,
+					  accountList.contains(where: { $0.id == account }) else { break }
+				let batch = rawIDs.dropFirst(offset).prefix(Self.attachmentBatchLimit).filter { raw in
+					let key = ViewMessageID.make(account: account, message: raw)
+					return attachmentLookupCooldowns[key].map { $0.retry <= now } ?? true
+				}
+				guard !batch.isEmpty else { continue }
+				if await lookupAttachmentNames(batch, account: account, core: core) == false { break }
+			}
+		}
+	}
+
+	private func lookupAttachmentNames(_ ids: [String], account: String, core: MailCore) async -> Bool {
+		let lookup = Task(priority: .utility) { [weak self] in
+			defer { self?.attachmentNameLookup = nil }
+			let names = try? await core.attachmentNames(accountId: account, messageIds: ids)
+			guard let self, self.accountList.contains(where: { $0.id == account }), !self.removingAccounts.contains(account) else { return false }
+			let now = ContinuousClock.now
+			let retry = now + .seconds(60)
+			self.attachmentLookupBackoffs[account] = names == nil ? retry : nil
+			// Core persists checked metadata. Keep recent results in memory as well so scrolling past
+			// the same unnamed attachments does not immediately repeat the local reads.
+			for id in ids {
+				let key = ViewMessageID.make(account: account, message: id)
+				self.attachmentLookupCooldowns[key] = (now, names?[id] == nil ? retry : now + .seconds(300))
+			}
+			let excess = max(0, self.attachmentLookupCooldowns.count - 128)
+			if excess > 0 {
+				let oldest = self.attachmentLookupCooldowns.sorted { $0.value.attempt < $1.value.attempt }.prefix(excess)
+				for (key, _) in oldest { self.attachmentLookupCooldowns.removeValue(forKey: key) }
+			}
+			guard let names else { return false }
+			self.applyAttachmentNames(names, account: account)
+			return true
+		}
+		attachmentNameLookup = lookup
+		return await lookup.value
+	}
+
+	private func learnAttachmentName(from body: MessageDetail, account: String) {
+		guard let name = body.summary.attachmentName,
+			  PreviewText.forMessageList(body.summary.preview, attachmentName: nil).isEmpty else { return }
+		applyAttachmentNames([body.summary.id: name], account: account)
+	}
+
+	private func applyAttachmentNames(_ names: [String: String], account: String) {
+		guard !names.isEmpty, !lockedAccounts.contains(account), !removingAccounts.contains(account),
+			  accountList.contains(where: { $0.id == account }) else { return }
+		func updated(_ rows: [MessageSummary], rawID: (MessageSummary) -> String?) -> [MessageSummary]? {
+			var result: [MessageSummary]?
+			for (index, row) in rows.enumerated() {
+				guard let id = rawID(row), let name = names[id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+					  name.isEmpty ? row.attachmentName == nil : (row.attachmentName != name || !row.hasAttachment),
+					  PreviewText.forMessageList(row.preview, attachmentName: nil).isEmpty else { continue }
+				if result == nil { result = rows }
+				result?[index].attachmentName = name
+				if !name.isEmpty { result?[index].hasAttachment = true }
+			}
+			return result
+		}
+		if let rows = updated(messages, rawID: { message in
+			let owner = owner(of: message.id)
+			return owner.account == account ? owner.message : nil
+		}) { messages = rows }
+		for key in Array(listCache.keys) where key.hasPrefix("\(account)|") {
+			guard let cached = listCache[key], let rows = updated(cached.list, rawID: { $0.id }) else { continue }
+			listCache[key] = (cached.limit, rows, cached.count)
 		}
 	}
 
@@ -2571,12 +3140,18 @@ final class MailStore {
 			opened[id] = m
 			scheduleMarkRead(id)
 		}
-		if let cached = try? core.cachedMessage(accountId: acct, messageId: raw) { detail = Self.tagged(cached, id: id); return }
+		if let cached = try? core.cachedMessage(accountId: acct, messageId: raw) {
+			learnAttachmentName(from: cached, account: acct)
+			detail = Self.tagged(cached, id: id)
+			return
+		}
 		detailTask = Task { [weak self] in
 			do {
-				guard let d = try await self?.loadSelectedBody(raw, account: acct, core: core) else { return }
-				if !Task.isCancelled, self?.lockedAccounts.contains(acct) == false, self?.selectedID == id,
-				   self?.owner(of: id).account == acct { self?.detail = Self.tagged(d, id: id) }
+				guard let self else { return }
+				let body = try await self.loadSelectedBody(raw, account: acct, core: core)
+				self.learnAttachmentName(from: body, account: acct)
+				if !Task.isCancelled, !self.lockedAccounts.contains(acct), self.selectedID == id,
+				   self.owner(of: id).account == acct { self.detail = Self.tagged(body, id: id) }
 			} catch { if !Task.isCancelled { self?.banner = describe(error) } }
 		}
 	}
@@ -2681,6 +3256,9 @@ final class MailStore {
 			} catch { banner = describe(error) }
 		}
 		guard !completed.isEmpty else { return }
+		for item in completed {
+			if case .mailbox = item.after { serverSearchHits[item.account]?[item.rawID]?.mailboxOverride = nil }
+		}
 		if let manager {
 			let undo = completed.map(\.inverse)
 			manager.registerUndo(withTarget: self) { [weak manager] store in
@@ -2696,9 +3274,6 @@ final class MailStore {
 			let candidates = (Array(messages.suffix(from: i + 1)) + messages.prefix(i).reversed())
 				.map(\.id).filter { !affected.contains(qualifiedID($0)) }
 			selectionRecovery = (anchor, candidates)
-		}
-		if let hits = serverHits {
-			serverHits = (hits.query, hits.list.filter { !affected.contains(qualifiedID($0.id)) })
 		}
 		invalidateCaches()
 		reload()
@@ -2734,153 +3309,179 @@ final class MailStore {
 	func archive(ids: [String]) { moveToRole(ids, role: "archive", name: "Archive") }
 	func junk(ids: [String]) { moveToRole(ids, role: "junk", name: "Move to Spam") }
 
-	struct TrashFolder: Identifiable, Hashable {
+	struct CleanupFolder: Identifiable, Hashable {
 		let accountID: String
 		let mailboxID: String
 		let name: String
+		let role: CleanupFolderRole
 		var id: String { ViewMessageID.make(account: accountID, message: mailboxID) }
 	}
 
-	struct TrashDeletion {
+	struct FolderCleanup {
 		enum Action {
-			case emptyFolder, emptyAll, deleteMessages
+			case emptyFolder(CleanupFolderRole), emptyAll(CleanupFolderRole), deleteMessages
 
 			var label: String {
 				switch self {
-				case .emptyFolder: "Empty Trash"
-				case .emptyAll: "Empty All Trash"
+				case .emptyFolder(let role): role.emptyLabel
+				case .emptyAll(let role): role.emptyAllLabel
 				case .deleteMessages: "Delete Permanently"
 				}
 			}
 		}
 
 		struct Batch {
-			let folder: TrashFolder
+			let folder: CleanupFolder
 			let ids: [String]
 		}
 
 		let batches: [Batch]
 		let action: Action
 		var count: Int { batches.reduce(0) { $0 + $1.ids.count } }
+		var movesToTrash: Bool {
+			switch action {
+			case .emptyFolder(.spam), .emptyAll(.spam): true
+			default: false
+			}
+		}
+		var confirmationLabel: String { movesToTrash ? "Move to Trash" : action.label }
+		var explanation: String {
+			if movesToTrash { return count == 1 ? "1 message will move to Trash." : "\(count) messages will move to Trash." }
+			let message = count == 1 ? "1 message will be permanently deleted." : "\(count) messages will be permanently deleted."
+			return message + " You can’t undo this."
+		}
 		var folderNames: String { batches.map(\.folder.name).joined(separator: "\n") }
 	}
 
-	var trashConfirmation: TrashDeletion?
-	private(set) var trashBusy = false
+	var cleanupConfirmation: FolderCleanup?
+	private(set) var cleanupBusy = false
 
-	/// Trash folders in the current scope, independent of the list's unread and search filters.
-	var trashFolders: [TrashFolder] {
+	/// Folders eligible for bulk cleanup in the current scope, independent of the list's unread and search filters.
+	var cleanupFolders: [CleanupFolder] {
+		guard activeViewID == nil || activeView != nil else { return [] }
+		_ = mailRevision
 		switch sidebar {
 		case .mailbox(let id):
 			let key = ViewMessageID.split(id)
 			let owner = key.account ?? accountID
-			return mailboxes(of: owner).first { $0.id == key.message }
-				.flatMap { trashFolder($0, accountID: owner) }.map { [$0] } ?? []
-		case .allTrash:
+			guard let box = mailboxes(of: owner).first(where: { $0.id == key.message }) else { return [] }
+			if let view = loadView {
+				guard Self.isMember(box, of: owner, in: view) else { return [] }
+			} else {
+				guard owner == accountID, scopeInbox == nil || box.parentId == scopeInbox?.id else { return [] }
+			}
+			return cleanupFolder(box, accountID: owner).map { [$0] } ?? []
+		case .allTrash, .allJunk:
+			let role = sidebar == .allJunk ? "junk" : "trash"
 			if let view = loadView {
 				return view.accountIDs.flatMap { id in
-					mailboxes(of: id).filter { Self.isMember($0, of: id, in: view) }.compactMap { trashFolder($0, accountID: id) }
+					mailboxes(of: id).filter { $0.role == role && Self.isMember($0, of: id, in: view) }.compactMap { cleanupFolder($0, accountID: id) }
 				}
 			}
 			let scope = scopeInbox?.id
-			return mailboxes.filter { scope == nil || $0.parentId == scope }
-				.compactMap { trashFolder($0, accountID: accountID) }
+			return mailboxes.filter { $0.role == role && (scope == nil || $0.parentId == scope) }
+				.compactMap { cleanupFolder($0, accountID: accountID) }
 		default:
 			return []
 		}
 	}
 
-	private func trashFolder(_ mailbox: Mailbox, accountID: String) -> TrashFolder? {
-		guard mailbox.role == "trash", let owner = accountList.first(where: { $0.id == accountID }) else { return nil }
+	private func cleanupFolder(_ mailbox: Mailbox, accountID: String) -> CleanupFolder? {
+		guard let role = CleanupFolderRole(mailboxRole: mailbox.role), !lockedAccounts.contains(accountID), let owner = accountList.first(where: { $0.id == accountID }) else { return nil }
 		let parent = mailboxes(of: accountID).first { $0.id == mailbox.parentId }
 		let address = parent?.isAccount == true ? parent?.inboxEmail ?? owner.email : owner.email
 		let name = parent?.isAccount == true ? parent.map(label) ?? accountName(owner) : accountName(owner)
-		return TrashFolder(accountID: accountID, mailboxID: mailbox.id, name: name == address ? address : "\(name) (\(address))")
+		return CleanupFolder(accountID: accountID, mailboxID: mailbox.id, name: name == address ? address : "\(name) (\(address))", role: role)
 	}
 
-	func prepareEmptyTrash(_ folders: [TrashFolder]) {
-		let scope = Set(trashFolders.map(\.id))
-		guard !trashBusy, trashConfirmation == nil, let core, let first = folders.first,
-			  folders.allSatisfy({ scope.contains($0.id) }) else { return }
-		trashBusy = true
+	func prepareFolderCleanup(_ folders: [CleanupFolder]) {
+		let scope = Set(cleanupFolders)
+		guard !cleanupBusy, cleanupConfirmation == nil, let core, let first = folders.first,
+			  folders.allSatisfy({ scope.contains($0) && $0.role == first.role }), Set(folders).count == folders.count else { return }
+		cleanupBusy = true
 		Task {
-			defer { trashBusy = false }
-			var batches: [TrashDeletion.Batch] = []
+			defer { cleanupBusy = false }
+			var batches: [FolderCleanup.Batch] = []
 			for folder in folders {
-				guard Set(trashFolders.map(\.id)) == scope else { return }
+				guard Set(cleanupFolders) == scope else { return }
 				do {
-					let ids = try await core.trashMessageIds(accountId: folder.accountID, mailboxId: folder.mailboxID)
+					let ids = try await core.cleanupMessageIds(accountId: folder.accountID, mailboxId: folder.mailboxID, role: folder.role)
 					batches.append(.init(folder: folder, ids: ids))
 				} catch {
-					if Set(trashFolders.map(\.id)) == scope {
-						banner = "Couldn’t check Trash for \(folder.name). \(describe(error))"
+					if Set(cleanupFolders) == scope {
+						banner = "Couldn’t check \(folder.role.title) for \(folder.name). \(describe(error))"
 					}
 					return
 				}
 			}
-			guard Set(trashFolders.map(\.id)) == scope else { return }
+			guard Set(cleanupFolders) == scope else { return }
 			let all = folders.count > 1
-			let confirmation = TrashDeletion(batches: batches, action: all ? .emptyAll : .emptyFolder)
+			let confirmation = FolderCleanup(batches: batches, action: all ? .emptyAll(first.role) : .emptyFolder(first.role))
 			if confirmation.count == 0 {
-				showToast(all ? "All Trash folders are empty" : "Trash is empty", detail: all ? "" : first.name, icon: .trash)
+				showToast(all ? "All \(first.role.title) folders are empty" : "\(first.role.title) is empty", detail: all ? "" : first.name, icon: .trash)
 			} else {
-				trashConfirmation = confirmation
+				cleanupConfirmation = confirmation
 			}
 		}
 	}
 
 	func trash(ids: [String]) {
 		guard let core, !ids.isEmpty else { return }
-		var folders: [TrashFolder] = []
-		var messagesByFolder: [TrashFolder: [String]] = [:]
+		var folders: [CleanupFolder] = []
+		var messagesByFolder: [CleanupFolder: [String]] = [:]
 		for id in ids {
 			let (account, raw) = owner(of: id)
 			guard let message = try? core.messageSummary(accountId: account, messageId: raw),
 				  let mailbox = mailboxes(of: account).first(where: { $0.id == message.mailboxId }),
-				  let folder = trashFolder(mailbox, accountID: account) else {
+				  mailbox.role == "trash", let folder = cleanupFolder(mailbox, accountID: account) else {
 				moveToTrash(ids: ids)
 				return
 			}
 			if messagesByFolder[folder] == nil { folders.append(folder) }
 			messagesByFolder[folder, default: []].append(message.id)
 		}
-		guard !trashBusy, trashConfirmation == nil else { return }
-		trashConfirmation = TrashDeletion(
+		guard !cleanupBusy, cleanupConfirmation == nil else { return }
+		cleanupConfirmation = FolderCleanup(
 			batches: folders.map { .init(folder: $0, ids: messagesByFolder[$0, default: []]) }, action: .deleteMessages)
 	}
 
-	func confirmTrashDeletion(_ confirmation: TrashDeletion) {
-		guard !trashBusy, let core else { return }
-		trashConfirmation = nil
-		trashBusy = true
+	func confirmFolderCleanup(_ confirmation: FolderCleanup) {
+		guard !cleanupBusy, let core else { return }
+		cleanupConfirmation = nil
+		cleanupBusy = true
 		Task {
-			var deleted = Set<String>()
+			var completed = Set<String>()
 			var accounts = Set<String>()
 			defer {
-				if !deleted.isEmpty { refreshAfterEdit(affected: deleted) }
-				trashBusy = false
+				if !completed.isEmpty { refreshAfterEdit(affected: completed) }
+				cleanupBusy = false
 				for id in accounts { sync(accountID: id, core: core, quick: false) }
 			}
 			do {
 				for batch in confirmation.batches where !batch.ids.isEmpty {
 					let folder = batch.folder
-					guard accountList.contains(where: { $0.id == folder.accountID }),
+					guard !lockedAccounts.contains(folder.accountID), accountList.contains(where: { $0.id == folder.accountID }),
 						  !removingAccounts.contains(folder.accountID) else { throw CoreError.InvalidInput(message: "This account is no longer signed in.") }
 					accounts.insert(folder.accountID)
-					let result = try await core.deleteFromTrash(accountId: folder.accountID, mailboxId: folder.mailboxID, messageIds: batch.ids)
-					deleted.formUnion(result.deletedIds.map { ViewMessageID.make(account: folder.accountID, message: $0) })
+					let result = try await core.emptyConfirmedFolder(accountId: folder.accountID, mailboxId: folder.mailboxID, role: folder.role, messageIds: batch.ids)
+					completed.formUnion(result.completedIds.map { ViewMessageID.make(account: folder.accountID, message: $0) })
 					if let error = result.error { throw CoreError.Server(message: error) }
 				}
-				if deleted.count == confirmation.count {
-					let title = deleted.count == 1 ? "Message deleted" : "\(deleted.count) messages deleted"
-					let detail = confirmation.action == .emptyFolder ? confirmation.folderNames : ""
+				if completed.count == confirmation.count {
+					let title = confirmation.movesToTrash
+						? (completed.count == 1 ? "Message moved to Trash" : "\(completed.count) messages moved to Trash")
+						: (completed.count == 1 ? "Message deleted" : "\(completed.count) messages deleted")
+					let detail = confirmation.batches.count == 1 ? confirmation.folderNames : ""
 					showToast(title, detail: detail, icon: .trash)
 				} else {
-					banner = "Deleted \(deleted.count) of \(confirmation.count) messages. The rest are no longer in Trash."
+					banner = confirmation.movesToTrash
+						? "Moved \(completed.count) of \(confirmation.count) messages to Trash. The rest are no longer in Spam."
+						: "Deleted \(completed.count) of \(confirmation.count) messages. The rest are no longer in Trash."
 				}
 			} catch {
-				let progress = deleted.isEmpty ? "" : " Deleted \(deleted.count) of \(confirmation.count) messages."
-				banner = "Couldn’t finish deleting from Trash.\(progress) \(describe(error))"
+				let reason = confirmation.movesToTrash ? "Couldn’t finish moving spam to Trash." : "Couldn’t finish deleting from Trash."
+				let progress = completed.isEmpty ? "" : " Completed \(completed.count) of \(confirmation.count) messages."
+				banner = "\(reason)\(progress) \(describe(error))"
 			}
 		}
 	}
@@ -3332,16 +3933,6 @@ final class MailStore {
 		let accountID: String
 		let date: Date
 	}
-
-	/// A dropdown drawn by the window's root view, above every pane (including web views), with its
-	/// bottom edge on top of `anchor`, a frame in the "mailflareRoot" coordinate space.
-	struct OverlayMenu {
-		var anchor: CGRect
-		var content: AnyView
-		var dismiss: () -> Void
-	}
-
-	var overlayMenu: OverlayMenu?
 
 	private struct PendingReply {
 		let messageKey: String

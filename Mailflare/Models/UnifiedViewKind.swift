@@ -1,4 +1,5 @@
 import SwiftUI
+import MailflareCore
 
 /// A cross-account view the sidebar's Unified section can list.
 enum UnifiedViewKind: String, CaseIterable, Identifiable {
@@ -8,7 +9,7 @@ enum UnifiedViewKind: String, CaseIterable, Identifiable {
 	var title: String {
 		switch self {
 		case .today: "Today"
-		case .inbox: "Inboxes"
+		case .inbox: "Inbox"
 		case .drafts: "Drafts"
 		case .sent: "Sent"
 		case .starred: "Starred"
@@ -43,4 +44,19 @@ enum UnifiedViewKind: String, CaseIterable, Identifiable {
 	}
 	/// Folded under More unless the setting lists everything.
 	var lessUsed: Bool { self == .archive || self == .spam || self == .trash }
+}
+
+
+extension CleanupFolderRole {
+	init?(mailboxRole: String?) {
+		switch mailboxRole {
+		case "trash": self = .trash
+		case "junk": self = .spam
+		default: return nil
+		}
+	}
+
+	var title: String { self == .spam ? "Spam" : "Trash" }
+	var emptyLabel: String { self == .spam ? "Empty Spam" : "Empty Trash" }
+	var emptyAllLabel: String { self == .spam ? "Empty All Spam" : "Empty All Trash" }
 }

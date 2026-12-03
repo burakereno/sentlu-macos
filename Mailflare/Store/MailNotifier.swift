@@ -70,7 +70,13 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 	private static let individualLimit = 3
 	private static let freshness: TimeInterval = 24 * 60 * 60
 
-	override init() {
+	@ObservationIgnored private let readAuthorization: () async -> UNAuthorizationStatus
+	@ObservationIgnored private let submit: (UNNotificationRequest) -> Void
+
+	init(readAuthorization: @escaping () async -> UNAuthorizationStatus = { await UNUserNotificationCenter.current().notificationSettings().authorizationStatus },
+		 submit: @escaping (UNNotificationRequest) -> Void = { UNUserNotificationCenter.current().add($0) }) {
+		self.readAuthorization = readAuthorization
+		self.submit = submit
 		super.init()
 		center.delegate = self
 		center.setNotificationCategories([MailNotificationAction.category])
@@ -117,7 +123,7 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 	// MARK: Permission
 
 	func refreshAuthorization() async {
-		authorization = await center.notificationSettings().authorizationStatus
+		authorization = await readAuthorization()
 	}
 
 	func requestAuthorization() async {
@@ -135,15 +141,20 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 
 	// MARK: New mail
 
-	func process(accountID: String, inbox: [MessageSummary], accountLabel: String?) {
+	func seed(accountID: String, inbox: [MessageSummary]) {
+		if known[accountID] == nil { known[accountID] = Set(inbox.map(\.id)) }
+	}
+
+	func newMessages(accountID: String, inbox: [MessageSummary]) -> [MessageSummary] {
 		let ids = Set(inbox.map(\.id))
-		guard let previous = known[accountID] else { known[accountID] = ids; return }
-		known[accountID] = ids
-		// The inbox was recorded above either way, so unmuting later announces only mail that arrives after.
-		guard NotificationSettings.flag(NotificationSettings.enabledKey), canPost, notifies(accountID) else { return }
+		let previous = known.updateValue(ids, forKey: accountID)
+		guard let previous, NotificationSettings.flag(NotificationSettings.enabledKey), canPost, notifies(accountID) else { return [] }
 		let cutoff = Date().addingTimeInterval(-Self.freshness)
-		let fresh = inbox.filter { !previous.contains($0.id) && !$0.seen && $0.date > cutoff }
-		guard !fresh.isEmpty else { return }
+		return inbox.filter { !previous.contains($0.id) && !$0.seen && $0.date > cutoff }
+	}
+
+	func deliver(_ fresh: [MessageSummary], accountID: String, accountLabel: String?) {
+		guard !fresh.isEmpty, NotificationSettings.flag(NotificationSettings.enabledKey), canPost, notifies(accountID) else { return }
 		if fresh.count > Self.individualLimit {
 			post(id: "summary-\(accountID)-\(Int(Date().timeIntervalSince1970))", accountID: accountID, messageID: nil,
 				title: "\(fresh.count) new messages", body: accountLabel ?? "", accountLabel: nil)
@@ -171,7 +182,7 @@ final class MailNotifier: NSObject, UNUserNotificationCenterDelegate {
 			content.userInfo = ["account": accountID, "summary": true]
 		}
 		if NotificationSettings.flag(NotificationSettings.soundKey) { content.sound = .default }
-		center.add(UNNotificationRequest(identifier: accountID + "\n" + id, content: content, trigger: nil))
+		submit(UNNotificationRequest(identifier: accountID + "\n" + id, content: content, trigger: nil))
 	}
 
 	/// Takes a message's notification away once it has been read.

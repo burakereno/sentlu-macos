@@ -15,7 +15,7 @@ struct RootView: View {
 					AppTheme.background
 					if !store.unavailableKeychains.isEmpty && store.reauthenticationAccount == nil {
 						VStack(spacing: 14) {
-							Image(systemName: "lock").font(.title)
+							HIcon(.lock, size: 26)
 							Text("Unlock your keychain to open your mail.")
 							Button("Try Again") { store.retryKeychainAccess() }
 						}
@@ -70,19 +70,30 @@ private struct MovableByBackground: NSViewRepresentable {
 /// one rounded card set into it for the message list and the reader.
 struct ContentView: View {
 	@Environment(MailStore.self) private var store
+
+	var body: some View {
+		GeometryReader { proxy in
+			MailPanes(windowWidth: proxy.size.width)
+				.frame(width: proxy.size.width, height: proxy.size.height)
+		}
+		.environment(\.messageAvatars, store.settingsPage == nil ? store.messageAvatarDirectory : MessageAvatarDirectory())
+	}
+}
+
+private struct MailPanes: View {
+	let windowWidth: CGFloat
+	@Environment(MailStore.self) private var store
 	@State private var isSidebarVisible = true
 	/// Whether the sidebar was showing when the assistant expanded, so shrinking it brings it back.
 	@State private var sidebarBeforeExpand: Bool?
-	@State private var windowWidth: CGFloat = 0
 	/// The sidebar shown over the content, when the window is too narrow to dock it.
 	@State private var drawerOpen = false
 	@AppStorage("listWidth") private var listWidth: Double = 330
 	@AppStorage("sidebarWidth") private var sidebarWidth: Double = 264
 	@AppStorage(NotificationSettings.enabledKey) private var notificationsOn = true
-	@State private var listWidthAtDragStart: Double?
-	@State private var sidebarWidthAtDragStart: Double?
+	@State private var liveListWidth: CGFloat?
+	@State private var liveSidebarWidth: CGFloat?
 	@FocusState private var searchFocused: Bool
-	@State private var moreOpen = false
 	@Environment(\.undoManager) private var undoManager
 	@Environment(\.colorScheme) private var colorScheme
 	@AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
@@ -90,23 +101,10 @@ struct ContentView: View {
 	/// Dark Glass: the columns stay light inside the dark window.
 	private var columnScheme: ColorScheme? { (AppAppearance(rawValue: appearance) ?? .system).lightColumns ? .light : nil }
 
-	/// The window's own width is what the columns are laid out for. It is read from a reader that sits
-	/// outside the content: the content's own size cannot be used, because it can never be less than
-	/// its columns need, so a window narrower than that would be measured as wide as the columns.
 	var body: some View {
-		GeometryReader { proxy in
-			mainContent
-				.frame(width: proxy.size.width, height: proxy.size.height)
-				.onChange(of: undoManager, initial: true) { _, manager in store.mailUndoManager = manager }
-				.onChange(of: proxy.size.width, initial: true) { _, width in windowWidth = width }
-		}
-	}
-
-	@ViewBuilder
-	private var mainContent: some View {
 		@Bindable var store = store
 		let inset = WindowChromeMetrics.cardInset
-		let total = windowWidth > 0 ? windowWidth : 1180
+		let total = windowWidth
 		let expanded = store.chatFillsWindow && layout.chatDocked
 		// Expanded, the sidebar can stay beside the assistant; the toggle shows and hides it.
 		let sideDocked = sidebarDocked
@@ -123,10 +121,8 @@ struct ContentView: View {
 						.frame(width: sideW)
 						// A grab handle on the sidebar's trailing edge, over its empty gutter.
 						.overlay(alignment: .trailing) {
-							ResizeHandle { translation in
-								if sidebarWidthAtDragStart == nil { sidebarWidthAtDragStart = sidebarWidth }
-								sidebarWidth = min(380, max(220, (sidebarWidthAtDragStart ?? sidebarWidth) + Double(translation)))
-							} onEnded: { sidebarWidthAtDragStart = nil }
+							resizeHandle("Sidebar", $sidebarWidth, live: $liveSidebarWidth, limits: sidebarLimits)
+								.frame(width: PaneResizeHandle.grabWidth)
 						}
 						.transition(.move(edge: .leading).combined(with: .opacity))
 				}
@@ -158,14 +154,26 @@ struct ContentView: View {
 		.background { ZStack { WindowVibrancy(); AppTheme.chrome } }
 		.overlay(alignment: .topLeading) { sidebarDrawer }
 		.overlay(alignment: .topTrailing) { floatingChat }
+		.overlay(alignment: .top) {
+			TitlebarDragRegion()
+				.frame(height: WindowChromeMetrics.titlebarHeight)
+				.accessibilityHidden(true)
+		}
 		.overlay(alignment: .topLeading) { titlebarLeading }
-		.overlay(alignment: .topLeading) { if store.settingsPage == nil && !store.chatFillsWindow && (narrowChat || !(layout.single && store.selectedID != nil)) { titlebarSearch } }
-		.overlay(alignment: .topTrailing) { if store.settingsPage == nil && !store.chatFillsWindow { titlebarTrailing } }
-		.overlay(alignment: .topTrailing) { if store.ai.isConfigured { assistantToggle } }
+		.overlay(alignment: .topTrailing) {
+			HStack(spacing: 8) {
+				if showsMailControls && store.selectedMessage != nil && store.multiSelection.isEmpty { messageActions }
+				if store.ai.isConfigured { assistantToggle }
+				if showsMailControls { titlebarSearch }
+			}
+			.padding(.trailing, WindowChromeMetrics.titlebarInset)
+			.frame(height: WindowChromeMetrics.titlebarHeight)
+		}
 		.animation(.easeInOut(duration: 0.2), value: store.chatOpen)
 		.animation(.easeInOut(duration: 0.28), value: store.chatExpanded)
 		.animation(.easeInOut(duration: 0.2), value: isSidebarVisible)
 
+		.onChange(of: undoManager, initial: true) { _, manager in store.mailUndoManager = manager }
 		.onChange(of: store.chatFillsWindow) { _, fills in
 			// Expanding pushes every column aside, the sidebar too; the toggle can bring it back.
 			if fills {
@@ -180,10 +188,19 @@ struct ContentView: View {
 		.onChange(of: layout.showSidebar) { _, docked in if docked { drawerOpen = false } }
 		.onChange(of: store.sidebar) { _, _ in drawerOpen = false }
 		.onChange(of: store.settingsPage) { _, _ in drawerOpen = false }
+		.background {
+			if showsMailControls {
+				Button("") {
+					if layout.single && store.selectedID != nil { store.select(nil) }
+					searchFocused = true
+				}
+				.keyboardShortcut("f", modifiers: [.command, .option])
+				.frame(width: 0, height: 0)
+				.opacity(0)
+				.accessibilityHidden(true)
+			}
+		}
 		.ignoresSafeArea()
-		.coordinateSpace(name: "mailflareRoot")
-		// Dropdowns that must sit above every pane, web views included.
-		.overlay(alignment: .topLeading) { if let menu = store.overlayMenu { OverlayMenuHost(menu: menu) } }
 		// Keep the window buttons aligned with our controls in the unified toolbar.
 		.toolbar {
 			if #available(macOS 26.0, *) {
@@ -205,20 +222,22 @@ struct ContentView: View {
 		.sheet(item: $store.customTabEditor) { tab in
 			CustomTabEditor(tab: tab, isNew: !store.customTabs.contains { $0.id == tab.id })
 		}
-		.alert(store.trashConfirmation.map { "\($0.action.label)?" } ?? "",
-			   isPresented: Binding(get: { store.trashConfirmation != nil }, set: { if !$0 { store.trashConfirmation = nil } }),
-			   presenting: store.trashConfirmation) { confirmation in
+		.alert(store.cleanupConfirmation.map { "\($0.action.label)?" } ?? "",
+			   isPresented: Binding(get: { store.cleanupConfirmation != nil }, set: { if !$0 { store.cleanupConfirmation = nil } }),
+			   presenting: store.cleanupConfirmation) { confirmation in
 			Button("Cancel", role: .cancel) {}
-			Button(confirmation.action.label, role: .destructive) {
-				store.confirmTrashDeletion(confirmation)
+			Button(confirmation.confirmationLabel, role: .destructive) {
+				store.confirmFolderCleanup(confirmation)
 			}
 		} message: { confirmation in
-			let count = confirmation.count
-			Text("\(confirmation.folderNames)\n\n\(count == 1 ? "1 message will be permanently deleted." : "\(count) messages will be permanently deleted.") You can’t undo this.")
+			Text("\(confirmation.folderNames)\n\n\(confirmation.explanation)")
 		}
 		.onChange(of: store.sidebar) { _, _ in store.sidebarChanged() }
 		.onChange(of: store.unreadOnly) { _, _ in store.reload() }
-		.onChange(of: store.searchText) { _, _ in store.searchChanged() }
+		.onChange(of: store.searchText) { _, text in
+			if layout.single && searchFocused && !text.isEmpty && store.selectedID != nil { store.select(nil) }
+			store.searchChanged()
+		}
 		.overlay(alignment: .top) {
 			if let banner = store.banner {
 				BannerView(title: banner) { store.banner = nil }
@@ -256,36 +275,41 @@ struct ContentView: View {
 	/// Below this width, with the assistant open, the window holds the assistant and one other column.
 	private static let chatSingleBelow: CGFloat = 1008
 
-	/// The window is narrow with the assistant docked: a single column (the list, or the open message)
-	/// beside it, and the back button next to the search field.
-	private var narrowChat: Bool { layout.single && layout.chatDocked }
-
 	private static let sidebarMin: CGFloat = 220
+	private static let sidebarMax: CGFloat = 380
 	private static let listMin: CGFloat = 280
 	private static let readerMin: CGFloat = 320
 
 	private var layout: PaneLayout { computeLayout(sidebar: isSidebarVisible) }
 
-	private func computeLayout(sidebar wantSidebar: Bool) -> PaneLayout {
-		let width = windowWidth > 0 ? windowWidth : 1180
+	private var mailPaneWidth: CGFloat {
+		let width = windowWidth
 		let chat = store.chatVisible ? AIChatPanel.width + WindowChromeMetrics.cardInset : 0
-		let space = width - WindowChromeMetrics.cardInset * 2 - Self.readerMin - chat
-		let s = CGFloat(sidebarWidth), l = CGFloat(listWidth)
+		return width - chat
+	}
+
+	/// With the sidebar docked, the mail card has only its trailing inset.
+	private var sidebarAndListSpace: CGFloat {
+		mailPaneWidth - WindowChromeMetrics.cardInset - PaneResizeHandle.ruleWidth - Self.readerMin
+	}
+
+	private func computeLayout(sidebar wantSidebar: Bool) -> PaneLayout {
+		let width = windowWidth
+		let space = sidebarAndListSpace
+		let s = dockedSidebarW, l = liveListWidth ?? listWidth
 		// Too narrow for the list and the message beside the assistant: one column, then the assistant.
 		// Where even that column would be squeezed, the assistant floats over it as before.
 		if store.chatVisible && width < Self.chatSingleBelow {
-			let column = width - WindowChromeMetrics.cardInset * 2 - chat
+			let column = mailPaneWidth - WindowChromeMetrics.cardInset * 2
 			return PaneLayout(showSidebar: false, sidebarW: s, showList: false, listW: 0, chatDocked: column >= Self.readerMin)
 		}
 		if wantSidebar, space >= Self.sidebarMin + Self.listMin {
-			if s + l <= space { return PaneLayout(showSidebar: true, sidebarW: s, showList: true, listW: l, chatDocked: true) }
-			let slack = (s - Self.sidebarMin) + (l - Self.listMin)
-			let t = slack > 0 ? min(1, (space - Self.sidebarMin - Self.listMin) / slack) : 0
-			return PaneLayout(showSidebar: true, sidebarW: Self.sidebarMin + (s - Self.sidebarMin) * t,
-							  showList: true, listW: Self.listMin + (l - Self.listMin) * t, chatDocked: true)
+			let sidebar = min(s, space - Self.listMin)
+			return PaneLayout(showSidebar: true, sidebarW: sidebar, showList: true, listW: listLimits(available: space - sidebar).clamping(l), chatDocked: true)
 		}
-		if space >= Self.listMin {
-			return PaneLayout(showSidebar: false, sidebarW: s, showList: true, listW: min(l, space), chatDocked: true)
+		let listSpace = space - WindowChromeMetrics.cardInset
+		if listSpace >= Self.listMin {
+			return PaneLayout(showSidebar: false, sidebarW: s, showList: true, listW: listLimits(available: listSpace).clamping(l), chatDocked: true)
 		}
 		return PaneLayout(showSidebar: false, sidebarW: s, showList: false, listW: 0, chatDocked: false)
 	}
@@ -299,8 +323,24 @@ struct ContentView: View {
 		return layout.showSidebar
 	}
 
-	private var dockedSidebarW: CGFloat {
-		store.chatFillsWindow && layout.chatDocked ? min(380, max(220, CGFloat(sidebarWidth))) : layout.sidebarW
+	private var sidebarLimits: ClosedRange<CGFloat> {
+		let available = store.chatFillsWindow ? Self.sidebarMax : sidebarAndListSpace - Self.listMin
+		return Self.sidebarMin...min(Self.sidebarMax, max(Self.sidebarMin, available))
+	}
+
+	private var dockedSidebarW: CGFloat { sidebarLimits.clamping(liveSidebarWidth ?? sidebarWidth) }
+
+	private func listLimits(available: CGFloat) -> ClosedRange<CGFloat> {
+		Self.listMin...min(520, max(Self.listMin, available))
+	}
+
+	private func resizeHandle(_ label: String, _ preference: Binding<Double>, live: Binding<CGFloat?>, limits: ClosedRange<CGFloat>) -> some View {
+		PaneResizeHandle(label: label, width: limits.clamping(live.wrappedValue ?? preference.wrappedValue),
+						 limits: limits, preview: { live.wrappedValue = $0 }) { width in
+			if let width { preference.wrappedValue = width }
+			live.wrappedValue = nil
+		}
+		.onDisappear { live.wrappedValue = nil }
 	}
 
 	/// Docks or undocks the sidebar when it fits; otherwise slides it over the content and back.
@@ -326,7 +366,7 @@ struct ContentView: View {
 			ZStack(alignment: .topLeading) {
 				Color.black.opacity(0.001).contentShape(Rectangle())
 					.onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { drawerOpen = false } }
-				SidebarView()
+				SidebarView(onOpenItem: { drawerOpen = false })
 					.frame(width: min(CGFloat(sidebarWidth), max(200, windowWidth - 60)))
 					.frame(maxHeight: .infinity)
 					.background { ZStack { Rectangle().fill(.regularMaterial); AppTheme.chrome } }
@@ -356,24 +396,33 @@ struct ContentView: View {
 		Group {
 			if let page = store.settingsPage {
 				SettingsView(page: page)
-			} else if layout.single {
-				// One column: the list until a message is chosen, then the message.
-				if store.selectedID == nil { MessageListView() } else { ReaderView() }
 			} else {
+				let panes = layout
 				HStack(spacing: 0) {
-					MessageListView()
-						.frame(width: layout.listW)
-					PaneDivider { translation in
-						if listWidthAtDragStart == nil { listWidthAtDragStart = listWidth }
-						listWidth = min(520, max(280, (listWidthAtDragStart ?? listWidth) + Double(translation)))
-					} onEnded: { listWidthAtDragStart = nil }
-					ReaderView()
-						.frame(minWidth: Self.readerMin, maxWidth: .infinity)
+					// Keep the surviving column mounted when live window resize crosses a breakpoint.
+					if !panes.single || store.selectedID == nil {
+						MessageListView()
+							.frame(width: panes.single ? nil : panes.listW)
+					}
+					if !panes.single {
+						Rectangle().fill(AppTheme.cardStroke).frame(width: PaneResizeHandle.ruleWidth)
+					}
+					if !panes.single || store.selectedID != nil {
+						ReaderView()
+							.frame(minWidth: Self.readerMin, maxWidth: .infinity)
+					}
+				}
+				.overlay(alignment: .leading) {
+					if !panes.single {
+						let available = sidebarAndListSpace - (panes.showSidebar ? panes.sidebarW : WindowChromeMetrics.cardInset)
+						resizeHandle("Messages", $listWidth, live: $liveListWidth, limits: listLimits(available: available))
+							.frame(width: PaneResizeHandle.grabWidth)
+							.offset(x: panes.listW + (PaneResizeHandle.ruleWidth - PaneResizeHandle.grabWidth) / 2)
+					}
 				}
 			}
 		}
 		.environment(\.colorScheme, columnScheme ?? colorScheme)
-		.environment(\.messageAvatars, store.settingsPage == nil ? store.messageAvatarDirectory : MessageAvatarDirectory())
 		.background(store.settingsPage == nil ? AppTheme.mailBackground : AppTheme.background)
 		// One loader bar along the top of the card: syncing, or a message body loading.
 		.overlay(alignment: .top) {
@@ -403,71 +452,58 @@ struct ContentView: View {
 		let size = TitlebarIconButton.size, step = TitlebarIconButton.size + 3.5
 		let toggleX = docked ? max(0, dockedSidebarW - SidebarView.gutter - size) : WindowChromeMetrics.sidebarToggleLeading
 		let warningX = docked ? toggleX - step : toggleX + step
-		let backX = toggleX + step + (warns && !docked ? step : 0)
 		return ZStack(alignment: .topLeading) {
 			if warns { warning.offset(x: warningX) }
 			toggle.offset(x: toggleX)
 			// Narrow windows show one column at a time; this goes from the message back to the list.
-			if layout.single && !narrowChat && store.selectedID != nil && store.settingsPage == nil {
+			if layout.single && store.selectedID != nil && store.settingsPage == nil && !store.chatFillsWindow {
 				TitlebarIconButton(icon: .arrowLeft, help: "Back to messages") { store.select(nil) }
-					.offset(x: backX)
+					.offset(x: compactBackLeading)
 			}
 		}
 		.animation(.easeInOut(duration: 0.2), value: docked)
-		.padding(.top, WindowChromeMetrics.titlebarRowCenter - TitlebarIconButton.size / 2)
+		.frame(height: WindowChromeMetrics.titlebarHeight)
 	}
 
-	/// The search field, always shown over the message list and aligned with its leading edge.
-	/// With the sidebar hidden it starts past the sidebar toggle instead.
+	private var showsMailControls: Bool { store.settingsPage == nil && !store.chatFillsWindow }
+
+	private var searchWidth: CGFloat { min(330, max(205, windowWidth * 0.26)) }
+
 	private var titlebarSearch: some View {
 		@Bindable var store = store
-		let leading = searchLeading
-		let backShown = narrowChat && store.selectedID != nil
-		// One column: the field runs to the window's edge, less the assistant button; beside the
-		// assistant, to the column's edge. With a message open it leaves room for the back button
-		// and for the message's actions.
-		let listEnd = layout.showList ? (layout.showSidebar ? layout.sidebarW : 0) + layout.listW
-			: (narrowChat ? narrowColumnEnd : windowWidth - 56)
-		let width = backShown ? Self.narrowSearchWidth : max(120, listEnd - leading)
-		let field = HStack(spacing: 6) {
-			HIcon(.search, size: 14).foregroundStyle(.secondary)
-			TextField("Search", text: $store.searchText)
+		let scope = store.searchScopeLabel
+		return HStack(spacing: 6) {
+			HIcon(.search, size: 14).foregroundStyle(.secondary).accessibilityHidden(true)
+			TextField("Search Messages", text: $store.searchText)
 				.textFieldStyle(.plain).font(Typography.body)
 				.focused($searchFocused)
+				.accessibilityHint(Text(scope))
 				.onExitCommand { store.searchText = ""; searchFocused = false }
+			Text(scope)
+				.font(Typography.meta)
+				.foregroundStyle(.secondary)
+				.lineLimit(1)
+				.truncationMode(.middle)
+				.frame(maxWidth: searchWidth * 0.4, alignment: .trailing)
+				.help(store.searchScopeHelp)
 			if !store.searchText.isEmpty {
 				Button { store.searchText = "" } label: { HIcon(.close, size: 12) }
 					.buttonStyle(.light).foregroundStyle(.secondary)
+					.accessibilityLabel("Clear Search")
 			}
 		}
 		.padding(.horizontal, 10)
-		.frame(width: width, height: 28)
+		.frame(width: searchWidth, height: WindowChromeMetrics.searchHeight)
 		.background(AppTheme.composerContextFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 		.contentShape(Rectangle())
 		.onTapGesture { searchFocused = true }
-		// ⌥⌘F focuses the field.
-		.background { Button("") { searchFocused = true }.keyboardShortcut("f", modifiers: [.command, .option]).opacity(0).frame(width: 0, height: 0) }
-		return HStack(spacing: 6) {
-			field
-			if backShown {
-				TitlebarIconButton(icon: .arrowLeft, help: "Back to messages") { store.select(nil) }
-			}
-		}
-		.padding(.leading, leading)
-		.padding(.top, WindowChromeMetrics.titlebarRowCenter - 14)
 	}
 
-	/// Where the search field starts: the list's leading edge, or past the sidebar toggle.
-	private var searchLeading: CGFloat {
-		let listLeading = layout.showSidebar ? layout.sidebarW : 0
-		return max(listLeading, WindowChromeMetrics.sidebarToggleLeading + TitlebarIconButton.size + 8)
+	/// The Back button follows the sidebar toggle and any notification warning in single-column windows.
+	private var compactBackLeading: CGFloat {
+		let step = TitlebarIconButton.size + 3.5
+		return WindowChromeMetrics.sidebarToggleLeading + step * (blockedBySystem || !notificationsOn ? 2 : 1)
 	}
-
-	/// With the assistant docked beside one column: where that column ends.
-	private var narrowColumnEnd: CGFloat { windowWidth - AIChatPanel.width - WindowChromeMetrics.cardInset * 2 }
-
-	/// The search field's width while a message is open beside the assistant.
-	private static let narrowSearchWidth: CGFloat = 170
 
 	/// Message actions in the order they leave the header as it narrows (first to go, first listed
 	/// in `hideOrder`); the ones that go move into the More menu. Flag and More always stay.
@@ -487,23 +523,17 @@ struct ContentView: View {
 		if store.ai.isConfigured { set.insert(.summarize) }
 		// Only where the body has no dark styles of its own to defer to.
 		if colorScheme == .dark, columnScheme == nil, let html = store.detail.flatMap({ $0.summary.id == message.id ? $0.html : nil }),
-		   !MessageAppearance.supportsDark(html) {
+		   store.readerPalette.choice(for: html) == true {
 			set.insert(.colors)
 		}
 		return set
 	}
 
-	/// The width of the header's reader section: from the reader's leading edge (which lines up with
-	/// the message content) to where the actions end.
+	/// The action group fits between the navigation buttons and the search field.
 	private var headerActionsSpace: CGFloat {
-		guard windowWidth > 0 else { return .infinity }
-		// Beside the assistant the actions fill what is left of the column after the back button.
-		if narrowChat {
-			let start = searchLeading + Self.narrowSearchWidth + 6 + TitlebarIconButton.size + 8
-			return max(0, narrowColumnEnd - 8 - start)
-		}
-		let readerLeft = layout.single ? 130 : (layout.showSidebar ? layout.sidebarW : 0) + layout.listW + WindowChromeMetrics.cardInset
-		return windowWidth - readerLeft - (WindowChromeMetrics.cardInset + 8 + toggleInset) - 20
+		let leading = sidebarDocked ? dockedSidebarW : compactBackLeading + TitlebarIconButton.size + 8
+		let assistantWidth = store.ai.isConfigured ? TitlebarIconButton.size + 8 : 0
+		return max(0, windowWidth - leading - WindowChromeMetrics.titlebarInset - assistantWidth - searchWidth - 8)
 	}
 
 	/// How wide the header row is with `shown` actions: buttons, separators and the 8pt gaps.
@@ -547,7 +577,7 @@ struct ContentView: View {
 	/// The actions that apply to the selected message, on the card's trailing edge, grouped by
 	/// separators. Nothing shows without a selection. As the reader narrows they leave one at a time
 	/// into the More menu, and come back as it widens.
-	private var titlebarTrailing: some View {
+	private var messageActions: some View {
 		let message = store.multiSelection.isEmpty ? store.selectedMessage : nil
 		let role = message.map { store.role(of: $0) } ?? nil
 		let isDraft = role == "drafts"
@@ -580,7 +610,7 @@ struct ContentView: View {
 				}
 				if shown.contains(.trash) {
 					TitlebarIconButton(icon: .trash, help: role == "trash" ? "Delete Permanently (⌘⌫)" : "Move to Trash (⌘⌫)",
-									   isEnabled: role != "trash" || !store.trashBusy) { store.trash(message.id) }
+									   isEnabled: role != "trash" || !store.cleanupBusy) { store.trash(message.id) }
 						.keyboardShortcut(.delete, modifiers: .command)
 				}
 				if shown.contains(.junk) {
@@ -609,87 +639,60 @@ struct ContentView: View {
 			if let message { ForEach(hidden, id: \.self) { hiddenShortcut($0, message: message) }.opacity(0).frame(width: 0, height: 0) }
 		}
 		.animation(.snappy(duration: 0.2), value: hidden)
-		.padding(.trailing, narrowChat ? AIChatPanel.width + WindowChromeMetrics.cardInset * 2 + 8 : WindowChromeMetrics.cardInset + 8 + toggleInset)
-		.padding(.top, WindowChromeMetrics.titlebarRowCenter - TitlebarIconButton.size / 2)
 	}
 
-	/// The assistant button sits at the far right of the title bar; the message actions end before it.
-	private var toggleInset: CGFloat { store.ai.isConfigured ? TitlebarIconButton.size + 6 : 0 }
-
-	/// The sparkles button at the far right of the header; it opens and closes the assistant.
+	/// Opens and closes the assistant.
 	private var assistantToggle: some View {
 		TitlebarIconButton(icon: .sparkles, help: store.chatOpen ? "Close Assistant" : "Assistant", isActive: store.chatOpen, tooltipTrailing: true) {
 			withAnimation(.easeInOut(duration: 0.2)) { store.chatOpen.toggle() }
 		}
-		.padding(.trailing, WindowChromeMetrics.cardInset + 8)
-		.padding(.top, WindowChromeMetrics.titlebarRowCenter - TitlebarIconButton.size / 2)
 	}
 
 	private var separator: some View {
 		Rectangle().fill(AppTheme.cardStroke).frame(width: 1, height: 16).padding(.horizontal, 8)
 	}
 
-	/// The "…" button and its dropdown: the Settings dropdown's card, opening below the button with
-	/// its right edge on the button's.
 	private func moreMenu(_ message: MessageSummary, role: String?, hidden: [HeaderAction]) -> some View {
 		let unsubscribe = store.detail.flatMap { $0.summary.id == message.id ? UnsubscribeLink.find(in: $0.html) : nil }
-		func choose(_ action: () -> Void) {
-			withAnimation(.snappy(duration: 0.2)) { moreOpen = false }
-			action()
-		}
-		return TitlebarIconButton(icon: .more, help: "More", isActive: moreOpen) {
-			withAnimation(.snappy(duration: 0.2)) { moreOpen.toggle() }
-		}
-		.overlay(alignment: .topTrailing) {
-			if moreOpen {
-				DropdownCard(width: 210, anchor: .topTrailing) {
-					// Header actions that no longer fit. Archive, Junk and Trash are already under "Move to".
-					let moved = hidden.filter { ![.archive, .trash, .junk].contains($0) }
-					ForEach(moved, id: \.self) { action in
-						switch action {
-						case .reply: DropdownRow(label: "Reply", icon: .reply) { choose { perform(action, on: message) } }
-						case .replyAll: DropdownRow(label: "Reply All", icon: .replyAll) { choose { perform(action, on: message) } }
-						case .forward: DropdownRow(label: "Forward", icon: .forward) { choose { perform(action, on: message) } }
-						case .summarize:
-							DropdownRow(label: "Summarize with AI", icon: .aiContent, isEnabled: store.detail?.summary.id == message.id && store.summarizingID != message.id) {
-								choose { perform(action, on: message) }
-							}
-						case .colors:
-							DropdownRow(label: store.adaptColors ? "Show Original Colors" : "Adapt Colors to Dark Mode", icon: .colors) {
-								choose { perform(action, on: message) }
-							}
-						case .archive, .trash, .junk: EmptyView()
-						}
-					}
-					if !moved.isEmpty { DropdownDivider() }
-					DropdownRow(label: "Unsubscribe", icon: .unsubscribe, isEnabled: unsubscribe != nil) {
-						choose { if let unsubscribe { NSWorkspace.shared.open(unsubscribe) } }
-					}
-					DropdownRow(label: "Block Contact", icon: .block) { choose { store.block(message.sender, messageID: message.id) } }
-					DropdownRow(label: "Show Original", icon: .sourceCode) { choose { store.original = message } }
-					if role == "trash" {
-						DropdownRow(label: "Delete Permanently", icon: .trash, isEnabled: !store.trashBusy) { choose { store.trash(message.id) } }
-					}
-					DropdownDivider()
-					DropdownLabel(title: "Move to")
-					DropdownRow(label: "Archive", icon: .archive, isEnabled: role != "archive") { choose { store.archive(message.id) } }
-					DropdownRow(label: "Spam", icon: .junk, isEnabled: role != "junk") { choose { store.junk(message.id) } }
-					if role != "trash" {
-						DropdownRow(label: "Trash", icon: .trash) { choose { store.trash(message.id) } }
-					}
+		let moved = hidden.filter { ![.archive, .trash, .junk].contains($0) }
+		return TitlebarMenu(icon: .more, help: "More") {
+			ForEach(moved, id: \.self) { action in
+				switch action {
+				case .reply: Button("Reply") { perform(action, on: message) }
+				case .replyAll: Button("Reply All") { perform(action, on: message) }
+				case .forward: Button("Forward") { perform(action, on: message) }
+				case .summarize:
+					Button("Summarize with AI") { perform(action, on: message) }
+						.disabled(store.detail?.summary.id != message.id || store.summarizingID == message.id)
+				case .colors:
+					Button(store.adaptColors ? "Show Original Colors" : "Adapt Colors to Dark Mode") { perform(action, on: message) }
+				case .archive, .trash, .junk: EmptyView()
 				}
-				.offset(y: TitlebarIconButton.size + 6)
+			}
+			if !moved.isEmpty { Divider() }
+			Button("Unsubscribe") { if let unsubscribe { NSWorkspace.shared.open(unsubscribe) } }
+				.disabled(unsubscribe == nil)
+			Button("Block Contact") { store.block(message.sender, messageID: message.id) }
+			Button("Show Original") { store.original = message }
+			if role == "trash" {
+				Button("Delete Permanently", role: .destructive) { store.trash(message.id) }.disabled(store.cleanupBusy)
+			}
+			Section("Move to") {
+				Button("Archive") { store.archive(message.id) }.disabled(role == "archive")
+				Button("Spam") { store.junk(message.id) }.disabled(role == "junk")
+				if role != "trash" { Button("Trash") { store.trash(message.id) } }
 			}
 		}
-		.clickAway(isActive: moreOpen) { withAnimation(.snappy(duration: 0.2)) { moreOpen = false } }
-		.onChange(of: message.id) { _, _ in moreOpen = false }
 	}
 
 	private func flagMenu(_ message: MessageSummary?) -> some View {
-		TitlebarMenu(icon: .flag, help: "Flag", isEnabled: message != nil, primaryAction: {
-			if let message { store.toggleFlag(message.id) }
-		}) {
-			Button(message?.flagged == true ? "Remove Flag" : "Flag") { if let message { store.toggleFlag(message.id) } }
+		let isFlagged = message?.flagged == true
+		return TitlebarMenu(
+			icon: .flag, help: isFlagged ? "Remove Flag" : "Flag",
+			tint: isFlagged ? .orange : nil, isEnabled: message != nil,
+			primaryAction: { if let message { store.toggleFlag(message.id) } }
+		) {
+			Button(isFlagged ? "Remove Flag" : "Flag") { if let message { store.toggleFlag(message.id) } }
 			Button(message?.seen == true ? "Mark as Unread" : "Mark as Read") {
 				if let message { store.setRead(message.id, !message.seen) }
 			}

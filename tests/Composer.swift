@@ -90,6 +90,43 @@ struct ComposerSmoke {
 				}
 			}
 			precondition(!store.messages.contains { $0.subject == "Private admin inbox" })
+		case "spam":
+			store.selectAllAccounts(.allJunk)
+			try await waitFor("Expected three unread Spam messages across both inboxes") { store.unreadCount(for: .allJunk) == 3 }
+			let folders = store.cleanupFolders
+			guard let personal = folders.first(where: { $0.name.contains("delegate@example.com") }),
+				  let team = folders.first(where: { $0.name.contains("team@example.com") }) else { fatalError("Missing Spam folders") }
+			let inbox = store.inboxAddresses.first { $0.id == "mb-delegate" }!
+			precondition(store.unreadCount(accountID: personal.accountID, inbox: inbox, role: "junk") == 2)
+			store.openAccountItem(.mailbox(personal.mailboxID), accountID: personal.accountID, inbox: inbox)
+			precondition(store.cleanupFolders == [personal])
+			store.sidebar = .mailbox(team.mailboxID)
+			precondition(store.cleanupFolders.isEmpty, "Cannot empty another inbox’s Spam from this scope")
+			store.selectAllAccounts(.allJunk)
+			store.unreadOnly = true
+			store.prepareFolderCleanup([personal])
+			try await waitFor("No single-folder confirmation") { store.cleanupConfirmation != nil }
+			precondition(store.cleanupConfirmation?.count == 2 && store.cleanupConfirmation?.batches.count == 1)
+			store.cleanupConfirmation = nil // Cancel without moving anything.
+			store.prepareFolderCleanup([personal, team])
+			try await waitFor("No combined confirmation") { store.cleanupConfirmation != nil }
+			let confirmation = store.cleanupConfirmation!
+			precondition(confirmation.count == 4 && confirmation.movesToTrash && confirmation.confirmationLabel == "Move to Trash")
+			let (_, reply) = try await URLSession.shared.data(from: URL(string: server + "/test/change-spam")!)
+			precondition((reply as? HTTPURLResponse)?.statusCode == 204)
+			store.confirmFolderCleanup(confirmation)
+			try await waitFor("Spam move did not finish") { !store.cleanupBusy }
+			precondition(store.banner?.contains("Moved 3 of 4") == true, "Expected a precise partial result: \(store.banner ?? "")")
+			store.openTopItem(.allTrash)
+			store.prepareFolderCleanup(store.cleanupFolders)
+			try await waitFor("No Trash confirmation") { store.cleanupConfirmation != nil }
+			let trash = store.cleanupConfirmation!
+			precondition(trash.count == 3 && !trash.movesToTrash && trash.explanation.contains("permanently deleted"))
+			// Verify the destination on the server before exercising the separate permanent action.
+			let (_, checked) = try await URLSession.shared.data(from: URL(string: server + "/test/check-trash")!)
+			precondition((checked as? HTTPURLResponse)?.statusCode == 204)
+			store.confirmFolderCleanup(trash)
+			try await waitFor("Trash did not empty") { !store.cleanupBusy }
 		case "undo":
 			let titles = ["Undo personal", "Undo shared"]
 			try await waitFor("Both fixture inboxes must load") { Set(titles).isSubset(of: store.messages.map(\.subject)) }
@@ -120,6 +157,10 @@ struct ComposerSmoke {
 		case "send":
 			let account = store.account!
 			await store.profiles.refresh(account, force: true)
+			precondition(store.profiles.workspaceManagesName(account))
+			precondition(store.accountName(account) == "Delegate")
+			await store.profiles.save(account, name: "Project alias", signature: store.profiles.signature(account.id))
+			precondition(AccountProfiles().name(for: account) == "Delegate", "Retain the Workspace profile offline")
 			guard let sender = store.profiles.senders[account.id]?.first(where: { $0.email == "delegate@example.com" }) else { fatalError("Missing Workspace sender") }
 			precondition(sender.effective == "Delegate web signature")
 			let saved = await store.profiles.saveSignature(account, sender: sender, value: "Delegate Mac signature")

@@ -1,9 +1,31 @@
 import Foundation
 import WebKit
+import Observation
 
-/// How a message body is colored when the app is dark. Mail that brings its own dark styles is shown
-/// as sent; other mail is either re-colored to suit the dark window ("adapted") or shown on a light
-/// page exactly as the sender designed it ("original").
+private actor PaletteClassifier {
+	static let shared = PaletteClassifier()
+
+	func classify(_ html: String) -> Bool {
+		guard !Task.isCancelled else { return false }
+		return MessageAppearance.needsColorChoice(html)
+	}
+}
+
+@MainActor @Observable
+final class MessagePalette {
+	private var result: (html: String, required: Bool)?
+
+	func choice(for html: String) -> Bool? { result?.html == html ? result?.required : nil }
+
+	func prepare(_ html: String?) async {
+		guard let html else { result = nil; return }
+		guard choice(for: html) == nil else { return }
+		let required = await PaletteClassifier.shared.classify(html)
+		if !Task.isCancelled { result = (html, required) }
+	}
+}
+
+/// Neutral messages follow the reader. Authored palettes use their own dark styles or the user’s color preference.
 enum MessageAppearance {
 	/// The app-wide preference. Original colors are used until the user opts into adaptation.
 	static let adaptKey = "adaptMessageColors"
@@ -32,8 +54,59 @@ enum MessageAppearance {
 	/// `color-scheme` meta tag that lists dark, and is left alone.
 	static func supportsDark(_ html: String) -> Bool {
 		let lower = html.lowercased()
-		if lower.contains("prefers-color-scheme") { return true }
+		if lower.contains("<style") && (lower.contains("prefers-color-scheme") || lower.contains("light-dark(")) { return true }
 		return lower.range(of: #"name=["']?(supported-)?color-scheme["']?[^>]*dark"#, options: .regularExpression) != nil
+	}
+
+	/// Preserve the sender's palette for oversized messages without building an unbounded DOM.
+	static func needsColorChoice(_ html: String) -> Bool {
+		if html.utf8.count > 512 * 1024 { return true }
+		return !supportsDark(html) && hasAuthoredColors(html)
+	}
+
+	private static let colorDeclarations = try! NSRegularExpression(
+		pattern: #"(?i)(?:^|[;{])\s*([\w-]*color[\w-]*|background(?:-[\w-]+)?|(?:border|outline)(?:-(?:top|right|bottom|left))?|(?:box|text)-shadow|fill|stroke|filter)\s*:\s*([^;}]*)"#
+	)
+
+	private static func hasPaint(_ css: String) -> Bool {
+		// Preserve externally defined and escaped CSS that cannot be classified locally.
+		if css.localizedCaseInsensitiveContains("@import") || css.contains("\\") { return true }
+		let declarations = css.contains("/*")
+			? css.replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
+			: css
+		let source = declarations as NSString
+		var painted = false
+		colorDeclarations.enumerateMatches(in: declarations, range: NSRange(location: 0, length: source.length)) { match, _, stop in
+			guard let match else { return }
+			let value = source.substring(with: match.range(at: 2)).lowercased()
+				.components(separatedBy: "!").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+			if !["", "transparent", "inherit", "currentcolor", "none", "0", "0px"].contains(value) {
+				painted = true
+				stop.pointee = true
+			}
+		}
+		return painted
+	}
+
+	private static func hasAuthoredColors(_ html: String) -> Bool {
+		// Most typed messages are just text, links and line breaks. Only parse possible style
+		// attributes, so words in a subject, URL or visible text never become a CSS declaration.
+		guard html.range(of: #"(?i)<(?:style|link|svg)\b|\s(?:style|bgcolor|background|color|text|link|vlink|alink)\s*="#,
+						 options: .regularExpression) != nil else { return false }
+		let query = "//*[@bgcolor or @background or @color or @text or @link or @vlink or @alink or @style or local-name()='style' or local-name()='link' or local-name()='svg']"
+		guard let doc = try? XMLDocument(xmlString: html, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
+			  let nodes = try? doc.nodes(forXPath: query) else { return true }
+		for case let element as XMLElement in nodes {
+			switch element.localName?.lowercased() {
+			case "svg": return true
+			case "link" where element.attribute(forName: "rel")?.stringValue?.lowercased().contains("stylesheet") == true: return true
+			case "style" where hasPaint(element.stringValue ?? ""): return true
+			default: break
+			}
+			if let styles = element.attribute(forName: "style")?.stringValue, hasPaint(styles) { return true }
+			if ["bgcolor", "background", "color", "text", "link", "vlink", "alink"].contains(where: { element.attribute(forName: $0) != nil }) { return true }
+		}
+		return false
 	}
 
 	/// The re-coloring script. It runs in the app's own content world, so the page's JavaScript stays

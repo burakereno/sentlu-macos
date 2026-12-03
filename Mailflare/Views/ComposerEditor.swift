@@ -294,9 +294,14 @@ struct ComposerEditor: NSViewRepresentable {
 			if (saved && s) { s.removeAllRanges(); s.addRange(saved); }
 		};
 		const esc = s => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-		ed.addEventListener("input", () => { emit(); state(); post("height", height()); });
-		const height = () => Math.ceil(Math.max(ed.getBoundingClientRect().height, ed.scrollHeight));
-		if (window.ResizeObserver) new ResizeObserver(() => post("height", height())).observe(ed);
+		ed.addEventListener("input", () => { emit(); state(); reportHeight(); });
+		let lastHeight;
+		function reportHeight() {
+			if (fullComposer) return;
+			const height = Math.ceil(Math.max(ed.getBoundingClientRect().height, ed.scrollHeight));
+			if (height !== lastHeight) { lastHeight = height; post("height", height); }
+		}
+		if (!fullComposer && window.ResizeObserver) new ResizeObserver(reportHeight).observe(ed);
 		document.addEventListener("selectionchange", state);
 		ed.addEventListener("paste", e => {
 			e.preventDefault();
@@ -328,7 +333,7 @@ struct ComposerEditor: NSViewRepresentable {
 				ed.focus();
 				const r = document.createRange(); r.selectNodeContents(ed); r.collapse(false);
 				const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-				post("height", height());
+				reportHeight();
 			},
 			signature(markup) {
 				const apply = container => {
@@ -351,8 +356,8 @@ struct ComposerEditor: NSViewRepresentable {
 				if (markup === "") document.execCommand("delete"); else document.execCommand("insertHTML", false, markup);
 				emit(); state();
 				// The new text may be taller or shorter; say so now and once layout has settled.
-				post("height", height());
-				requestAnimationFrame(() => post("height", height()));
+				reportHeight();
+				requestAnimationFrame(reportHeight);
 			},
 			remember() { const s = getSelection(); saved = s.rangeCount && ed.contains(s.anchorNode) ? s.getRangeAt(0).cloneRange() : null; },
 			link(url) {

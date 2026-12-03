@@ -30,23 +30,23 @@ private final class TestCredentials: CredentialStore, @unchecked Sendable {
 
 @main
 enum MailStateTests {
-	@MainActor private static func checkGmailSenderBrands() async {
-		let first = GmailSenderBrands.Key(account: "gmail-one", message: "same-uid")
-		let second = GmailSenderBrands.Key(account: "gmail-two", message: "same-uid")
-		let other = GmailSenderBrands.Key(account: "gmail-one", message: "other-uid")
+	@MainActor private static func checkIMAPSenderBrands() async {
+		let first = IMAPSenderBrands.Key(account: "gmail-one", message: "same-uid")
+		let second = IMAPSenderBrands.Key(account: "icloud", message: "same-uid")
+		let other = IMAPSenderBrands.Key(account: "gmail-one", message: "other-uid")
 		let svg = Data("""
 			<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" baseProfile="tiny-ps">
 				<title>Test brand</title><rect width="16" height="16" fill="orange"/>
 			</svg>
 			""".utf8)
 		let expiry = UInt64(Date().timeIntervalSince1970) + 60
-		let opened = GmailSenderBrands.Key(account: "gmail-one", message: "opened")
-		let hidden = GmailSenderBrands.Key(account: "gmail-one", message: "hidden")
-		let stale = GmailSenderBrands.Key(account: "gmail-one", message: "scrolled-away")
-		var calls: [GmailSenderBrands.Key] = []
+		let opened = IMAPSenderBrands.Key(account: "gmail-one", message: "opened")
+		let hidden = IMAPSenderBrands.Key(account: "gmail-one", message: "hidden")
+		let stale = IMAPSenderBrands.Key(account: "gmail-one", message: "scrolled-away")
+		var calls: [IMAPSenderBrands.Key] = []
 		var release: CheckedContinuation<Void, Never>?
 		var active = 0
-		let cache = GmailSenderBrands { key in
+		let cache = IMAPSenderBrands { key in
 			active += 1
 			precondition(active == 1, "Only one logo request can use the network")
 			defer { active -= 1 }
@@ -77,7 +77,7 @@ enum MailStateTests {
 		precondition(cache.worker == nil, "Negative results must survive unrelated account removal")
 
 		var unlocked = false
-		let cancelling = GmailSenderBrands { key in
+		let cancelling = IMAPSenderBrands { key in
 			precondition(key == first)
 			await withCheckedContinuation { release = $0 }
 			unlocked = true
@@ -91,9 +91,9 @@ enum MailStateTests {
 		await cancelling.worker?.value
 		precondition(unlocked && cancelling.image(for: first) == nil && cancelling.image(for: other) == nil)
 		// Disconnect during a lookup, receive the same hints repeatedly and reconnect.
-		var offlineCalls: [GmailSenderBrands.Key] = []
+		var offlineCalls: [IMAPSenderBrands.Key] = []
 		release = nil
-		let paused = GmailSenderBrands { key in
+		let paused = IMAPSenderBrands { key in
 			offlineCalls.append(key)
 			if offlineCalls.count == 1 { await withCheckedContinuation { release = $0 } }
 			return nil
@@ -118,10 +118,10 @@ enum MailStateTests {
 		}
 		precondition(paused.worker == nil && offlineCalls.count == 3)
 
-		var served: [GmailSenderBrands.Key] = []
-		let burst = GmailSenderBrands { served.append($0); return nil }
-		let visible = (0..<20).map { GmailSenderBrands.Key(account: first.account, message: String($0)) }
-		let arrived = (0..<600).map { GmailSenderBrands.Key(account: second.account, message: String($0)) }
+		var served: [IMAPSenderBrands.Key] = []
+		let burst = IMAPSenderBrands { served.append($0); return nil }
+		let visible = (0..<20).map { IMAPSenderBrands.Key(account: first.account, message: String($0)) }
+		let arrived = (0..<600).map { IMAPSenderBrands.Key(account: second.account, message: String($0)) }
 		burst.setOnline(false)
 		for _ in 0..<10 { burst.enqueueArrivals(arrived); burst.setVisible(visible) }
 		precondition(burst.worker == nil)
@@ -130,11 +130,79 @@ enum MailStateTests {
 		precondition(served.count == 620 && Set(served).count == 620)
 		precondition(served.firstIndex(of: arrived[0]) == 4 && served.firstIndex(of: arrived[1]) == 9)
 		precondition(burst.worker == nil)
+		await checkDisplayedBrandRenewal(first, svg: svg)
 		print("Verified 620 distinct lookups, repeated hints, reconnect, queue fairness, cached misses and sign-out.")
 	}
 
+	@MainActor private static func checkDisplayedBrandRenewal(_ key: IMAPSenderBrands.Key, svg: Data) async {
+		let start = Date(timeIntervalSince1970: 10_000)
+		var now = start
+		var calls = 0
+		var gate: CheckedContinuation<Void, Never>?
+		let cache = IMAPSenderBrands(now: { now }) { _ in
+			calls += 1
+			if calls == 2 { await withCheckedContinuation { gate = $0 } }
+			if calls == 3 { return nil }
+			return VerifiedBrand(svg: svg, expiresAt: UInt64(now.timeIntervalSince1970) + 300)
+		}
+		cache.enqueueArrivals([key])
+		await cache.worker?.value
+		let initial = cache.image(for: key)!
+		let first = cache.nextDisplayDeadline(for: [key])!
+		precondition(cache.nextDisplayDeadline(for: []) == nil)
+		precondition(first.date == start.addingTimeInterval(270) && calls == 1)
+		now = first.date
+		await cache.maintainDisplay(first)
+		while gate == nil { await Task.yield() }
+		for _ in 0..<100 {
+			await cache.maintainDisplay(first)
+			cache.setVisible([key])
+			cache.enqueueArrivals([key])
+		}
+		precondition(cache.image(for: key) === initial && calls == 2)
+		gate?.resume()
+		await cache.worker?.value
+		now = start.addingTimeInterval(301)
+		precondition(cache.image(for: key) != nil && calls == 2, "Visible logo outlives the original proof after renewal without opening mail")
+		let second = cache.nextDisplayDeadline(for: [key])!
+		now = second.date
+		await cache.maintainDisplay(second)
+		await cache.worker?.value
+		let expiry = cache.nextDisplayDeadline(for: [key])!
+		precondition(calls == 3 && cache.image(for: key) != nil)
+		now = expiry.date
+		await cache.maintainDisplay(expiry)
+		cache.setVisible([key])
+		precondition(cache.image(for: key) == nil && cache.worker == nil && calls == 3)
+
+		let retry = cache.nextDisplayDeadline(for: [key])!
+		now = retry.date
+		await cache.maintainDisplay(retry)
+		await cache.worker?.value
+		precondition(calls == 4 && cache.image(for: key) != nil)
+
+		var burstCalls = 0
+		let limited = IMAPSenderBrands(now: { now }) { _ in
+			burstCalls += 1
+			return VerifiedBrand(svg: svg, expiresAt: UInt64(now.timeIntervalSince1970) + 10)
+		}
+		limited.setVisible([key])
+		await limited.worker?.value
+		let short = limited.nextDisplayDeadline(for: [key])!
+		now = now.addingTimeInterval(1)
+		limited.enqueueArrivals((0..<140).map { .init(account: key.account, message: "offscreen-\($0)") })
+		await limited.worker?.value
+		precondition(limited.image(for: key) != nil && burstCalls == 141, "Offscreen arrivals evicted a visible logo")
+		limited.setOnline(false)
+		now = short.date
+		await limited.maintainDisplay(short)
+		limited.setOnline(true)
+		precondition(limited.image(for: key) == nil && limited.worker == nil && burstCalls == 141)
+		print("Verified visible BIMI renewal, expiry, shared requests, failure backoff and bounded cache under arrival pressure.")
+	}
+
 	@MainActor static func main() async throws {
-		await checkGmailSenderBrands()
+		await checkIMAPSenderBrands()
 
 		var requests = [(Int, Int)]()
 		let result = MailPaging.scan(stored: 2413, retain: 2, read: { offset, size in
@@ -198,12 +266,27 @@ enum MailStateTests {
 		print("Verified real Swift mailbox, local paging, account-isolated draft and reply recovery, credential origins and idle polling.")
 	}
 
-	@MainActor private static func verifyMessageAvatars(in temp: URL) throws {
+	@MainActor private static func verifyMessageAvatars(in temp: URL) async throws {
 		let workspace = Account(id: "projects", email: "login@example.invalid", displayName: "Workspace", serverUrl: "https://workspace.sentlu.com")
 		let gmail = Account(id: "personal", email: "personal@example.invalid", displayName: "Personal", serverUrl: "imap://imap.gmail.com")
+		let icloud = Account(id: "icloud", email: "me@custom.example", displayName: "iCloud", serverUrl: "imap://imap.mail.me.com")
+		let other = Account(id: "other", email: "me@example.org", displayName: "Other", serverUrl: "imap://mail.example.org")
 		let store = MailStore(credentials: TestCredentials())
 		store.account = workspace
-		store.accountList = [workspace, gmail]
+		store.accountList = [workspace, gmail, icloud, other]
+		for owner in store.accountList {
+			let message = MessageSummary(id: ViewMessageID.make(account: owner.id, message: "same-uid"), threadId: "", mailboxId: "INBOX",
+				fromName: "Brand", fromEmail: "news@example.org", toDisplay: "", subject: "", preview: "", receivedAt: 1,
+				seen: false, flagged: false, hasAttachment: false)
+			let key = store.imapBrandKey(for: message, role: "inbox")
+			if owner.id == workspace.id {
+				precondition(key == nil && store.messageBrandLookup(for: message, role: "inbox")?.accountID == workspace.id)
+			} else {
+				precondition(key == IMAPSenderBrands.Key(account: owner.id, message: "same-uid"))
+				precondition(store.messageBrandLookup(for: message, role: "inbox") == nil)
+				for role in ["drafts", "sent", "junk", "trash"] { precondition(store.imapBrandKey(for: message, role: role) == nil) }
+			}
+		}
 		func box(_ id: String, _ name: String, parent: String? = nil, role: String? = nil) -> Mailbox {
 			Mailbox(id: id, accountId: workspace.id, name: name, parentId: parent, role: role, sortOrder: 0, totalEmails: 0, unreadEmails: 0)
 		}
@@ -229,15 +312,16 @@ enum MailStateTests {
 			let image = ImageRenderer(content: color.frame(width: 12, height: 12)).cgImage!
 			let url = temp.appendingPathComponent("fixture-avatar.png")
 			try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: url)
-			precondition(store.avatars.setLocal(key: key, from: url))
+			let saved = await store.avatars.setLocal(key: key, from: url)
+			precondition(saved)
 		}
 		for destination in [workspace, gmail] {
 			let id = destination.id == workspace.id ? "mail" : ViewMessageID.make(account: gmail.id, message: "mail")
 			let message = MessageSummary(id: id, threadId: "thread", mailboxId: "INBOX", fromName: "Creweld",
 				fromEmail: "support@creweld.invalid", toDisplay: "", subject: "Test", preview: "", receivedAt: 1,
 				seen: true, flagged: false, hasAttachment: false)
-			let row = MessageRow(message: message, isDraft: false, isSelected: false, showsDivider: false, height: 70)
-				.environment(store).environment(\.messageAvatars, avatars).frame(width: 320, height: 70)
+			let row = MessageRow(message: message, isDraft: false, isSelected: false, showsDivider: false)
+				.environment(store).environment(\.messageAvatars, avatars).frame(width: 320)
 			let bitmap = NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
 			var redOnLeft = 0, destinationOnRight = 0
 			for y in 0..<bitmap.pixelsHigh {
@@ -253,6 +337,50 @@ enum MailStateTests {
 			precondition(redOnLeft > 100 && destinationOnRight > 40, "Unexpected sender or receiving avatar for \(destination.id)")
 		}
 		print("Verified project addresses and aliases, folder routing and rendered Workspace/Gmail row avatars.")
+		verifyMessageRows(store: store, avatars: avatars)
+	}
+
+	@MainActor private static func verifyMessageRows(store: MailStore, avatars: MessageAvatarDirectory) {
+		let longPreview = String(repeating: "Here is the message.\n", count: 9)
+		let previews: [(body: String, filename: String?, display: String)] = [
+			("", nil, ""),
+			("", "", ""),
+			("One line", nil, "One line"),
+			(longPreview, "other.pdf", String(repeating: "Here is the message. ", count: 9).trimmingCharacters(in: .whitespaces)),
+			(" \n\t", "report.pdf", "report.pdf"),
+			("\u{200B}", "report.pdf", "report.pdf"),
+			("<p>&nbsp;</p>", "report.pdf", "report.pdf"),
+		]
+		for preview in previews {
+			precondition(PreviewText.forMessageList(preview.body, attachmentName: preview.filename) == preview.display)
+			var message = MessageSummary(id: "preview", threadId: "thread", mailboxId: "INBOX", fromName: "Sender",
+				fromEmail: "sender@example.invalid", toDisplay: "", subject: "Test", preview: preview.body, receivedAt: 1,
+				seen: true, flagged: false, hasAttachment: preview.filename?.isEmpty == false, attachmentName: preview.filename)
+			for width: CGFloat in [260, 420] {
+				let row = MessageRow(message: message, isDraft: false, isSelected: false, showsDivider: false)
+					.environment(store).environment(\.messageAvatars, avatars).frame(width: width)
+				let image = ImageRenderer(content: row).cgImage!
+				precondition(image.height == 76, "Unexpected height for preview '\(preview.display)' at width \(width)")
+			}
+			guard !preview.display.isEmpty else { continue }
+			let width: CGFloat = 260
+			func render(_ summary: MessageSummary) -> NSBitmapImageRep {
+				let row = MessageRow(message: summary, isDraft: false, isSelected: false, showsDivider: false)
+					.environment(store).environment(\.messageAvatars, avatars).frame(width: width)
+				return NSBitmapImageRep(cgImage: ImageRenderer(content: row).cgImage!)
+			}
+			let withPreview = render(message)
+			message.preview = ""
+			message.attachmentName = nil
+			let withoutPreview = render(message)
+			let textColumns = Int(MessageRow.textInset)..<Int(width - 16)
+			let previewRows = (0..<withPreview.pixelsHigh).filter { y in
+				textColumns.contains { x in withPreview.colorAt(x: x, y: y) != withoutPreview.colorAt(x: x, y: y) }
+			}
+			guard let first = previewRows.first, let last = previewRows.last else { preconditionFailure("Preview is missing") }
+			precondition(last - first < 17, "Preview spans more than one line")
+		}
+		print("Verified 76-point mail rows and preview text for empty, short, long, and attachment-only messages.")
 	}
 
 	@MainActor static func nativeMailbox() async throws {
@@ -261,7 +389,7 @@ enum MailStateTests {
 		UserDefaults.standard.set(false, forKey: "notificationsEnabled")
 		precondition(!ReadingSettings.useGravatar && !UserDefaults.standard.bool(forKey: ReadingSettings.loadRemoteContentKey))
 		_ = NSApplication.shared
-		try verifyMessageAvatars(in: URL(fileURLWithPath: directory))
+		try await verifyMessageAvatars(in: URL(fileURLWithPath: directory))
 		let credentials = TestCredentials()
 		let store = MailStore(credentials: credentials)
 		let url = URL(fileURLWithPath: directory).appendingPathComponent("mailflare.sqlite")
@@ -317,6 +445,8 @@ enum MailStateTests {
 		try await verifyAccountOrder(store, primary: account, secondary: secondary, database: database)
 		try verifyAccountLock(store, primary: account, secondary: secondary, credentials: credentials)
 		try await verifyStartupCredentials(database: database)
+		await verifySidebarGroupOrder(database: database)
+		verifySidebarInboxScope(database: database)
 	}
 
 	@MainActor static func verifyComposeSender(_ store: MailStore, primary: Account, secondary: Account, database: OpaquePointer?) async throws {
@@ -444,7 +574,7 @@ enum MailStateTests {
 		store.accountList = baseline
 		precondition(store.displayedAccounts.map(\.id) == baseline.map(\.id))
 		store.mailboxes = ["first", "second"].enumerated().flatMap { offset, id in
-			[Mailbox(id: id, accountId: primary.id, name: id, parentId: nil,
+			[Mailbox(id: id, accountId: primary.id, name: "\(id.capitalized) <\(id)@example.invalid>", parentId: nil,
 				role: nil, sortOrder: UInt32(offset), totalEmails: 0, unreadEmails: 0),
 			 Mailbox(id: id + "-inbox", accountId: primary.id, name: "Inbox", parentId: id,
 				role: "inbox", sortOrder: 0, totalEmails: 0, unreadEmails: 0)]
@@ -454,6 +584,20 @@ enum MailStateTests {
 		precondition(store.displayedAccounts.map(\.id) == [third.id, primary.id, secondary.id])
 		precondition(store.sidebarGroups.map(\.account.id) == [third.id, primary.id, primary.id, secondary.id])
 		precondition(store.sidebarGroups.compactMap(\.inbox?.id) == ["first", "second"])
+		let groups = store.sidebarGroups.filter { $0.account.id == primary.id }
+		precondition(groups.map(\.title) == ["First", "Second"])
+		store.focus = groups[1].focus
+		precondition(store.title == "Inbox — Second")
+		precondition(store.loadView?.members == [.init(accountID: primary.id, inboxID: "second")])
+		let originalMailboxes = store.mailboxes
+		store.mailboxes.removeAll { $0.id == "second" || $0.parentId == "second" }
+		let only = store.sidebarGroups.first { $0.account.id == primary.id }!
+		precondition(only.title == "First" && only.id == groups[0].id && only.inbox == nil)
+		store.focus = only.focus
+		precondition(store.title == "Inbox — First")
+		precondition(store.loadView?.members == [.init(accountID: primary.id, inboxID: nil)])
+		store.focus = nil
+		store.mailboxes = originalMailboxes
 		precondition(store.accountList.map(\.id) == baseline.map(\.id) && store.account?.id == primary.id)
 		precondition(!store.moveAccount(third.id, relativeTo: primary.id, before: true))
 		precondition(!store.moveAccount(third.id, relativeTo: "removed", before: false))
@@ -475,6 +619,186 @@ enum MailStateTests {
 		precondition(reopened.displayedAccounts.map(\.id) == [secondary.id, added.id, third.id])
 
 		print("Verified persisted display order, same-address accounts, grouped inboxes and fallback sender.")
+	}
+
+	@MainActor private static func verifySidebarGroupOrder(database: OpaquePointer?) async {
+		let workspace = Account(id: "mixed-workspace", email: "member@example.invalid", displayName: "Workspace", serverUrl: "http://127.0.0.1:1")
+		let gmail = Account(id: "mixed-gmail", email: "gmail@example.invalid", displayName: "Gmail", serverUrl: "imap://imap.gmail.com")
+		let imap = Account(id: "mixed-imap", email: "imap@example.invalid", displayName: "IMAP", serverUrl: "imap://mail.example.invalid")
+		let added = Account(id: "mixed-new", email: "new@example.invalid", displayName: "New account", serverUrl: "imap://mail.example.invalid")
+		let sql = """
+			INSERT INTO accounts (id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at)
+			VALUES ('mixed-workspace','member@example.invalid','http://127.0.0.1:1','','','','mixed-workspace',3);
+			"""
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, String(cString: sqlite3_errmsg(database)))
+
+		func mailbox(_ id: String, name: String, order: UInt32) -> [Mailbox] {
+			[Mailbox(id: id, accountId: workspace.id, name: "\(name) <\(id)@example.invalid>", parentId: nil,
+				role: nil, sortOrder: order, totalEmails: 0, unreadEmails: 0),
+			 Mailbox(id: id + "-inbox", accountId: workspace.id, name: "Inbox", parentId: id,
+				role: "inbox", sortOrder: 0, totalEmails: 0, unreadEmails: 0)]
+		}
+		func groupID(_ title: String, in store: MailStore) -> String {
+			guard let group = store.allSidebarGroups.first(where: { $0.title == title }) else {
+				preconditionFailure("Missing sidebar group \(title)")
+			}
+			return group.id
+		}
+		let first = mailbox("project-a", name: "Project A", order: 10)
+		let second = mailbox("project-b", name: "Project B", order: 20)
+		let new = mailbox("project-c", name: "Project C", order: 0)
+		let legacyOrder = [gmail.id, workspace.id, imap.id]
+		UserDefaults.standard.set(legacyOrder, forKey: "accountDisplayOrder")
+		let store = MailStore(credentials: TestCredentials())
+		store.account = workspace
+		store.accountList = [workspace, gmail, imap]
+		store.mailboxes = second + first
+		precondition(store.allSidebarGroups.map(\.title) == ["Gmail", "Project A", "Project B", "IMAP"])
+		let gmailRow = groupID("Gmail", in: store)
+		let imapRow = groupID("IMAP", in: store)
+		let firstRow = groupID("Project A", in: store)
+		let secondRow = groupID("Project B", in: store)
+		precondition(store.moveSidebarGroup(gmailRow, relativeTo: firstRow, before: false))
+		precondition(store.moveSidebarGroup(imapRow, relativeTo: secondRow, before: true))
+		precondition(!store.moveSidebarGroup(imapRow, relativeTo: secondRow, before: true))
+		let mixedOrder = [firstRow, gmailRow, imapRow, secondRow]
+		precondition(store.allSidebarGroups.map(\.id) == mixedOrder)
+		precondition(store.displayedAccounts.map(\.id) == legacyOrder)
+		precondition(store.moveAccount(workspace.id, relativeTo: gmail.id, before: true))
+		let settingsOrder = [workspace.id, gmail.id, imap.id]
+		precondition(store.displayedAccounts.map(\.id) == settingsOrder)
+		precondition(store.allSidebarGroups.map(\.id) == mixedOrder)
+
+		store.activeViewID = MailStore.allAccountsID
+		store.unifiedExcluded = []
+		precondition(store.sidebarGroups.map(\.id) == mixedOrder)
+		store.unifiedExcluded = [gmail.id]
+		precondition(store.sidebarGroups.map(\.id) == [firstRow, imapRow, secondRow])
+		let savedView = InboxView(name: "Selected projects", members: [
+			.init(accountID: workspace.id, inboxID: "project-b"), .init(accountID: gmail.id, inboxID: nil),
+		])
+		store.inboxViews = [savedView]
+		store.activeViewID = savedView.id
+		precondition(store.sidebarGroups.map(\.id) == [gmailRow, secondRow])
+		precondition(store.allSidebarGroups.map(\.id) == mixedOrder)
+		store.activeViewID = nil
+		precondition(store.sidebarGroups.map(\.id) == [firstRow, secondRow])
+
+		store.mailboxes = first
+		precondition(store.sidebarGroups.map(\.id) == [firstRow] && store.sidebarGroups.first?.inbox == nil)
+		precondition(!store.moveSidebarGroup(imapRow, relativeTo: secondRow, before: false))
+		precondition(store.moveSidebarGroup(imapRow, relativeTo: gmailRow, before: true))
+		let reopened = MailStore(credentials: TestCredentials())
+		reopened.account = workspace
+		reopened.accountList = [added, imap, gmail, workspace]
+		reopened.mailboxes = new + first + second
+		let newMailboxRow = groupID("Project C", in: reopened)
+		let newAccountRow = groupID("New account", in: reopened)
+		let withNewRows = [firstRow, imapRow, gmailRow, secondRow, newMailboxRow, newAccountRow]
+		precondition(reopened.displayedAccounts.map(\.id) == settingsOrder + [added.id])
+		precondition(reopened.allSidebarGroups.map(\.id) == withNewRows)
+		precondition(reopened.moveAccount(added.id, relativeTo: workspace.id, before: true))
+		precondition(reopened.allSidebarGroups.map(\.id) == withNewRows)
+		precondition(reopened.sidebarGroups.map(\.id) == [firstRow, secondRow, newMailboxRow])
+		precondition(reopened.moveSidebarGroup(newAccountRow, relativeTo: gmailRow, before: true))
+		precondition(reopened.displayedAccounts.map(\.id) == [added.id] + settingsOrder)
+
+		reopened.account = nil
+		await reopened.signOut(workspace)
+		precondition(reopened.accountList.allSatisfy { $0.id != workspace.id })
+		let readded = MailStore(credentials: TestCredentials())
+		readded.account = workspace
+		readded.accountList = [workspace, added, imap, gmail]
+		readded.mailboxes = new + first + second
+		precondition(readded.allSidebarGroups.map(\.id) == [imapRow, newAccountRow, gmailRow, newMailboxRow, firstRow, secondRow])
+		print("Verified mixed sidebar ordering, view projections, discovery, persistence, and sign-out cleanup.")
+	}
+
+	@MainActor private static func verifySidebarInboxScope(database: OpaquePointer?) {
+		let workspace = Account(id: "scope-workspace", email: "login@example.invalid", displayName: "Workspace", serverUrl: "http://127.0.0.1:1")
+		let personal = Account(id: "scope-personal", email: "personal@example.invalid", displayName: "Personal", serverUrl: "imap://mail.example.invalid")
+		let sql = """
+			INSERT INTO accounts (id,email,server_url,session_url,api_url,download_url,jmap_account_id,created_at) VALUES
+				('scope-workspace','login@example.invalid','http://127.0.0.1:1','','','','scope-workspace',4),
+				('scope-personal','personal@example.invalid','imap://mail.example.invalid','','','','scope-personal',5);
+			INSERT INTO mailboxes (account_id,id,name,parent_id,role,sort_order,total_emails,unread_emails) VALUES
+				('scope-workspace','alpha','Alpha <alpha@example.invalid>',NULL,NULL,0,1,1),
+				('scope-workspace','beta','Beta <beta@example.invalid>',NULL,NULL,1,2,2),
+				('scope-workspace','alpha-inbox','Inbox','alpha','inbox',2,1,1),
+				('scope-workspace','beta-inbox','Inbox','beta','inbox',3,1,1),
+				('scope-workspace','beta-spam','Spam','beta','junk',5,1,1),
+				('scope-personal','inbox','Inbox',NULL,'inbox',0,1,1),
+				('scope-personal','spam','Spam',NULL,'junk',1,1,1);
+			INSERT INTO messages (account_id,id,thread_id,mailbox_id,subject,received_at) VALUES
+				('scope-workspace','a','a','alpha-inbox','Alpha inbox',30),
+				('scope-workspace','b','b','beta-inbox','Beta inbox',20),
+				('scope-personal','b','b','inbox','Personal inbox',10),
+				('scope-workspace','d','d','beta-spam','Beta spam',50),
+				('scope-personal','d','d','spam','Personal spam',40);
+			"""
+		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, String(cString: sqlite3_errmsg(database)))
+
+		let store = MailStore(credentials: TestCredentials())
+		store.account = workspace
+		store.accountList = [workspace, personal]
+		store.unifiedExcluded = []
+		store.refreshMailboxes(updateDock: false)
+		func expectMail(_ subjects: [String], file: StaticString = #file, line: UInt = #line) {
+			let actual = store.messages.map(\.subject)
+			precondition(actual == subjects && store.total == subjects.count, "\(store.title): expected \(subjects), got \(actual)", file: file, line: line)
+		}
+
+		store.selectAllAccounts()
+		let combined = ["Alpha inbox", "Beta inbox", "Personal inbox"]
+		expectMail(combined)
+		guard let betaGroup = store.sidebarGroups.first(where: { $0.inbox?.id == "beta" }), let beta = betaGroup.inbox else {
+			preconditionFailure("Beta inbox is missing from All Accounts")
+		}
+		store.selectedID = store.messages.first?.id
+		store.multiSelection = Set(store.messages.map(\.id))
+		store.openGroupItem(.allInboxes, in: betaGroup)
+		expectMail(["Beta inbox"])
+		precondition(store.selectedID == nil && store.multiSelection.isEmpty)
+		precondition(store.title == "Inbox — Beta" && store.scopeTitle == MailStore.allAccountsTitle)
+		precondition(store.unreadCount(for: .allInboxes) == 3 && store.unreadCount(for: .allJunk) == 2)
+		precondition(store.unreadCount(accountID: workspace.id, inbox: beta) == 1)
+		store.openTopItem(.allInboxes)
+		expectMail(combined)
+
+		let view = InboxView(name: "Selected inboxes", members: [
+			.init(accountID: workspace.id, inboxID: beta.id), .init(accountID: personal.id, inboxID: nil),
+		])
+		store.inboxViews = [view]
+		store.selectView(view.id)
+		guard let personalGroup = store.sidebarGroups.first(where: { $0.account.id == personal.id }) else {
+			preconditionFailure("Personal inbox is missing from the custom view")
+		}
+		store.openGroupItem(.allInboxes, in: personalGroup)
+		expectMail(["Personal inbox"])
+		precondition(store.scopeTitle == view.name)
+		store.openTopItem(.allInboxes)
+		expectMail(["Beta inbox", "Personal inbox"])
+		store.openTopItem(.allJunk)
+		expectMail(["Beta spam", "Personal spam"])
+
+		store.selectedID = store.messages.last?.id
+		store.multiSelection = Set(store.messages.map(\.id))
+		store.selectInbox(beta, accountID: workspace.id)
+		precondition(store.selectedID == nil && store.multiSelection.isEmpty)
+		store.openTopItem(.allJunk)
+		expectMail(["Beta spam"])
+		precondition(store.scopeTitle == "Beta" && store.title == "Spam — Beta")
+		precondition(store.unreadCount(for: .allInboxes) == 1 && store.unreadCount(for: .allJunk) == 1)
+		store.openTopItem(.allInboxes)
+		expectMail(["Beta inbox"])
+		guard let alpha = store.inboxAddresses.first(where: { $0.id == "alpha" }) else {
+			preconditionFailure("Alpha inbox is missing from the Workspace")
+		}
+		store.selectInbox(alpha, accountID: workspace.id)
+		store.openTopItem(.allJunk)
+		expectMail([])
+		precondition(store.scopeTitle == "Alpha" && store.unreadCount(for: .allJunk) == 0)
+		print("Verified inbox focus, combined and custom views, and mailbox-scoped Spam and unread counts.")
 	}
 
 	@MainActor static func finish(_ store: MailStore) async throws {

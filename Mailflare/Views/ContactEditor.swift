@@ -72,7 +72,7 @@ struct ContactEditor: View {
 		panel.allowsMultipleSelection = false
 		panel.message = "Choose a picture for \(contact.display)"
 		guard panel.runModal() == .OK, let url = panel.url else { return }
-		message = store.avatars.setLocal(key: key, from: url) ? nil : "That file couldn't be read as a picture."
+		Task { message = await store.avatars.setLocal(key: key, from: url) ? nil : "That file couldn't be read as a picture." }
 	}
 
 	/// Back to the Gravatar (or the initial) once the chosen picture is dropped.

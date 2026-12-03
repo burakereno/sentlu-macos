@@ -11,19 +11,17 @@ struct ComposeView: View {
 	@State private var controller = ComposerController()
 	@Environment(\.colorScheme) private var colorScheme
 	@Environment(\.displayScale) private var displayScale
+	@State private var quotePalette = MessagePalette()
 	@State private var showQuoted = false
 	@State private var quotedHeight: CGFloat = 0
 	@State private var saveTemplateOpen = false
 	@State private var templateTitle = ""
 	@State private var isDropTarget = false
-	@State private var templatesOpen = false
-	@State private var fromOpen = false
 	@State private var editorReady = false
 	@State private var pendingSignature: String?
 	@State private var refreshingSignature: Bool
 	@State private var signatureRevision = 0
 	@State private var showCc: Bool
-	@State private var height: CGFloat = 660
 	@State private var showBcc: Bool
 	@State private var promptOpen = false
 	@State private var prompt = ""
@@ -114,7 +112,6 @@ struct ComposeView: View {
 
 			if promptOpen { promptBar.zIndex(4) }
 
-			// Its tooltips and the templates dropdown open upward over everything above.
 			actionBar
 				.padding(.horizontal, 16).padding(.vertical, 12)
 				.zIndex(5)
@@ -134,7 +131,6 @@ struct ComposeView: View {
 		}
 		.onDisappear { writeTask?.cancel() }
 		.frame(minWidth: 540, minHeight: 440)
-		.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
 		.background(AppTheme.mailBackground)
 		.overlay { if isDropTarget { Rectangle().stroke(Color.accentColor, lineWidth: 2) } }
 		.attachmentDrop(isTargeted: $isDropTarget) { addFiles($0) }
@@ -144,6 +140,9 @@ struct ComposeView: View {
 			Button("Cancel", role: .cancel) {}
 		} message: {
 			Text("Saves the message body so you can insert it in later messages.")
+		}
+		.task(id: colorScheme == .dark ? draft.quotedHTML : "") {
+			await quotePalette.prepare(colorScheme == .dark ? draft.quotedHTML : nil)
 		}
 		.alert("Save this message as a draft?", isPresented: $confirmClose) {
 			Button("Save Draft") { saveDraft() }.disabled(!canSaveDraft)
@@ -176,15 +175,13 @@ struct ComposeView: View {
 
 	// MARK: Body tools
 
-	/// The quoted original is re-colored for the dark window when it has no dark styles of its own.
-	private var quoteNeedsAdapting: Bool {
-		colorScheme == .dark && !draft.quotedHTML.isEmpty && !MessageAppearance.supportsDark(draft.quotedHTML)
+	private var quoteMode: MessageWebView.Mode {
+		.reading(quotePalette.choice(for: draft.quotedHTML) == true, in: colorScheme, adapt: store.adaptColors)
 	}
 
 	private var formattingBar: some View {
 		FormattingToolbar(controller: controller) {
-			// Same state as the reader's colors button: shown where the quoted mail has no dark styles.
-			if quoteNeedsAdapting {
+			if quoteMode != .asIs {
 				TitlebarIconButton(
 					icon: .colors,
 					help: store.adaptColors ? "Show Original Colors" : "Adapt Colors to Dark Mode",
@@ -210,9 +207,9 @@ struct ComposeView: View {
 				.contentShape(Rectangle())
 			}
 			.buttonStyle(.plain)
-			if showQuoted {
+			if showQuoted && (colorScheme != .dark || quotePalette.choice(for: draft.quotedHTML) != nil) {
 				ScrollView {
-					MessageWebView(html: draft.quotedHTML, mode: quoteNeedsAdapting ? (store.adaptColors ? .adapted : .original) : .asIs, contentHeight: $quotedHeight)
+					MessageWebView(html: draft.quotedHTML, mode: quoteMode, contentHeight: $quotedHeight)
 						.frame(height: max(quotedHeight, 40))
 				}
 				.frame(height: min(max(quotedHeight, 40), 200))
@@ -254,7 +251,11 @@ struct ComposeView: View {
 					store.settingsPage = .ai
 					store.presentMailWindow()
 				} label: {
-					Label("Set Up AI Writer", systemImage: "sparkles")
+					Label {
+						Text("Set Up AI Writer")
+					} icon: {
+						HIcon(.sparkles, size: 14)
+					}
 				}
 				.labelStyle(.titleAndIcon)
 				.buttonStyle(.borderless)
@@ -324,12 +325,10 @@ struct ComposeView: View {
 			Button(action: submit) {
 				HStack(spacing: 7) {
 					Text("Send")
-					Text(verbatim: "⌘↩").opacity(0.65)
-						.accessibilityHidden(true)
+					HIcon(.send, size: 15).accessibilityHidden(true)
 				}
 			}
 			.buttonStyle(.pillProminent)
-			.keyboardShortcut(.return, modifiers: .command)
 			.disabled(!canSend)
 			.fixedSize()
 			.padding(.horizontal, 7)
@@ -342,109 +341,63 @@ struct ComposeView: View {
 	}
 
 	private var templatesButton: some View {
-		Button {
-			withAnimation(.snappy(duration: 0.2)) { templatesOpen.toggle() }
-		} label: {
-			HStack(spacing: 6) {
-				Text("Templates")
-				HIcon(.chevronDown, size: 11).rotationEffect(.degrees(templatesOpen ? 0 : 180))
-			}
-		}
-		.buttonStyle(.pill)
-		.overlay(alignment: .bottomTrailing) {
-			if templatesOpen { templatesDropdown.offset(y: -38) }
-		}
-		.clickAway(isActive: templatesOpen) { closeTemplates() }
-	}
-
-	private func closeTemplates() { withAnimation(.snappy(duration: 0.2)) { templatesOpen = false } }
-
-	private var templatesDropdown: some View {
-		DropdownCard(width: 270, anchor: .bottomTrailing) {
-			DropdownLabel(title: "Templates")
+		Menu("Templates") {
 			let items = store.templates.items
 			if items.isEmpty {
-				DropdownRow(label: "No templates yet", isEnabled: false) {}
+				Text("No templates yet")
 			} else {
-				ScrollView {
-					VStack(spacing: 2) {
-						ForEach(items) { template in
-							DropdownRow(label: template.title, onDelete: { store.templates.remove(template.id) }) {
-								apply(template)
-								closeTemplates()
-							}
-						}
+				ForEach(items) { template in Button(template.title) { apply(template) } }
+				Divider()
+				Menu("Delete Template") {
+					ForEach(items) { template in
+						Button(template.title, role: .destructive) { store.templates.remove(template.id) }
 					}
 				}
-				.frame(height: min(CGFloat(items.count) * 34, 204))
 			}
-			DropdownDivider()
-			DropdownRow(label: "Save Message as Template…", icon: .add, isEnabled: !draft.body.isEmpty) {
+			Button("Save Message as Template…") {
 				templateTitle = draft.subject
-				closeTemplates()
 				saveTemplateOpen = true
 			}
+			.disabled(draft.body.isEmpty)
 		}
+		.fixedSize()
 	}
 
-	// MARK: From
-
-	/// Like a Settings dropdown: the label on the left, then the choice across the rest of the row
-	/// with its chevron at the far right, opening the same card below it.
 	private func fromRow(_ senders: [MailStore.ComposeSender]) -> some View {
 		let selected = store.composeSender(for: draft)
-		return HStack(spacing: 0) {
-			label("From")
-			if senders.count > 1 || (selected == nil && !senders.isEmpty) {
-				FromPickerButton(text: selected?.identity.composerLabel ?? "Choose Sender", isOpen: fromOpen) {
-					withAnimation(.snappy(duration: 0.2)) { fromOpen.toggle() }
-				}
-				.overlay(alignment: .topLeading) {
-					if fromOpen {
-						fromDropdown(senders, selectedID: selected?.id)
-							.offset(y: 32)
-					}
-				}
-				.clickAway(isActive: fromOpen) { withAnimation(.snappy(duration: 0.2)) { fromOpen = false } }
-			} else {
-				Text(selected?.identity.composerLabel ?? "No sending address")
-					.font(Typography.body).lineLimit(1)
-					.padding(.leading, 8)
-					.frame(maxWidth: .infinity, alignment: .leading)
-			}
-		}
-		.composeHeaderRow()
-		.zIndex(fromOpen ? 10 : 0)
-	}
-
-	private func fromDropdown(_ senders: [MailStore.ComposeSender], selectedID: String?) -> some View {
 		let groups = Dictionary(grouping: senders) { $0.identity.senderDomain }
 		var seen = Set<String>()
 		let domains = senders.map(\.identity.senderDomain).filter { seen.insert($0).inserted }
-		let rows = VStack(spacing: 2) {
-			ForEach(domains, id: \.self) { domain in
-				if domain != domains.first { DropdownDivider().accessibilityHidden(true) }
-				ForEach(groups[domain, default: []]) { sender in
-					DropdownRow(label: sender.identity.composerLabel, isSelected: sender.id == selectedID) {
-						let previousAccount = signatureAccount
-						if store.chooseSender(sender, for: &draft) {
-							if previousAccount != signatureAccount, draft.title == "New Message", draft.automaticSignature != nil {
-								refreshingSignature = true
-							}
-							updateSignature()
+		let selection = Binding<String?>(get: { selected?.id }, set: { id in
+			guard let sender = senders.first(where: { $0.id == id }) else { return }
+			let previousAccount = signatureAccount
+			guard store.chooseSender(sender, for: &draft) else { return }
+			if previousAccount != signatureAccount, draft.title == "New Message", draft.automaticSignature != nil {
+				refreshingSignature = true
+			}
+			updateSignature()
+		})
+		return HStack(spacing: 8) {
+			label("From")
+			if senders.count > 1 || (selected == nil && !senders.isEmpty) {
+				Picker("From", selection: selection) {
+					if selected == nil { Text("Choose Sender").tag(nil as String?) }
+					ForEach(domains, id: \.self) { domain in
+						if domain != domains.first { Divider() }
+						ForEach(groups[domain, default: []]) { sender in
+							Text(sender.identity.composerLabel).tag(Optional(sender.id))
 						}
-						withAnimation(.snappy(duration: 0.2)) { fromOpen = false }
 					}
 				}
+				.pickerStyle(.menu)
+				.labelsHidden()
+			} else {
+				Text(selected?.identity.composerLabel ?? "No sending address")
+					.font(Typography.body).lineLimit(1)
 			}
+			Spacer(minLength: 0)
 		}
-		return DropdownCard(width: nil, anchor: .topLeading) {
-			ViewThatFits(in: .vertical) {
-				rows
-				ScrollView { rows }
-			}
-		}
-		.frame(height: height - 84, alignment: .top)
+		.composeHeaderRow()
 	}
 
 	private func apply(_ template: ComposeTemplates.Template) {
@@ -523,11 +476,10 @@ struct ComposeView: View {
 	private func recipientRow(_ title: String, text: Binding<String>) -> some View {
 		HStack(alignment: .firstTextBaseline, spacing: 8) {
 			label(title)
-			ComposeRecipientField(text: text, title: title, suppressed: fromOpen) { store.suggestions($0, for: draft) }
+			ComposeRecipientField(text: text, title: title) { store.suggestions($0, for: draft) }
 			if title == "To" { ccToggles }
 		}
 		.composeHeaderRow()
-		.raisedWhileDropdownOpen()
 	}
 
 	// MARK: Attachments
@@ -565,29 +517,5 @@ private extension Identity {
 	var senderDomain: String {
 		guard let separator = email.lastIndex(of: "@") else { return "" }
 		return email[email.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-	}
-}
-
-/// The From choice: its text, and a chevron at the far end, on a soft fill when hovered or open.
-private struct FromPickerButton: View {
-	var text: String
-	var isOpen: Bool
-	var action: () -> Void
-	@State private var isHovering = false
-
-	var body: some View {
-		Button(action: action) {
-			HStack(spacing: 6) {
-				Text(text).font(Typography.body).lineLimit(1)
-				Spacer(minLength: 8)
-				HIcon(.chevronDown, size: 12).foregroundStyle(.secondary).rotationEffect(.degrees(isOpen ? 180 : 0))
-			}
-			.padding(.horizontal, 8).padding(.vertical, 4)
-			.frame(maxWidth: .infinity)
-			.background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(isHovering || isOpen ? AppTheme.rowHighlight : .clear))
-			.contentShape(Rectangle())
-		}
-		.buttonStyle(.plain)
-		.onHover { isHovering = $0 }
 	}
 }

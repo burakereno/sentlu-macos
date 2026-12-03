@@ -3,25 +3,43 @@ import MailflareCore
 
 struct MessageListView: View {
 	@Environment(MailStore.self) private var store
+	@Environment(\.scenePhase) private var scenePhase
 	@State private var isHoveringFilter = false
 	@FocusState private var listFocused: Bool
 	@AppStorage(LeftSwipeAction.key) private var leftSwipe = LeftSwipeAction.trash
 	@State private var revealedID: String?
 	@State private var swipeOffset: CGFloat = 0
+	@State private var toggledSections: Set<String> = []
 
 	var body: some View {
+		let search = store.isSearchActive ? SearchLayout(sections: store.searchResultSections, toggled: toggledSections, rowHeight: Self.rowHeight) : nil
 		VStack(spacing: 0) {
-			header
+			header(searchCount: search?.resultCount)
 				// Above the list, so the filter button's tooltip is not covered by it.
 				.zIndex(1)
 			Rectangle().fill(AppTheme.cardStroke).frame(height: 1)
-			list
+			list(search: search)
 		}
 		.background(AppTheme.mailBackground)
+		.background(MailListFrame(store: store, revision: store.arrivalPresentation))
+	}
+
+	@ViewBuilder private func header(searchCount: Int?) -> some View {
+		if let searchCount {
+			HStack(spacing: 8) {
+				Text("Search Results").font(.system(size: 15, weight: .semibold))
+				Text(searchCount, format: .number).font(Typography.meta).foregroundStyle(.secondary)
+				Spacer(minLength: 0)
+			}
+			.padding(.horizontal, 16)
+			.frame(height: PaneHeader.height)
+		} else {
+			mailboxHeader
+		}
 	}
 
 	/// The mailbox in view and how many messages it holds, on one row, with the unread filter.
-	private var header: some View {
+	private var mailboxHeader: some View {
 		HStack(alignment: .center, spacing: 8) {
 			// One run of text, so the title and the count share a baseline and the pair is centred.
 			(Text(store.title).font(.system(size: 15, weight: .semibold))
@@ -29,7 +47,7 @@ struct MessageListView: View {
 				+ Text(store.subtitle).font(Typography.meta).foregroundStyle(.secondary))
 				.lineLimit(1)
 			Spacer(minLength: 4)
-			emptyTrashButton
+			emptyFolderButton
 			Button { store.unreadOnly.toggle() } label: {
 				HIcon(.filter, size: 15)
 					.frame(width: 26, height: 26)
@@ -46,49 +64,37 @@ struct MessageListView: View {
 		.frame(height: PaneHeader.height)
 	}
 
-	@ViewBuilder private var emptyTrashButton: some View {
-		let folders = store.trashFolders
+	@ViewBuilder private var emptyFolderButton: some View {
+		let folders = store.cleanupFolders
 		if let first = folders.first {
-			if folders.count == 1 || store.trashBusy {
-				TitlebarIconButton(icon: .trash, help: "Empty Trash", isEnabled: !store.trashBusy, isLoading: store.trashBusy) {
-					store.prepareEmptyTrash([first])
+			if folders.count == 1 || store.cleanupBusy {
+				TitlebarIconButton(icon: .trash, help: first.role.emptyLabel, isEnabled: !store.cleanupBusy, isLoading: store.cleanupBusy) {
+					store.prepareFolderCleanup([first])
 				}
 			} else {
-				TitlebarMenu(icon: .trash, help: "Empty Trash") {
-					Button("Empty All Trash") { store.prepareEmptyTrash(folders) }
+				TitlebarMenu(icon: .trash, help: first.role.emptyLabel) {
+					Button(first.role.emptyAllLabel) { store.prepareFolderCleanup(folders) }
 					Divider()
 					ForEach(folders) { folder in
-						Button(folder.name) { store.prepareEmptyTrash([folder]) }
+						Button(folder.name) { store.prepareFolderCleanup([folder]) }
 					}
 				}
 			}
 		}
 	}
 
-	/// A row is at most this tall (sender, subject, two preview lines). A row with a shorter preview is
-	/// shorter, but its height still follows from the message alone (see `RowMetrics`), so which rows
-	/// are on screen follows from the scroll offset without laying any of them out.
-	static let rowHeight: CGFloat = 92
+	static let rowHeight: CGFloat = 76
 	/// The space above the first row and below the last.
 	static let listInset: CGFloat = 4
-	@State private var metrics = RowMetrics()
-	/// Read so the list lays out again when the setting changes (row insets and heights follow it).
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
-	@State private var listWidth: CGFloat = 360
 	/// Rows are kept for the visible page plus this many pages above and below it.
 	private static let bufferPages = 2
 
 	@State private var firstVisibleRow = 0
 	@State private var viewportHeight: CGFloat = 600
-	/// The row a right click opened the menu on, and where in the list the click was.
-	@State private var menu: ContextMenuTarget?
+	@State private var menuTarget: String?
 	/// The scroll offset, kept off `@State` so scrolling does not redraw the list for it.
 	@State private var scrollPosition = ScrollPosition()
-
-	private struct ContextMenuTarget: Equatable {
-		var id: String
-		var point: CGPoint
-	}
 
 	private struct PrefetchWindow: Equatable {
 		let context: String?
@@ -96,79 +102,149 @@ struct MessageListView: View {
 	}
 
 	private final class ScrollPosition { var offset: CGFloat = 0 }
+	private enum ListPosition { case top }
 
-	/// One point under the body text.
-	private static let menuFont = Font.system(size: Typography.baseSize - 1)
-	private static let menuWidth: CGFloat = 168
-	/// The menu's size before it is measured. Every menu has the same rows, so one measure serves all.
-	private static let menuHeight: CGFloat = 200
-	@State private var menuSize: CGSize?
+	/// The same fixed heights drive rendering, keyboard navigation, and pointer targeting.
+	private struct SearchLayout {
+		struct Entry: Identifiable {
+			enum ID: Hashable { case folder(String), message(String) }
+			enum Content {
+				case folder(MailStore.SearchResultSection, expanded: Bool)
+				case message(MessageSummary)
+			}
+
+			let id: ID
+			let content: Content
+			let offset: CGFloat
+			let height: CGFloat
+			var end: CGFloat { offset + height }
+			var message: MessageSummary? {
+				if case .message(let message) = content { return message }
+				return nil
+			}
+		}
+
+		var entries: [Entry] = []
+		var messages: [MessageSummary] = []
+		var height: CGFloat = 0
+		let resultCount: Int
+
+		init(sections: [MailStore.SearchResultSection], toggled: Set<String>, rowHeight: CGFloat) {
+			resultCount = sections.reduce(0) { $0 + $1.messages.count }
+			let headerHeight: CGFloat = 32
+			for section in sections {
+				let expanded = toggled.contains(section.id) ? section.initiallyCollapsed : !section.initiallyCollapsed
+				entries.append(Entry(id: .folder(section.id), content: .folder(section, expanded: expanded), offset: height, height: headerHeight))
+				height += headerHeight
+				if expanded {
+					for message in section.messages {
+						entries.append(Entry(id: .message(message.id), content: .message(message), offset: height, height: rowHeight))
+						height += rowHeight
+					}
+					messages += section.messages
+				}
+			}
+		}
+
+		func index(at offset: CGFloat) -> Int {
+			var lower = 0, upper = entries.count
+			while lower < upper {
+				let middle = (lower + upper) / 2
+				if entries[middle].end > offset { upper = middle } else { lower = middle + 1 }
+			}
+			return lower
+		}
+
+		func message(at offset: CGFloat) -> MessageSummary? {
+			guard offset >= 0, offset < height else { return nil }
+			return entries[index(at: offset)].message
+		}
+	}
+
+	private static func rowIndex(at offset: CGFloat) -> Int {
+		max(0, Int(offset / rowHeight))
+	}
 
 	/// Only the rows near the viewport exist as views; the rest are replaced by spacers of the same
 	/// height, so scrolling a long mailbox never builds (or keeps) thousands of rows.
-	private var list: some View {
-		ScrollViewReader { proxy in
+	private func list(search: SearchLayout?) -> some View {
+		let messages = search?.messages ?? store.messages
+		return ScrollViewReader { proxy in
 			ScrollView {
-				rows
+				VStack(spacing: 0) {
+					Color.clear.frame(height: 0).id(ListPosition.top)
+					if let search { groupedRows(search) } else { rows }
+				}
 			}
-			.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
 			.focusable()
 			.focused($listFocused)
 			.focusEffectDisabled()
 			.onKeyPress(keys: [.delete, KeyEquivalent("\u{7f}")], phases: .down) { key in
 				guard listFocused, key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
-				let ids = store.multiSelection.isEmpty ? store.selectedID.map { [$0] } ?? [] : Array(store.multiSelection)
+				let selected = store.multiSelection.isEmpty ? store.selectedID.map { [$0] } ?? [] : Array(store.multiSelection)
+				let ids = search == nil ? selected : selected.filter { id in messages.contains { $0.id == id } }
 				guard !ids.isEmpty else { return .ignored }
 				closeSwipe()
 				store.moveToTrash(ids: ids)
 				return .handled
 			}
 			.onMoveCommand { direction in
-				guard let i = store.messages.firstIndex(where: { $0.id == store.selectedID }) else {
-					if let first = store.messages.first { store.select(first.id) }
+				guard let i = messages.firstIndex(where: { $0.id == store.selectedID }) else {
+					if let first = messages.first {
+						store.select(first.id)
+						if search != nil { proxy.scrollTo(ListPosition.top) }
+					}
 					return
 				}
 				let next = direction == .down ? i + 1 : (direction == .up ? i - 1 : i)
-				guard store.messages.indices.contains(next) else { return }
-				store.select(store.messages[next].id)
-				proxy.scrollTo(store.messages[next].id)
+				guard messages.indices.contains(next) else { return }
+				store.select(messages[next].id)
+				proxy.scrollTo(messages[next].id)
 			}
-			.onExitCommand { closeMenu(); closeSwipe() }
+			.onExitCommand { closeSwipe() }
+			.onChange(of: store.searchText) {
+				if store.isSearchActive { proxy.scrollTo(ListPosition.top, anchor: .top) }
+			}
 		}
-		.overlay { menuLayer }
-		// Last, so it sees right clicks before anything below; it lets every other event through.
-		.overlay { RightClickCatcher { openMenu(at: $0) } }
+		.overlay {
+			RightClickCatcher { point, event, view in
+				let offset = scrollPosition.offset + point.y - Self.listInset
+				guard let message = message(at: offset, search: search) else { return }
+				openMenu(for: message, event: event, view: view)
+			}
+		}
 		.onChange(of: store.messages) {
 			if let revealedID, !store.messages.contains(where: { $0.id == revealedID }) { closeSwipe() }
-			resync()
 			loadMoreIfNearEnd()
 		}
-		.onChange(of: listWidth) { _, _ in resync() }
 		.onChange(of: store.sidebar) { closeSwipe() }
 		.onChange(of: store.account?.id) { closeSwipe() }
 		.onChange(of: store.activeViewID) { closeSwipe() }
 		.onChange(of: store.focus) { closeSwipe() }
 		.onChange(of: store.searchText) { closeSwipe() }
+		.onChange(of: store.isSearchActive) { _, searching in
+			if !searching { toggledSections = [] }
+		}
 		.onChange(of: leftSwipe) { closeSwipe() }
 		// Older mail stored by the server fetch, which may not change the rows listed yet.
 		.onChange(of: store.total) { _, _ in loadMoreIfNearEnd() }
 		.overlay {
 			if store.isAwaitingMail {
 				MessageListSkeleton()
-			} else if store.messages.isEmpty, store.loadMoreFailed {
+			} else if store.messages.isEmpty, store.loadMoreFailed, !store.isSearchActive {
 				VStack(spacing: 10) {
 					EmptyStateView(icon: .inbox, title: "Couldn’t Load Messages", message: "The server couldn’t be reached.")
 						.fixedSize(horizontal: false, vertical: true)
 					Button("Retry") { store.retryLoadMore() }.buttonStyle(.pill)
 				}
-			} else if store.messages.isEmpty {
-				if store.searchText.isEmpty {
-					VStack(spacing: 10) {
-						EmptyStateView(icon: .inbox, title: "No Messages").fixedSize(horizontal: false, vertical: true)
-						if store.needsManualOlder { Button("Check Older Mail") { store.retryLoadMore() }.buttonStyle(.pill) }
-					}
-				} else {
+			} else if let search {
+				if search.resultCount == 0, !store.isSearchingServer {
 					EmptyStateView(icon: .search, title: "No Results", message: "Nothing matches “\(store.searchText)”.")
+				}
+			} else if store.messages.isEmpty {
+				VStack(spacing: 10) {
+					EmptyStateView(icon: .inbox, title: "No Messages").fixedSize(horizontal: false, vertical: true)
+					if store.needsManualOlder { Button("Check Older Mail") { store.retryLoadMore() }.buttonStyle(.pill) }
 				}
 			}
 		}
@@ -176,30 +252,24 @@ struct MessageListView: View {
 
 	/// Called by the scroll observer whenever the list scrolls or is resized; moves the window of
 	/// built rows so a row is a real view by the time it scrolls into sight.
-	private func scrolled(offset: CGFloat, viewport: CGFloat) {
+	private func scrolled(offset: CGFloat, viewport: CGFloat, search: SearchLayout?) {
 		if abs(offset - scrollPosition.offset) > 0.5 {
-			if menu != nil { menu = nil }
 			if revealedID != nil { closeSwipe() }
 		}
 		scrollPosition.offset = offset
-		let row = metrics.row(at: offset)
+		let visibleTop = offset - Self.listInset
+		let row = search?.index(at: visibleTop) ?? Self.rowIndex(at: visibleTop)
 		if row != firstVisibleRow { firstVisibleRow = row }
 		if abs(viewport - viewportHeight) > 1 { viewportHeight = viewport }
 		loadMoreIfNearEnd()
 	}
 
-	/// After the messages or their heights change: the row at the scroll offset, redrawn if it moved.
-	private func resync() {
-		let row = metrics.row(at: scrollPosition.offset)
-		if row != firstVisibleRow { firstVisibleRow = row }
-	}
-
 	/// Tells the store where the reader is, after a scroll and after the list changes (a short list
 	/// that does not fill the pane never scrolls); it decides what to load ahead.
 	private func loadMoreIfNearEnd() {
-		guard store.canLoadMore else { return }
+		guard !store.isSearchActive, store.canLoadMore else { return }
 		let count = store.messages.count
-		let lastVisible = count == 0 ? -1 : metrics.row(at: scrollPosition.offset + viewportHeight)
+		let lastVisible = min(Self.rowIndex(at: scrollPosition.offset + viewportHeight - Self.listInset), count - 1)
 		store.loadMore(rowsBelow: count - 1 - lastVisible, screenRows: Int((viewportHeight / Self.rowHeight).rounded(.up)))
 	}
 
@@ -222,50 +292,144 @@ struct MessageListView: View {
 	private var rows: some View {
 		let messages = store.messages
 		let count = messages.count
-		metrics.update(messages: messages, width: listWidth, isDraft: { store.role(of: $0) == "drafts" })
 		let pageRows = max(1, Int((viewportHeight / Self.rowHeight).rounded(.up)))
-		// Worked out from the real scroll offset against these messages' heights. `firstVisibleRow` is only
-		// what makes the list redraw when that changes: after a switch to another folder the old row
-		// number maps to a different place (rows differ in height), which left the viewport on spacers.
+		// Redraw at row boundaries. Use the same offset for both ends of the visible range.
 		_ = firstVisibleRow
-		let first = min(metrics.row(at: scrollPosition.offset), max(count - 1, 0))
+		let visibleTop = scrollPosition.offset - Self.listInset
+		let first = min(Self.rowIndex(at: visibleTop), max(count - 1, 0))
 		let start = max(0, first - Self.bufferPages * pageRows)
 		let end = min(count, first + (Self.bufferPages + 1) * pageRows)
-		let lastVisible = metrics.row(at: scrollPosition.offset + viewportHeight)
-		let prefetchEnd = min(count, first + MailStore.bodyPrefetchLimit, lastVisible + 1)
-		let prefetch = PrefetchWindow(context: store.bodyPrefetchContext, ids: messages[first..<prefetchEnd].map(\.id))
-		let brandKeys = showAvatars ? messages[first..<min(count, lastVisible + 1)].compactMap {
-			store.gmailBrandKey(for: $0, role: store.role(of: $0))
-		} : []
-		return VStack(spacing: 0) {
-			Color.clear.frame(height: metrics.offset(of: start))
+		let lastVisible = min(Self.rowIndex(at: visibleTop + viewportHeight), count - 1)
+		let visible = messages[first..<(lastVisible + 1)]
+		return observedRows(visible: visible) {
+			Color.clear.frame(height: CGFloat(start) * Self.rowHeight)
 			if start < end {
 				ForEach(Array(messages[start..<end].enumerated()), id: \.element.id) { offset, message in
 					let index = start + offset
 					let nextIsSelected = messages.indices.contains(index + 1) && (store.multiSelection.isEmpty ? messages[index + 1].id == store.selectedID : store.multiSelection.contains(messages[index + 1].id))
 					let selected = store.multiSelection.isEmpty ? message.id == store.selectedID : store.multiSelection.contains(message.id)
 					row(message, selected: selected, showsDivider: index < count - 1 && !selected && !nextIsSelected,
-							isVisible: index >= first && index <= lastVisible, height: metrics.height(at: index))
+								isVisible: index >= first && index <= lastVisible)
 						.id(message.id)
 				}
 			}
-			Color.clear.frame(height: max(metrics.offset(of: count) - metrics.offset(of: end), 0))
+			Color.clear.frame(height: CGFloat(count - end) * Self.rowHeight)
 			if count > 0 { footer }
 		}
-		.background(ScrollObserver { offset, viewport in scrolled(offset: offset, viewport: viewport) })
-		.background(MessageSwipeReader(target: swipeTarget, update: updateSwipe, finish: finishSwipe))
-		.padding(.vertical, Self.listInset)
-		.task(id: brandKeys, priority: .utility) {
-			store.setVisibleGmailBrands([])
-			guard !brandKeys.isEmpty else { return }
-			do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-			store.setVisibleGmailBrands(brandKeys)
-		}
-		.onDisappear { store.setVisibleGmailBrands([]) }
-		.task(id: prefetch, priority: .utility) { await store.prefetchBodies(prefetch.ids, in: prefetch.context) }
 	}
 
-	private func row(_ message: MessageSummary, selected: Bool, showsDivider: Bool, isVisible: Bool, height: CGFloat) -> some View {
+	private func groupedRows(_ search: SearchLayout) -> some View {
+		_ = firstVisibleRow
+		let visibleTop = scrollPosition.offset - Self.listInset
+		let visibleBottom = visibleTop + viewportHeight
+		let buffer = viewportHeight * CGFloat(Self.bufferPages)
+		let start = search.index(at: visibleTop - buffer)
+		let end = search.index(at: visibleBottom + buffer)
+		let entries = search.entries[start..<end]
+		let visible = entries.filter { $0.end > visibleTop && $0.offset < visibleBottom }.compactMap(\.message)
+		return observedRows(visible: visible, search: search) {
+			Color.clear.frame(height: entries.first?.offset ?? search.height)
+			ForEach(Array(entries.enumerated()), id: \.element.id) { offset, entry in
+				switch entry.content {
+				case .folder(let section, let expanded):
+					searchSectionHeader(section, expanded: expanded)
+						.frame(height: entry.height)
+				case .message(let message):
+					let selected = isSelected(message)
+					let next = start + offset + 1
+					let following = search.entries.indices.contains(next) ? search.entries[next].message : nil
+					let showsDivider = following.map { !selected && !isSelected($0) } ?? false
+					row(message, selected: selected, showsDivider: showsDivider,
+						isVisible: entry.end > visibleTop && entry.offset < visibleBottom, selectionOrder: search.messages)
+						.id(message.id)
+				}
+			}
+			Color.clear.frame(height: search.height - (entries.last?.end ?? search.height))
+		}
+	}
+
+	private func searchSectionHeader(_ section: MailStore.SearchResultSection, expanded: Bool) -> some View {
+		Button {
+			closeSwipe()
+			if expanded { clearSelection(in: section) }
+			if toggledSections.remove(section.id) == nil { toggledSections.insert(section.id) }
+		} label: {
+			HStack(spacing: 8) {
+				Image(systemName: expanded ? "chevron.down" : "chevron.right")
+					.font(.system(size: 9, weight: .semibold)).frame(width: 12)
+					.foregroundStyle(.secondary).accessibilityHidden(true)
+				Text(section.title).font(Typography.body).fontWeight(.semibold).lineLimit(1)
+				Spacer(minLength: 4)
+				Text(section.messages.count, format: .number).font(Typography.meta).foregroundStyle(.secondary)
+			}
+			.padding(.horizontal, 16)
+			.frame(maxWidth: .infinity, maxHeight: .infinity)
+			.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.background(AppTheme.elevated)
+		.accessibilityValue(expanded ? "Expanded" : "Collapsed")
+	}
+
+	private func clearSelection(in section: MailStore.SearchResultSection) {
+		let hidden = Set(section.messages.map(\.id))
+		let remaining = store.multiSelection.subtracting(hidden)
+		if let selected = store.selectedID, hidden.contains(selected) {
+			let next = store.messages.first { remaining.contains($0.id) }
+			store.select(next?.id)
+			if remaining.count > 1 { store.multiSelection = remaining }
+		} else if remaining != store.multiSelection {
+			if remaining.count == 1 { store.select(remaining.first) }
+			else { store.multiSelection = remaining }
+		}
+	}
+
+	private func observedRows<Rows: View, Visible: Collection>(
+		visible: Visible,
+		search: SearchLayout? = nil,
+		@ViewBuilder rows: () -> Rows
+	) -> some View where Visible.Element == MessageSummary {
+		let prefetch = PrefetchWindow(context: store.bodyPrefetchContext, ids: visible.map(\.id))
+		let brandKeys = showAvatars && scenePhase == .active ? visible.compactMap {
+			store.imapBrandKey(for: $0, role: store.role(of: $0))
+		} : []
+		let brands = store.imapSenderBrands
+		let lookupKeys = brands.online ? brandKeys : []
+		let deadline = brands.nextDisplayDeadline(for: brandKeys)
+		return VStack(spacing: 0, content: rows)
+			.background(ScrollObserver { offset, viewport in scrolled(offset: offset, viewport: viewport, search: search) })
+			.background(MessageSwipeReader(
+				target: { swipeTarget(at: $0, search: search) }, update: updateSwipe,
+				finish: { finishSwipe($0, offset: $1, result: $2, search: search) }
+			))
+			.padding(.vertical, Self.listInset)
+			.task(id: lookupKeys, priority: .utility) {
+				store.setVisibleIMAPBrands([])
+				guard !lookupKeys.isEmpty else { return }
+				do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+				store.setVisibleIMAPBrands(lookupKeys)
+			}
+			.task(id: deadline, priority: .utility) { if let deadline { await brands.maintainDisplay(deadline) } }
+			.onDisappear { store.setVisibleIMAPBrands([]) }
+			.task(id: prefetch, priority: .utility) { await store.prefetchBodies(prefetch.ids, in: prefetch.context) }
+	}
+
+	private func isSelected(_ message: MessageSummary) -> Bool {
+		store.multiSelection.isEmpty ? message.id == store.selectedID : store.multiSelection.contains(message.id)
+	}
+
+	private func extendSelection(to id: String, in messages: [MessageSummary]?) {
+		guard let messages else { store.extendSelection(to: id); return }
+		guard let anchor = messages.firstIndex(where: { $0.id == store.selectedID }),
+			  let target = messages.firstIndex(where: { $0.id == id }), anchor != target else {
+			store.select(id)
+			return
+		}
+		store.multiSelection = Set(messages[min(anchor, target)...max(anchor, target)].map(\.id))
+	}
+
+	private func row(_ message: MessageSummary, selected: Bool, showsDivider: Bool, isVisible: Bool,
+					 selectionOrder: [MessageSummary]? = nil) -> some View {
 		let role = store.role(of: message)
 		let offset = revealedID == message.id ? swipeOffset : 0
 		let leftAllowed = leftSwipe == .archive ? role != "archive" : role != "trash"
@@ -286,7 +450,7 @@ struct MessageListView: View {
 							.padding(.horizontal, 8)
 						Text(trailing ? leftTitle : (message.seen ? "Unread" : "Read")).font(.caption).fixedSize()
 					}
-					.frame(width: abs(offset), height: height)
+					.frame(width: abs(offset), height: Self.rowHeight)
 					.clipped()
 					.contentShape(Rectangle())
 				}
@@ -294,16 +458,16 @@ struct MessageListView: View {
 				.accessibilityLabel(trailing ? leftTitle : readTitle)
 				.frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
 			}
-			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menu?.id == message.id,
-					   showsDivider: showsDivider, height: height,
+			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menuTarget == message.id,
+					   showsDivider: showsDivider,
 					   brandLookup: isVisible && showAvatars ? store.messageBrandLookup(for: message, role: role) : nil,
-					   gmailBrandImage: isVisible && showAvatars ? store.cachedGmailBrand(for: message, role: role) : nil)
+					   imapBrandImage: showAvatars ? store.cachedIMAPBrand(for: message, role: role) : nil)
 				.background(AppTheme.mailBackground)
 				.onTapGesture {
 					listFocused = true
 					if revealedID != nil { closeSwipe(); return }
 					let flags = NSEvent.modifierFlags
-					if flags.contains(.shift) { store.extendSelection(to: message.id) }
+				if flags.contains(.shift) { extendSelection(to: message.id, in: selectionOrder) }
 					else if flags.contains(.command) { store.toggleSelection(of: message.id) }
 					else { store.select(message.id) }
 				}
@@ -318,9 +482,14 @@ struct MessageListView: View {
 		.clipped()
 	}
 
-	private func swipeTarget(at y: CGFloat) -> MailSwipeTarget? {
-		guard menu == nil, y >= 0, y < metrics.offset(of: store.messages.count) else { return nil }
-		let message = store.messages[metrics.row(at: y)]
+	private func message(at offset: CGFloat, search: SearchLayout?) -> MessageSummary? {
+		if let search { return search.message(at: offset) }
+		let index = Self.rowIndex(at: offset)
+		return offset >= 0 && store.messages.indices.contains(index) ? store.messages[index] : nil
+	}
+
+	private func swipeTarget(at offset: CGFloat, search: SearchLayout?) -> MailSwipeTarget? {
+		guard menuTarget == nil, let message = message(at: offset, search: search) else { return nil }
 		let role = store.role(of: message)
 		return MailSwipeTarget(id: message.id, account: store.accountID(of: message) ?? store.account?.id ?? "",
 							   allowsLeft: leftSwipe == .archive ? role != "archive" : role != "trash",
@@ -332,8 +501,8 @@ struct MessageListView: View {
 		swipeOffset = offset
 	}
 
-	private func finishSwipe(_ target: MailSwipeTarget, offset: CGFloat, result: MailSwipeGesture.Finish) {
-		guard let message = store.messages.first(where: { $0.id == target.id }),
+	private func finishSwipe(_ target: MailSwipeTarget, offset: CGFloat, result: MailSwipeGesture.Finish, search: SearchLayout?) {
+		guard let message = (search?.messages ?? store.messages).first(where: { $0.id == target.id }),
 			  (store.accountID(of: message) ?? store.account?.id ?? "") == target.account else { closeSwipe(); return }
 		switch result {
 		case .close: closeSwipe()
@@ -357,73 +526,37 @@ struct MessageListView: View {
 
 	// MARK: Right-click menu
 
-	/// Opens the menu on the row under a right click, at the click. A click below the last row does nothing.
-	private func openMenu(at point: CGPoint) {
+	private func openMenu(for message: MessageSummary, event: NSEvent, view: NSView) {
 		closeSwipe()
-		let y = scrollPosition.offset + point.y - Self.listInset
-		guard y >= 0, y < metrics.offset(of: store.messages.count) else { closeMenu(); return }
-		let message = store.messages[metrics.row(at: y)]
-		// A right click outside the picked rows leaves the multiple selection.
 		if !store.multiSelection.isEmpty, !store.multiSelection.contains(message.id) { store.select(message.id) }
-		withAnimation(.snappy(duration: 0.2)) { menu = ContextMenuTarget(id: message.id, point: point) }
-	}
+		menuTarget = message.id
+		defer { menuTarget = nil }
 
-	private func closeMenu() {
-		guard menu != nil else { return }
-		withAnimation(.snappy(duration: 0.2)) { menu = nil }
-	}
-
-	/// The menu over the list: a click anywhere else closes it. The card opens at the click, flips to
-	/// the other side of it when it would run past an edge, and is kept inside the list, which clips
-	/// whatever sticks out of it.
-	private var menuLayer: some View {
-		GeometryReader { geo in
-			if let target = menu, let message = store.messages.first(where: { $0.id == target.id }) {
-				let size = menuSize ?? CGSize(width: Self.menuWidth, height: Self.menuHeight)
-				let margin: CGFloat = 8
-				let flipX = target.point.x + size.width > geo.size.width - margin
-				let flipY = target.point.y + size.height > geo.size.height - margin
-				let x = min(max(flipX ? target.point.x - size.width : target.point.x, margin), max(geo.size.width - size.width - margin, margin))
-				let y = min(max(flipY ? target.point.y - size.height : target.point.y, margin), max(geo.size.height - size.height - margin, margin))
-				ZStack(alignment: .topLeading) {
-					Color.clear.contentShape(Rectangle()).onTapGesture { closeMenu() }
-					menuCard(for: message, anchor: UnitPoint(x: flipX ? 1 : 0, y: flipY ? 1 : 0))
-						.fixedSize()
-						.onGeometryChange(for: CGSize.self) { $0.size } action: { menuSize = $0 }
-						.offset(x: x, y: y)
-						// Hidden for the one pass before its size is known, so it never shows out of place.
-						.opacity(menuSize == nil ? 0 : 1)
-				}
-			}
+		let ids = store.actionIDs(for: message.id)
+		let idSet = Set(ids)
+		let picked = store.messages.filter { idSet.contains($0.id) }
+		let trash = picked.count == ids.count && picked.allSatisfy { store.role(of: $0) == "trash" }
+		let role = store.role(of: message)
+		let menu = NSMenu()
+		menu.autoenablesItems = false
+		func add(_ title: String, _ icon: AppIcon, enabled: Bool = true, action: @escaping () -> Void) {
+			let item = MessageMenuItem(title: title, action: action)
+			item.image = icon.appKitImage
+			item.isEnabled = enabled
+			menu.addItem(item)
 		}
-	}
-
-	/// The "…" menu's card and rows, with the actions of a message.
-	private func menuCard(for m: MessageSummary, anchor: UnitPoint) -> some View {
-		let role = store.role(of: m)
-		let ids = store.actionIDs(for: m.id)
-		let many = ids.count > 1
-		let picked = ids.compactMap { id in store.messages.first { $0.id == id } }
-		let trashSelection = picked.count == ids.count && picked.allSatisfy { store.role(of: $0) == "trash" }
-		func choose(_ action: () -> Void) {
-			closeMenu()
-			action()
-		}
-		let font = Self.menuFont
-		return DropdownCard(width: Self.menuWidth, anchor: anchor, spacing: 1) {
-			DropdownRow(label: "Reply", icon: .reply, isEnabled: !many, labelFont: font, verticalPadding: 3.5) { choose { store.reply(to: m.id, all: false) } }
-			DropdownRow(label: "Forward", icon: .forward, isEnabled: !many, labelFont: font, verticalPadding: 3.5) { choose { store.forward(m.id) } }
-			DropdownDivider()
-			let allFlagged = picked.allSatisfy(\.flagged)
-			let allRead = picked.allSatisfy(\.seen)
-			DropdownRow(label: allFlagged ? "Remove Flag" : "Flag", icon: allFlagged ? .unflag : .flag, labelFont: font, verticalPadding: 3.5) { choose { store.toggleFlag(ids: ids) } }
-			DropdownRow(label: allRead ? "Mark as Unread" : "Mark as Read", icon: allRead ? .markUnread : .markRead, labelFont: font, verticalPadding: 3.5) { choose { store.toggleRead(ids: ids) } }
-			DropdownDivider()
-			DropdownRow(label: "Archive", icon: .archive, isEnabled: role != "archive", labelFont: font, verticalPadding: 3.5) { choose { store.archive(ids: ids) } }
-			DropdownRow(label: "Move to Junk", icon: .junk, isEnabled: role != "junk", labelFont: font, verticalPadding: 3.5) { choose { store.junk(ids: ids) } }
-			DropdownRow(label: trashSelection ? "Delete Permanently" : "Delete", icon: .trash,
-						isEnabled: !trashSelection || !store.trashBusy, labelFont: font, verticalPadding: 3.5) { choose { store.trash(ids: ids) } }
-		}
+		add("Reply", .reply, enabled: ids.count == 1) { store.reply(to: message.id, all: false) }
+		add("Forward", .forward, enabled: ids.count == 1) { store.forward(message.id) }
+		menu.addItem(.separator())
+		let flagged = picked.allSatisfy(\.flagged)
+		add(flagged ? "Remove Flag" : "Flag", flagged ? .unflag : .flag) { store.toggleFlag(ids: ids) }
+		let read = picked.allSatisfy(\.seen)
+		add(read ? "Mark as Unread" : "Mark as Read", read ? .markUnread : .markRead) { store.toggleRead(ids: ids) }
+		menu.addItem(.separator())
+		add("Archive", .archive, enabled: role != "archive") { store.archive(ids: ids) }
+		add("Move to Junk", .junk, enabled: role != "junk") { store.junk(ids: ids) }
+		add(trash ? "Delete Permanently" : "Delete", .trash, enabled: !trash || !store.cleanupBusy) { store.trash(ids: ids) }
+		NSMenu.popUpContextMenu(menu, with: event, for: view)
 	}
 }
 
@@ -449,7 +582,7 @@ struct MessageListSkeleton: View {
 				}
 				.padding(.leading, MessageRow.textInset)
 				.padding(.trailing, 16)
-				.padding(.vertical, 14)
+				.frame(height: MessageListView.rowHeight)
 				.overlay(alignment: .bottom) {
 					Rectangle().fill(AppTheme.cardStroke.opacity(0.7)).frame(height: 1).padding(.leading, MessageRow.textInset).padding(.trailing, 16)
 				}
@@ -463,10 +596,27 @@ struct MessageListSkeleton: View {
 	}
 }
 
+private final class MessageMenuItem: NSMenuItem {
+	private let performAction: () -> Void
+
+	init(title: String, action: @escaping () -> Void) {
+		performAction = action
+		super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+		target = self
+	}
+
+	required init(coder: NSCoder) {
+		performAction = {}
+		super.init(coder: coder)
+	}
+
+	@objc private func invoke() { performAction() }
+}
+
 /// Reports right clicks (and control-clicks) on the view it covers, as a point from that view's top-left
 /// corner. It is only hit by those clicks; hovers, scrolls and ordinary clicks fall through to what is under it.
 struct RightClickCatcher: NSViewRepresentable {
-	var onRightClick: (CGPoint) -> Void
+	var onRightClick: (CGPoint, NSEvent, NSView) -> Void
 
 	func makeNSView(context: Context) -> CatcherView {
 		let view = CatcherView()
@@ -477,7 +627,7 @@ struct RightClickCatcher: NSViewRepresentable {
 	func updateNSView(_ view: CatcherView, context: Context) { view.onRightClick = onRightClick }
 
 	final class CatcherView: NSView {
-		var onRightClick: ((CGPoint) -> Void)?
+		var onRightClick: ((CGPoint, NSEvent, NSView) -> Void)?
 
 		override var isFlipped: Bool { true }
 
@@ -493,7 +643,7 @@ struct RightClickCatcher: NSViewRepresentable {
 			if event.modifierFlags.contains(.control) { report(event) } else { super.mouseDown(with: event) }
 		}
 
-		private func report(_ event: NSEvent) { onRightClick?(convert(event.locationInWindow, from: nil)) }
+		private func report(_ event: NSEvent) { onRightClick?(convert(event.locationInWindow, from: nil), event, self) }
 	}
 }
 
@@ -506,8 +656,6 @@ struct MessageRow: View {
 	static let avatarTop: CGFloat = 10
 	/// Where a row's text starts: after the avatar column, or past the unread dot's margin without one.
 	static var textInset: CGFloat { ReadingSettings.showAvatars ? avatarInset + avatarSize + 10 : 30 }
-	/// The shortest a row can be: the avatar and its margins.
-	static var minHeight: CGFloat { ReadingSettings.showAvatars ? avatarTop + avatarSize + 9 : 34 }
 
 	@Environment(MailStore.self) private var store
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
@@ -519,10 +667,8 @@ struct MessageRow: View {
 	var isMenuTarget = false
 	@Environment(\.messageAvatars) private var messageAvatars
 	let showsDivider: Bool
-	/// From `RowMetrics`: shorter than `MessageListView.rowHeight` when the preview is short or absent.
-	var height: CGFloat = MessageListView.rowHeight
 	var brandLookup: MessageBrandCache.Lookup?
-	var gmailBrandImage: NSImage?
+	var imapBrandImage: NSImage?
 
 	@State private var isHovering = false
 
@@ -533,7 +679,6 @@ struct MessageRow: View {
 	}
 
 	private var subject: String { message.subject.trimmingCharacters(in: .whitespaces) }
-	private var preview: String { PreviewText.plain(message.preview) }
 
 	/// "(No Subject)", dimmed and italic, where a subject should be.
 	private var noSubject: some View {
@@ -545,18 +690,20 @@ struct MessageRow: View {
 	private var subjectFont: Font { message.seen ? Typography.body : Typography.body.weight(.semibold) }
 
 	var body: some View {
+		let showsSubjectInTitle = title.isEmpty && !isDraft
+		let preview = PreviewText.forMessageList(message.preview, attachmentName: message.attachmentName)
 		VStack(alignment: .leading, spacing: 2) {
 			HStack {
 				// With no sender, the subject (or its placeholder) takes the title's place.
-				if title.isEmpty && !isDraft {
+				if showsSubjectInTitle {
 					if subject.isEmpty { noSubject } else { Text(subject).font(titleFont).foregroundStyle(.primary).lineLimit(1) }
 				} else {
 					Text(title.isEmpty ? "Draft" : title).font(titleFont).foregroundStyle(.primary).lineLimit(1)
 				}
 				Spacer(minLength: 4)
-				if title.isEmpty && !isDraft {
+				if showsSubjectInTitle {
 					if message.hasAttachment { HIcon(.attachment, size: 13).foregroundStyle(.secondary) }
-					if message.flagged { HIcon(.flag, size: 13).foregroundStyle(.orange) }
+					if message.flagged { HIcon(.flagged, size: 13).foregroundStyle(.orange) }
 				}
 				Text(MailDate.list(message.date))
 					.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
@@ -567,22 +714,29 @@ struct MessageRow: View {
 						.accessibilityLabel(Text(verbatim: badge.address))
 				}
 			}
-			if !(title.isEmpty && !isDraft) {
+			if showsSubjectInTitle {
+				Text(verbatim: " ").font(Typography.body).accessibilityHidden(true)
+			} else {
 				HStack(spacing: 4) {
 					if subject.isEmpty { noSubject } else { Text(subject).font(subjectFont).foregroundStyle(.primary).lineLimit(1) }
 					Spacer(minLength: 4)
 					if message.hasAttachment { HIcon(.attachment, size: 13).foregroundStyle(.secondary) }
-					if message.flagged { HIcon(.flag, size: 13).foregroundStyle(.orange) }
+					if message.flagged { HIcon(.flagged, size: 13).foregroundStyle(.orange) }
 				}
 			}
-			if !preview.isEmpty {
-				Text(preview).font(Typography.notice).foregroundStyle(.secondary).opacity(message.seen ? 0.8 : 1).lineLimit(2)
-			}
+			Text(verbatim: preview)
+				.font(Typography.notice)
+				.foregroundStyle(.secondary)
+				.opacity(message.seen ? 0.8 : 1)
+				.lineLimit(1, reservesSpace: true)
+				.truncationMode(.tail)
+				.accessibilityHidden(preview.isEmpty)
 		}
 		.padding(.leading, MessageRow.textInset)
 		.padding(.trailing, 16)
 		.padding(.vertical, 9)
-		.frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+		.frame(maxWidth: .infinity, alignment: .leading)
+		.frame(height: MessageListView.rowHeight, alignment: .top)
 		.background(
 			RoundedRectangle(cornerRadius: 10, style: .continuous)
 				.fill(isSelected ? AppTheme.railSelection : (isHovering || isMenuTarget ? AppTheme.rowHighlight : .clear))
@@ -598,7 +752,7 @@ struct MessageRow: View {
 		)
 		.overlay(alignment: .topLeading) {
 			if showAvatars {
-				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize, usesProjectLogo: !isDraft, brandLookup: brandLookup, gmailBrandImage: gmailBrandImage)
+				SenderAvatar(email: isDraft ? "" : message.fromEmail, name: title, size: MessageRow.avatarSize, usesProjectLogo: !isDraft, brandLookup: brandLookup, imapBrandImage: imapBrandImage)
 					.padding(.leading, MessageRow.avatarInset).padding(.top, MessageRow.avatarTop)
 			}
 		}
@@ -624,7 +778,7 @@ struct SenderAvatar: View {
 	var size: CGFloat = 32
 	var usesProjectLogo = false
 	var brandLookup: MessageBrandCache.Lookup?
-	var gmailBrandImage: NSImage?
+	var imapBrandImage: NSImage?
 	@State private var brand: (lookup: MessageBrandCache.Lookup, image: NSImage)?
 
 	private var identity: String {
@@ -641,7 +795,7 @@ struct SenderAvatar: View {
 		let projectImage = usesProjectLogo ? messageAvatars.senderKey(for: email).flatMap { store.avatars.images[$0] } : nil
 		let workspaceBrand = brand.flatMap { $0.lookup == brandLookup ? $0.image : nil }
 		Group {
-			if let verifiedImage = workspaceBrand ?? gmailBrandImage {
+			if let verifiedImage = workspaceBrand ?? imapBrandImage {
 				Image(nsImage: verifiedImage).resizable().scaledToFit()
 					.frame(width: size, height: size)
 					.background(.white)
@@ -671,79 +825,37 @@ struct SenderAvatar: View {
 	}
 }
 
-/// Row heights, worked out from the messages instead of from laid-out views. A row is sender, subject
-/// and up to two preview lines; a short preview takes one line, none takes none, and a message with
-/// no sender drops the subject line. Line counts are measured once per message and width.
-@MainActor
-final class RowMetrics {
-	private var heights: [CGFloat] = []
-	private var offsets: [CGFloat] = [0]
-	private var lines: [String: (preview: String, count: Int)] = [:]
-	private var width: CGFloat = 0
-	/// What the heights were last worked out for. The list's body asks on every scroll step, and the
-	/// messages are usually the same array, which compares at once.
-	private var measured: [MessageSummary] = []
+/// Participates in the same SwiftUI update as the list rows. Window visibility
+/// changes also release pending notifications when a mailbox is closed or minimized.
+private struct MailListFrame: NSViewRepresentable {
+	let store: MailStore
+	let revision: Int
 
-	private static let noticeFont = NSFont.systemFont(ofSize: Typography.baseSize - 1)
-	private static func lineHeight(_ font: NSFont) -> CGFloat { ceil(font.ascender - font.descender + font.leading) }
-	static let noticeLine = lineHeight(noticeFont)
-	static let bodyLine = lineHeight(NSFont.systemFont(ofSize: Typography.baseSize))
+	final class Surface: NSView {
+		weak var store: MailStore?
 
-	func update(messages: [MessageSummary], width: CGFloat, isDraft: (MessageSummary) -> Bool) {
-		// Preview text spans the row minus its insets.
-		let textWidth = max(width - MessageRow.textInset - 16, 40)
-		if abs(textWidth - self.width) > 0.5 { self.width = textWidth; lines.removeAll(keepingCapacity: true); measured = [] }
-		else if heights.count == messages.count, messages == measured { return }
-		measured = messages
-		heights.removeAll(keepingCapacity: true)
-		offsets.removeAll(keepingCapacity: true)
-		heights.reserveCapacity(messages.count)
-		offsets.reserveCapacity(messages.count + 1)
-		var total: CGFloat = 0
-		offsets.append(0)
-		for message in messages {
-			let h = height(for: message, isDraft: isDraft(message))
-			heights.append(h)
-			total += h
-			offsets.append(total)
+		override func viewDidMoveToWindow() {
+			super.viewDidMoveToWindow()
+			let name = NSWindow.didChangeOcclusionStateNotification
+			NotificationCenter.default.removeObserver(self, name: name, object: nil)
+			if let window {
+				NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged), name: name, object: window)
+			}
+			visibilityChanged()
 		}
+
+		@objc private func visibilityChanged() { store?.checkMailListPresentation() }
+		override func viewDidHide() { super.viewDidHide(); visibilityChanged() }
+		override func hitTest(_ point: NSPoint) -> NSView? { nil }
 	}
 
-	func height(at index: Int) -> CGFloat { heights.indices.contains(index) ? heights[index] : MessageListView.rowHeight }
-
-	/// Where row `index` starts (or, past the last row, the end of the list).
-	func offset(of index: Int) -> CGFloat { offsets.isEmpty ? 0 : offsets[min(max(index, 0), offsets.count - 1)] }
-
-	/// The row containing a scroll offset.
-	func row(at y: CGFloat) -> Int {
-		var low = 0, high = max(offsets.count - 2, 0)
-		while low < high {
-			let mid = (low + high + 1) / 2
-			if offsets[mid] <= y { low = mid } else { high = mid - 1 }
-		}
-		return low
+	func makeNSView(context: Context) -> Surface {
+		let view = Surface()
+		view.store = store
+		return view
 	}
 
-	private func height(for message: MessageSummary, isDraft: Bool) -> CGFloat {
-		let hasSender = !(isDraft ? message.toDisplay : message.senderDisplay).trimmingCharacters(in: .whitespaces).isEmpty
-		let previewLines = previewLineCount(message)
-		// Start from the full row (sender, subject, two preview lines) and take away what is missing.
-		var h = MessageListView.rowHeight
-		if !(hasSender || isDraft) { h -= 2 + Self.bodyLine }
-		h -= CGFloat(2 - previewLines) * Self.noticeLine
-		if previewLines == 0 { h -= 2 }
-		return max(ceil(h), MessageRow.minHeight)
-	}
-
-	private func previewLineCount(_ message: MessageSummary) -> Int {
-		let text = PreviewText.plain(message.preview)
-		if text.isEmpty { return 0 }
-		if let hit = lines[message.id], hit.preview == text { return hit.count }
-		let box = (text as NSString).boundingRect(
-			with: NSSize(width: width, height: .greatestFiniteMagnitude),
-			options: .usesLineFragmentOrigin, attributes: [.font: Self.noticeFont])
-		let count = box.height > Self.noticeLine * 1.5 ? 2 : 1
-		lines[message.id] = (text, count)
-		return count
+	func updateNSView(_ view: Surface, context: Context) {
+		store.mailListUpdated(view, revision: revision)
 	}
 }
