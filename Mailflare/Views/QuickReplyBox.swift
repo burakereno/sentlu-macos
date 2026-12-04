@@ -15,7 +15,11 @@ struct QuickReplyBox: View {
 	@Binding var error: String?
 
 	@State private var isActive = false
-	@State private var html = ""
+	@AppStorage(ReadingSettings.quickReplyAllKey) private var defaultReplyAll = false
+	@State private var editedDraft: QuickReplies.Draft?
+	@State private var preview: MailStore.QuickReplyAllPreview?
+	@State private var previewError: String?
+	@State private var previewRequest = 0
 	/// The editor's text height, as it reports it.
 	@State private var textHeight: CGFloat = Self.lineHeight
 	/// The editor web view has loaded; until then the one-line text stands in for it.
@@ -37,10 +41,22 @@ struct QuickReplyBox: View {
 	private static let inactiveHeight: CGFloat = lineHeight + 8 + 10
 
 	private var key: String { store.quickReplyKey(source) }
-	private var isBlank: Bool { PreviewText.plain(html).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+	private var draft: QuickReplies.Draft {
+		get { editedDraft ?? QuickReplies.Draft(replyAll: defaultReplyAll) }
+		nonmutating set {
+			editedDraft = newValue
+			store.keepQuickReply(newValue, source: source)
+		}
+	}
+	private var needsRecipientPreview: Bool {
+		draft.replyAll && (isActive || !draft.html.isEmpty || !attachments.isEmpty)
+	}
+	private var isBlank: Bool { PreviewText.plain(draft.html).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 	/// A reply needs words or a file to go.
-	private var canSend: Bool { !isBlank || !attachments.isEmpty }
-	private var placeholder: String { "Reply to \(message.senderDisplay)…" }
+	private var canSend: Bool {
+		(!isBlank || !attachments.isEmpty) && (!draft.replyAll || preview?.to.isEmpty == false)
+	}
+	private let placeholder = "Write a reply…"
 	private var editorHeight: CGFloat {
 		min(max(textHeight, Self.lineHeight * Self.minLines), Self.lineHeight * Self.maxLines)
 	}
@@ -48,18 +64,38 @@ struct QuickReplyBox: View {
 	var body: some View {
 		VStack(alignment: .leading, spacing: 4) {
 			if isActive {
-				FormattingToolbar(controller: controller, iconSize: RailMetrics.iconSize - 2)
-					.withLeading(AIPromptMenu(
-						controller: controller, html: html, message: message,
-						isOpen: $promptEditorOpen, isRunning: $aiRunning))
-					.padding(.horizontal, -4)
-					.transition(.opacity)
+				HStack(spacing: 8) {
+					ScrollView(.horizontal) {
+						FormattingToolbar(controller: controller, iconSize: RailMetrics.iconSize - 2)
+							.withLeading(AIPromptMenu(
+								controller: controller, html: draft.html, message: message,
+								isOpen: $promptEditorOpen, isRunning: $aiRunning))
+							.fixedSize()
+					}
+					.scrollIndicators(.hidden)
+					.scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+					.frame(maxWidth: .infinity, alignment: .leading)
+					.frame(height: TitlebarIconButton.size)
+					// Keep the tools inside their column while their hover labels extend below it.
+					.scrollClipDisabled()
+					.mask { Rectangle().padding(.vertical, -2 * TitlebarIconButton.size) }
+					replyModePicker
+				}
+				.padding(.leading, -4)
+				.zIndex(1)
+				.transition(.opacity)
+				if draft.replyAll { recipientPreview.frame(maxWidth: .infinity, alignment: .trailing) }
 			}
 			if !attachments.isEmpty { attachmentChips }
 			if let error { Text(error).font(Typography.meta).foregroundStyle(.red) }
 			ZStack(alignment: .topLeading) {
-				if !isActive || !editorReady { summaryLine }
-				if isActive { editor }
+				if isActive {
+					if !editorReady { summaryLine }
+					editor
+				} else {
+					Button(action: activate) { summaryLine }
+						.buttonStyle(.plain)
+				}
 			}
 			// Clear of the Send button floating over the corner.
 			.padding(.trailing, Self.sendSize + 6)
@@ -67,16 +103,63 @@ struct QuickReplyBox: View {
 		}
 		// A little more below than above, so the line sits centred in the card.
 		.padding(.leading, 14).padding(.trailing, 8).padding(.top, 8).padding(.bottom, 10)
-		.background(AppTheme.composerFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(isActive ? AppTheme.outline : AppTheme.composerStroke, lineWidth: 1))
+		.background {
+			RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.composerFill)
+				.onTapGesture { if isActive { controller.focus() } else { activate() } }
+		}
+		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(isActive ? AppTheme.outline : AppTheme.composerStroke, lineWidth: 1).allowsHitTesting(false))
 		.overlay(alignment: .bottomTrailing) { sendButton.padding(.trailing, 6).padding(.bottom, (Self.inactiveHeight - Self.sendSize) / 2) }
 		.contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-		.onTapGesture { if isActive { controller.focus() } else { activate() } }
 		.background(OutsideClickMonitor(isActive: isActive && !promptEditorOpen && !aiRunning) { deactivate() })
 		.padding(.horizontal, 16).padding(.vertical, 11)
-		.onAppear { html = store.quickReplies.reply(for: key) }
-		.onChange(of: attachments.count) { old, new in if new > old { activate() } }
+		.onAppear { editedDraft = store.quickReplies.draft(for: key) }
+		.onChange(of: needsRecipientPreview, initial: true) { _, needed in
+			if needed && previewRequest == 0 { previewRequest = 1 }
+		}
+		.task(id: previewRequest) {
+			guard previewRequest > 0 else { return }
+			previewError = nil
+			do {
+				let result = try await store.prepareQuickReplyAll(to: source)
+				if !Task.isCancelled { preview = result }
+			} catch {
+				if !Task.isCancelled { previewError = describe(error) }
+			}
+		}
+		.onChange(of: attachments.count) { old, new in
+			if new > old {
+				if editedDraft == nil { editedDraft = draft }
+				activate()
+			}
+		}
 		.attachmentDrop { addFiles($0) }
+	}
+
+	private var replyModePicker: some View {
+		Picker("Reply mode", selection: Binding(get: { draft.replyAll }, set: { draft.replyAll = $0 })) {
+			Text("Reply").tag(false)
+			Text("Reply All").tag(true)
+		}
+		.labelsHidden().pickerStyle(.menu).controlSize(.small).fixedSize()
+		.disabled(sending)
+	}
+
+	@ViewBuilder private var recipientPreview: some View {
+		if let preview {
+			if preview.to.isEmpty {
+				Text("No reply recipients").font(Typography.meta).foregroundStyle(.secondary)
+			} else {
+				QuickReplyRecipients(to: preview.to, cc: preview.cc)
+			}
+		} else if let previewError {
+			HStack {
+				Text(previewError).lineLimit(2).help(previewError)
+				Button("Retry") { previewRequest += 1 }.buttonStyle(.link)
+			}
+			.font(Typography.meta)
+		} else {
+			Text("Loading recipients…").font(Typography.meta).foregroundStyle(.secondary)
+		}
 	}
 
 	private func addFiles(_ urls: [URL]) {
@@ -120,7 +203,7 @@ struct QuickReplyBox: View {
 
 	/// The reply so far on one line, or the prompt when there is none.
 	private var summaryLine: some View {
-		Text(isBlank ? placeholder : PreviewText.plain(html))
+		Text(isBlank ? placeholder : PreviewText.plain(draft.html))
 			.font(.system(size: 14))
 			.foregroundStyle(isBlank ? .tertiary : .primary)
 			.lineLimit(1)
@@ -133,12 +216,8 @@ struct QuickReplyBox: View {
 
 	private var editor: some View {
 		ComposerEditor(
-			initialHTML: html, controller: controller, placeholder: placeholder, fitsContent: true, autofocus: true,
-			onChange: { body in
-				html = body
-				// In memory now; QuickReplies writes the file at most once a second.
-				store.keepQuickReply(body, source: source)
-			},
+			initialHTML: draft.html, controller: controller, placeholder: placeholder, fitsContent: true, autofocus: true,
+			onChange: { body in if body != draft.html { draft.html = body } },
 			onFiles: { addFiles($0) },
 			onHeight: { height in
 				guard abs(height - textHeight) > 0.5 else { return }
@@ -155,6 +234,7 @@ struct QuickReplyBox: View {
 	private var sendButton: some View {
 		let readyToSend = canSend && !aiRunning
 		let emphasized = readyToSend || sending
+		let action = draft.replyAll ? "Send Reply All" : "Send Reply"
 		return Button(action: send) {
 			Group {
 				if sending {
@@ -171,8 +251,8 @@ struct QuickReplyBox: View {
 		.buttonStyle(.plain)
 		.disabled(!readyToSend || sending)
 		.keyboardShortcut(isActive ? KeyboardShortcut(.return, modifiers: .command) : nil)
-		.help("Send Reply (⌘↩)")
-		.accessibilityLabel("Send Reply")
+		.help(isActive ? "\(action) (⌘↩)" : action)
+		.accessibilityLabel(Text(action))
 	}
 
 	/// Opens an attached image in the full-window editor; the edited copy replaces it.
@@ -200,20 +280,56 @@ struct QuickReplyBox: View {
 	}
 
 	private func send() {
-		let body = html
 		let files = attachments
 		guard canSend, !sending, !aiRunning else { return }
 		sending = true
 		// The text stays until the reply is sent; then it leaves the box and joins the message.
-		store.sendQuickReply(to: source, html: body, attachments: files, onQueued: {
+		store.sendQuickReply(to: source, content: draft, preview: preview, attachments: files, onQueued: {
 			sending = false
 			attachments = []
 			error = nil
-			html = ""
+			editedDraft = nil
 			textHeight = Self.lineHeight
 			isActive = false
 			editorReady = false
 		}, onFailure: { sending = false })
+	}
+}
+
+private struct QuickReplyRecipients: View {
+	let to: [EmailAddress]
+	let cc: [EmailAddress]
+	@State private var showingAddresses = false
+
+	private func lines(_ key: KeyPath<EmailAddress, String>) -> [String] {
+		var lines = ["To: " + to.map { $0[keyPath: key] }.joined(separator: ", ")]
+		if !cc.isEmpty { lines.append("Cc: " + cc.map { $0[keyPath: key] }.joined(separator: ", ")) }
+		return lines
+	}
+
+	var body: some View {
+		Button { showingAddresses.toggle() } label: {
+			HStack(spacing: 4) {
+				Text(verbatim: lines(\.display).joined(separator: "  ·  ")).lineLimit(1)
+				Image(systemName: "chevron.down").imageScale(.small)
+			}
+			.font(Typography.meta)
+			.foregroundStyle(.secondary)
+			.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.help("Show recipient addresses")
+		.accessibilityLabel(Text(verbatim: lines(\.formatted).joined(separator: ". ")))
+		.popover(isPresented: $showingAddresses) {
+			let addresses = Text(verbatim: lines(\.formatted).joined(separator: "\n\n"))
+				.font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+				.fixedSize(horizontal: false, vertical: true)
+			ViewThatFits(in: .vertical) {
+				addresses
+				ScrollView { addresses }
+			}
+			.frame(width: 300).frame(maxHeight: 260).padding(12)
+		}
 	}
 }
 

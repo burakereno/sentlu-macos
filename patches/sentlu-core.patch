@@ -2635,10 +2635,79 @@ index 0000000..c799714
 +Fk6hsIjUv20=
 +-----END CERTIFICATE-----
 diff --git a/src/compose.rs b/src/compose.rs
-index b640d14..9e80fad 100644
+index b640d14..013cc36 100644
 --- a/src/compose.rs
 +++ b/src/compose.rs
-@@ -320,6 +320,7 @@ mod tests {
+@@ -48,7 +48,7 @@ fn without(list: Vec<EmailAddress>, excluded: &[String]) -> Vec<EmailAddress> {
+ 	list.into_iter()
+ 		.filter(|a| {
+ 			let key = a.email.to_ascii_lowercase();
+-			if seen.iter().any(|s| same_address(s, &key)) {
++			if key.trim().is_empty() || seen.iter().any(|s| same_address(s, &key)) {
+ 				return false;
+ 			}
+ 			seen.push(key);
+@@ -72,13 +72,18 @@ pub fn reply_identity(message: &MessageDetail, identities: &[Identity]) -> Optio
+ 		.map(|i| i.id.clone())
+ }
+ 
+-pub fn template(message: &MessageDetail, kind: ReplyKind, identities: &[Identity]) -> ComposeTemplate {
++pub fn template(message: &MessageDetail, kind: ReplyKind, mut identities: Vec<Identity>, mailbox_role: Option<&str>) -> ComposeTemplate {
+ 	let summary = &message.summary;
++	// A Workspace login can send from several independent project mailboxes.
++	let mailbox = summary.mailbox_id.split('~').next().unwrap_or_default();
++	if identities.iter().any(|i| i.id.split_once('~').is_some_and(|(id, _)| id == mailbox)) {
++		identities.retain(|i| crate::actions::identity_mailbox(&i.id) == mailbox);
++	}
+ 	let sender = EmailAddress {
+ 		name: (!summary.from_name.is_empty()).then(|| summary.from_name.clone()),
+ 		email: summary.from_email.clone(),
+ 	};
+-	let identity_id = reply_identity(message, identities);
++	let identity_id = reply_identity(message, &identities);
+ 	let own: Vec<String> = identities.iter().map(|i| i.email.to_ascii_lowercase()).collect();
+ 	let mut references = message.references.clone();
+ 	if let Some(id) = &message.message_id {
+@@ -90,18 +95,30 @@ pub fn template(message: &MessageDetail, kind: ReplyKind, identities: &[Identity
+ 
+ 	match kind {
+ 		ReplyKind::Reply | ReplyKind::ReplyAll => {
+-			let primary = if message.reply_to.is_empty() { vec![sender.clone()] } else { message.reply_to.clone() };
+-			// Replying to your own sent message goes to its recipients.
+ 			let from_self = own.iter().any(|o| same_address(o, &summary.from_email));
+-			let mut to = if from_self { message.to.clone() } else { primary };
++			let outgoing = match mailbox_role {
++				Some("sent") => true,
++				Some("inbox" | "junk") => false,
++				_ => from_self,
++			};
++			let mut to = if outgoing {
++				without(message.to.clone(), &own)
++			} else {
++				let reply_to = without(message.reply_to.clone(), &own);
++				if reply_to.is_empty() { without(vec![sender.clone()], &[]) } else { reply_to }
++			};
++			let mut excluded = own;
++			excluded.extend(to.iter().map(|a| a.email.clone()));
+ 			let mut cc = Vec::new();
+ 			if kind == ReplyKind::ReplyAll {
+-				to.extend(message.to.iter().cloned());
+-				cc = message.cc.clone();
++				let other_to = without(message.to.clone(), &excluded);
++				excluded.extend(other_to.iter().map(|a| a.email.clone()));
++				to.extend(other_to);
++				cc = without(message.cc.clone(), &excluded);
++				if outgoing && to.is_empty() && !cc.is_empty() {
++					to.push(cc.remove(0));
++				}
+ 			}
+-			let to = without(to, &own);
+-			let excluded: Vec<String> = own.iter().cloned().chain(to.iter().map(|a| a.email.to_ascii_lowercase())).collect();
+-			let cc = without(cc, &excluded);
+ 			let header = format!("On {date}, {} wrote:", escape(&display(&sender)));
+ 			ComposeTemplate {
+ 				identity_id,
+@@ -320,6 +337,7 @@ mod tests {
  				seen: true,
  				flagged: false,
  				has_attachment: true,
@@ -2646,6 +2715,74 @@ index b640d14..9e80fad 100644
  			},
  			to: vec![EmailAddress { name: None, email: "me@y.com".into() }, EmailAddress { name: None, email: "bob@x.com".into() }],
  			cc: vec![EmailAddress { name: None, email: "cat@x.com".into() }, EmailAddress { name: None, email: "ME@y.com".into() }],
+@@ -341,7 +359,7 @@ mod tests {
+ 
+ 	#[test]
+ 	fn reply_targets_sender_from_matching_identity() {
+-		let t = template(&detail(), ReplyKind::Reply, &identities());
++		let t = template(&detail(), ReplyKind::Reply, identities(), Some("inbox"));
+ 		assert_eq!(t.identity_id.as_deref(), Some("mbx~me@y.com"));
+ 		assert_eq!(t.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["ann@x.com"]);
+ 		assert_eq!(t.subject, "Re: Plans");
+@@ -351,14 +369,56 @@ mod tests {
+ 
+ 	#[test]
+ 	fn reply_all_drops_own_addresses_and_duplicates() {
+-		let t = template(&detail(), ReplyKind::ReplyAll, &identities());
++		let t = template(&detail(), ReplyKind::ReplyAll, identities(), Some("inbox"));
+ 		assert_eq!(t.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["ann@x.com", "bob@x.com"]);
+ 		assert_eq!(t.cc.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["cat@x.com"]);
+ 	}
+ 
++	#[test]
++	fn reply_all_between_projects_uses_the_receiving_mailbox() {
++		let mut message = detail();
++		message.summary.from_email = "other@y.com".into();
++		let reply = template(&message, ReplyKind::Reply, identities(), Some("inbox"));
++		assert_eq!(reply.identity_id.as_deref(), Some("mbx~me@y.com"));
++		assert_eq!(reply.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["other@y.com"]);
++		assert!(reply.cc.is_empty() && reply.bcc.is_empty());
++		message.to.insert(0, EmailAddress { name: None, email: "other@y.com".into() });
++		let t = template(&message, ReplyKind::ReplyAll, identities(), Some("inbox"));
++		assert_eq!(t.identity_id.as_deref(), Some("mbx~me@y.com"));
++		assert_eq!(t.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["other@y.com", "bob@x.com"]);
++		assert_eq!(t.cc.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["cat@x.com"]);
++		assert!(t.bcc.is_empty());
++		assert_eq!(t.in_reply_to, message.message_id);
++	}
++
++	#[test]
++	fn own_alias_sender_and_sent_mail_have_distinct_reply_targets() {
++		let mut message = detail();
++		message.summary.from_email = "alias@y.com".into();
++		let mut ids = identities();
++		ids.push(Identity { id: "mbx~alias@y.com".into(), name: String::new(), email: "alias@y.com".into() });
++		for (role, expected) in [("inbox", vec!["alias@y.com", "bob@x.com"]), ("sent", vec!["bob@x.com"])] {
++			let t = template(&message, ReplyKind::ReplyAll, ids.clone(), Some(role));
++			assert_eq!(t.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), expected);
++			assert_eq!(t.cc.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["cat@x.com"]);
++		}
++		message.reply_to = vec![EmailAddress { name: None, email: "support@x.com".into() }];
++		let t = template(&message, ReplyKind::ReplyAll, ids, Some("inbox"));
++		assert_eq!(t.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["support@x.com", "bob@x.com"]);
++	}
++
++	#[test]
++	fn sent_reply_all_can_address_cc_only_mail() {
++		let mut message = detail();
++		message.to.clear();
++		let t = template(&message, ReplyKind::ReplyAll, identities(), Some("sent"));
++		assert_eq!(t.to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["cat@x.com"]);
++		assert!(t.cc.is_empty() && t.bcc.is_empty());
++	}
++
+ 	#[test]
+ 	fn forward_carries_attachments() {
+-		let t = template(&detail(), ReplyKind::Forward, &identities());
++		let t = template(&detail(), ReplyKind::Forward, identities(), Some("inbox"));
+ 		assert_eq!(t.subject, "Fwd: Plans");
+ 		assert_eq!(t.attachments[0].blob_id.as_deref(), Some("att~1"));
+ 		assert!(t.to.is_empty());
 diff --git a/src/device.rs b/src/device.rs
 index fecbe05..65c3b8d 100644
 --- a/src/device.rs
@@ -4672,7 +4809,7 @@ index 1651822..b1bb798 100644
  
  	#[test]
 diff --git a/src/lib.rs b/src/lib.rs
-index 5ad1678..ed5c31c 100644
+index 5ad1678..9283267 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -3,6 +3,7 @@
@@ -5470,7 +5607,7 @@ index 5ad1678..ed5c31c 100644
  			{
  				let lock = inner.lock_for(&account_id);
  				let _guard = lock.lock().await;
-@@ -651,50 +1020,176 @@ impl MailCore {
+@@ -651,50 +1020,182 @@ impl MailCore {
  	}
  
  	pub fn mailboxes(&self, account_id: String) -> Result<Vec<Mailbox>> {
@@ -5484,6 +5621,12 @@ index 5ad1678..ed5c31c 100644
  		self.inner.store.messages(&account_id, &folder, offset, limit.min(500))
  	}
  
++	/// Read the members of several conversations from the local summary index, without fetching bodies.
++	pub fn conversation_members(&self, account_id: String, thread_ids: Vec<String>, mailbox_ids: Vec<String>) -> Result<Vec<ConversationMember>> {
++		self.inner.usable_generation(&account_id)?;
++		self.inner.store.conversation_members(&account_id, &thread_ids, &mailbox_ids)
++	}
++
  	/// Messages of the folder held locally.
  	pub fn message_count(&self, account_id: String, folder: Folder) -> Result<u32> {
 +		self.inner.usable_generation(&account_id)?;
@@ -5651,7 +5794,7 @@ index 5ad1678..ed5c31c 100644
  			let lock = inner.lock_for(&account_id);
  			let _guard = lock.lock().await;
  			let count = if inner.is_imap(&account_id)? {
-@@ -713,28 +1208,70 @@ impl MailCore {
+@@ -713,28 +1214,70 @@ impl MailCore {
  
  	/// The message with its body if the body is cached, without touching the network.
  	pub fn cached_message(&self, account_id: String, message_id: String) -> Result<Option<MessageDetail>> {
@@ -5725,7 +5868,7 @@ index 5ad1678..ed5c31c 100644
  			}
  			let ctx = inner.context(&account_id)?;
  			sync::load_message(&ctx, &account_id, &message_id).await
-@@ -742,6 +1279,68 @@ impl MailCore {
+@@ -742,6 +1285,68 @@ impl MailCore {
  		.await
  	}
  
@@ -5794,7 +5937,7 @@ index 5ad1678..ed5c31c 100644
  	pub fn set_seen(&self, account_id: String, message_ids: Vec<String>, seen: bool) -> Result<()> {
  		self.set_keyword(account_id, message_ids, "$seen", seen)
  	}
-@@ -750,6 +1349,11 @@ impl MailCore {
+@@ -750,6 +1355,11 @@ impl MailCore {
  		self.set_keyword(account_id, message_ids, "$flagged", flagged)
  	}
  
@@ -5806,7 +5949,7 @@ index 5ad1678..ed5c31c 100644
  	pub fn pending_action_count(&self, account_id: String) -> Result<u32> {
  		Ok(self.inner.store.pending_actions(&account_id)?.len() as u32)
  	}
-@@ -761,7 +1365,16 @@ impl MailCore {
+@@ -761,7 +1371,16 @@ impl MailCore {
  }
  
  impl MailCore {
@@ -5823,7 +5966,7 @@ index 5ad1678..ed5c31c 100644
  		let client_id = uuid::Uuid::new_v4().to_string();
  		let payload = serde_json::to_string(&actions::KeywordAction { ids: message_ids.clone(), keyword: keyword.into(), value })?;
  		let changed = self.inner.store.apply_keyword(&account_id, &message_ids, keyword, value, &client_id, &payload)?;
-@@ -776,6 +1389,7 @@ impl MailCore {
+@@ -776,6 +1395,7 @@ impl MailCore {
  	}
  
  	fn enqueue_outgoing(&self, account_id: String, mut message: OutgoingMessage, send: bool) -> Result<String> {
@@ -5831,7 +5974,7 @@ index 5ad1678..ed5c31c 100644
  		if send && message.to.is_empty() && message.cc.is_empty() && message.bcc.is_empty() {
  			return Err(CoreError::invalid("Add at least one recipient"));
  		}
-@@ -799,6 +1413,8 @@ impl MailCore {
+@@ -799,6 +1419,8 @@ impl MailCore {
  			send,
  			uploaded: vec![],
  			draft_id: None,
@@ -5840,7 +5983,7 @@ index 5ad1678..ed5c31c 100644
  			submit_attempted: false,
  		})?;
  		self.inner.store.enqueue(&account_id, &client_id, if send { "send" } else { "draft" }, &payload, &summary)?;
-@@ -808,6 +1424,7 @@ impl MailCore {
+@@ -808,6 +1430,7 @@ impl MailCore {
  	}
  
  	async fn detail_for(&self, account_id: String, message_id: String) -> Result<MessageDetail> {
@@ -5848,7 +5991,7 @@ index 5ad1678..ed5c31c 100644
  		if let Some(detail) = self.inner.store.detail(&account_id, &message_id)? {
  			let is_draft = self.inner.store.mailbox_role(&account_id, &detail.summary.mailbox_id)?.as_deref() == Some("drafts");
  			if detail.message_id.is_some() || is_draft {
-@@ -823,11 +1440,13 @@ impl MailCore {
+@@ -823,18 +1446,21 @@ impl MailCore {
  impl MailCore {
  	/// Known correspondents matching `prefix`, for the recipient fields.
  	pub fn suggest_contacts(&self, account_id: String, prefix: String, limit: u32) -> Result<Vec<EmailAddress>> {
@@ -5862,7 +6005,16 @@ index 5ad1678..ed5c31c 100644
  		self.inner.store.identities(&account_id)
  	}
  
-@@ -855,11 +1474,13 @@ impl MailCore {
+ 	/// A prefilled composer for replying to or forwarding `message_id`.
+ 	pub async fn compose_template(&self, account_id: String, message_id: String, kind: ReplyKind) -> Result<ComposeTemplate> {
+ 		let detail = self.detail_for(account_id.clone(), message_id).await?;
+-		Ok(compose::template(&detail, kind, &self.inner.store.identities(&account_id)?))
++		let role = self.inner.store.mailbox_role(&account_id, &detail.summary.mailbox_id)?;
++		Ok(compose::template(&detail, kind, self.inner.store.identities(&account_id)?, role.as_deref()))
+ 	}
+ 
+ 	/// A stored draft, reopened for editing. Saving or sending replaces it.
+@@ -855,11 +1481,13 @@ impl MailCore {
  	}
  
  	pub fn outbox(&self, account_id: String) -> Result<Vec<OutboxItem>> {
@@ -5876,7 +6028,7 @@ index 5ad1678..ed5c31c 100644
  		self.inner.store.reset_action(&account_id, &client_id)?;
  		self.inner.emit(CoreEvent::OutboxChanged { account_id: account_id.clone() });
  		self.schedule_flush(account_id);
-@@ -869,7 +1490,8 @@ impl MailCore {
+@@ -869,7 +1497,8 @@ impl MailCore {
  	/// Drops an outbox item that has not been sent. A partially stored draft
  	/// on the server is left for the user to delete.
  	pub fn discard_outbox_item(&self, account_id: String, client_id: String) -> Result<()> {
@@ -5886,7 +6038,7 @@ index 5ad1678..ed5c31c 100644
  		let _ = std::fs::remove_dir_all(actions::outbox_dir(&self.inner.data_dir, &client_id));
  		self.inner.emit(CoreEvent::OutboxChanged { account_id });
  		Ok(())
-@@ -878,6 +1500,7 @@ impl MailCore {
+@@ -878,6 +1507,7 @@ impl MailCore {
  	/// Moves messages. A role target resolves per message to that role's
  	/// mailbox for the same address; messages already there are skipped.
  	pub fn move_messages(&self, account_id: String, message_ids: Vec<String>, target: MoveTarget) -> Result<u32> {
@@ -5894,7 +6046,7 @@ index 5ad1678..ed5c31c 100644
  		let mut moves = std::collections::BTreeMap::new();
  		for id in &message_ids {
  			let Some(summary) = self.inner.store.summary(&account_id, id)? else { continue };
-@@ -907,6 +1530,7 @@ impl MailCore {
+@@ -907,6 +1537,7 @@ impl MailCore {
  	/// Moves messages to Trash; messages already in Trash or Drafts are
  	/// deleted permanently. Returns how many were deleted permanently.
  	pub fn delete_messages(&self, account_id: String, message_ids: Vec<String>) -> Result<u32> {
@@ -5902,7 +6054,7 @@ index 5ad1678..ed5c31c 100644
  		let mut permanent = Vec::new();
  		let mut to_trash = Vec::new();
  		for id in message_ids {
-@@ -935,39 +1559,47 @@ impl MailCore {
+@@ -935,39 +1566,47 @@ impl MailCore {
  
  	/// Searches the server (mail outside the synced windows). Results are
  	/// cached, so local search finds them afterwards.
@@ -5973,7 +6125,7 @@ index 5ad1678..ed5c31c 100644
  				let ctx = inner.imap_context(&account_id).await?;
  				match raw_of {
  					Some(id) => imap::sync::fetch_raw(&ctx, id).await?,
-@@ -976,10 +1608,17 @@ impl MailCore {
+@@ -976,10 +1615,17 @@ impl MailCore {
  			} else {
  				let ctx = inner.context(&account_id)?;
  				let blob_id = raw_of.map(|id| format!("msg~{id}")).unwrap_or_else(|| attachment.blob_id.clone());
@@ -5993,7 +6145,7 @@ index 5ad1678..ed5c31c 100644
  			std::fs::write(&partial, bytes).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  			std::fs::rename(&partial, &path).map_err(|e| CoreError::Storage { message: e.to_string() })?;
  			Ok(path.to_string_lossy().into_owned())
-@@ -987,3 +1626,404 @@ impl MailCore {
+@@ -987,3 +1633,404 @@ impl MailCore {
  		.await
  	}
  }
@@ -6539,15 +6691,18 @@ index ea49067..2b980eb 100644
 +	}
 +}
 diff --git a/src/store.rs b/src/store.rs
-index 632cb8c..6b491ec 100644
+index 632cb8c..23b0e47 100644
 --- a/src/store.rs
 +++ b/src/store.rs
-@@ -10,7 +10,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+@@ -8,9 +8,9 @@ use std::sync::Mutex;
+ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+ 
  use crate::error::Result;
- use crate::types::{Account, Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
+-use crate::types::{Account, Attachment, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
++use crate::types::{Account, Attachment, ConversationMember, EmailAddress, Folder, Identity, Mailbox, MessageDetail, MessageSummary};
  
 -const SCHEMA_VERSION: i32 = 7;
-+const SCHEMA_VERSION: i32 = 15;
++const SCHEMA_VERSION: i32 = 16;
  
  const SCHEMA_V1: &str = r#"
  CREATE TABLE accounts (
@@ -6923,10 +7078,11 @@ index 632cb8c..6b491ec 100644
 -				params![account_id, mailbox_id, total, unread],
 -			)?;
 +			conn.execute("DELETE FROM pending_revocations WHERE key_id=?1", [key])?;
-+			Ok(())
-+		})
-+	}
-+
+ 			Ok(())
+ 		})
+ 	}
+ 
+-	pub fn replace_mailboxes(&self, account_id: &str, mailboxes: &[Mailbox]) -> Result<()> {
 +	pub fn delay_revocation(&self, key: &str, attempts: u32) -> Result<()> {
 +		let delay = (30_i64 << attempts.min(11)).min(24 * 3600);
 +		self.write(|conn| {
@@ -6936,25 +7092,24 @@ index 632cb8c..6b491ec 100644
 +	}
 +
 +	pub fn delete_account(&self, account_id: &str) -> Result<()> {
-+		self.write(|conn| {
-+			let tx = conn.transaction()?;
+ 		self.write(|conn| {
+ 			let tx = conn.transaction()?;
 +			// Keep the existing Keychain item as a revocation credential until the server acknowledges logout.
 +			tx.execute("INSERT OR IGNORE INTO pending_revocations(key_id,email,origin)
 +				SELECT id,email,server_url FROM accounts WHERE id=?1 AND auth_kind='device'", [account_id])?;
 +			tx.execute("DELETE FROM accounts WHERE id=?1", [account_id])?;
 +			tx.commit()?;
- 			Ok(())
- 		})
- 	}
- 
--	pub fn replace_mailboxes(&self, account_id: &str, mailboxes: &[Mailbox]) -> Result<()> {
++			Ok(())
++		})
++	}
++
 +	// Mailboxes
 +
 +	/// Folder structure can arrive before the summary page. Keep the previously
 +	/// published inbox counts until that page is committed, including on a failed sync.
 +	pub fn stage_mailboxes(&self, account_id: &str, mailboxes: Vec<Mailbox>) -> Result<MailboxSnapshot> {
- 		self.write(|conn| {
- 			let tx = conn.transaction()?;
++		self.write(|conn| {
++			let tx = conn.transaction()?;
 +			let mut inbox_counts = Vec::new();
  			{
 +				let mut previous = tx.prepare_cached("SELECT total_emails, unread_emails FROM mailboxes WHERE account_id = ?1 AND id = ?2")?;
@@ -6987,7 +7142,28 @@ index 632cb8c..6b491ec 100644
  		})
  	}
  
-@@ -596,6 +817,16 @@ impl Store {
+@@ -582,6 +803,20 @@ impl Store {
+ 		})
+ 	}
+ 
++	pub fn conversation_members(&self, account: &str, threads: &[String], folders: &[String]) -> Result<Vec<ConversationMember>> {
++		self.read(|conn| {
++			let sql = format!("SELECT {SUMMARY_COLUMNS}, coalesce(rfc_message_id,
++				(SELECT message_id FROM bodies WHERE account_id = m.account_id AND id = m.id)) AS rfc_id
++				FROM messages m WHERE account_id = ?1 AND thread_id IN (SELECT value FROM json_each(?2))
++				AND mailbox_id IN (SELECT value FROM json_each(?3)) ORDER BY received_at, id");
++			let mut stmt = conn.prepare_cached(&sql)?;
++			let rows = stmt.query_map(params![account, serde_json::to_string(threads)?, serde_json::to_string(folders)?], |row| {
++				Ok(ConversationMember { summary: summary_from_row(row)?, rfc_id: row.get("rfc_id")? })
++			})?;
++			Ok(rows.collect::<rusqlite::Result<_>>()?)
++		})
++	}
++
+ 	pub fn count(&self, account_id: &str, folder: &Folder, unread_only: bool) -> Result<u32> {
+ 		let (clause, param) = folder_clause(folder);
+ 		let unread = if unread_only { " AND seen = 0" } else { "" };
+@@ -596,6 +831,16 @@ impl Store {
  		})
  	}
  
@@ -7004,7 +7180,7 @@ index 632cb8c..6b491ec 100644
  	/// Server-reported unread count: exact even for mail outside the synced window.
  	pub fn server_unread(&self, account_id: &str, folder: &Folder) -> Result<u32> {
  		match folder {
-@@ -621,15 +852,67 @@ impl Store {
+@@ -621,15 +866,67 @@ impl Store {
  	}
  
  	pub fn search(&self, account_id: &str, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
@@ -7073,7 +7249,7 @@ index 632cb8c..6b491ec 100644
  			Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
  		})
  	}
-@@ -645,29 +928,59 @@ impl Store {
+@@ -645,29 +942,59 @@ impl Store {
  		self.count(account_id, &Folder::Mailbox { id: mailbox_id.to_string() }, false)
  	}
  
@@ -7137,7 +7313,7 @@ index 632cb8c..6b491ec 100644
  				)?;
  				let mut pending = tx.prepare_cached(
  					"SELECT 1 FROM actions WHERE account_id = ?1 AND kind IN ('keywords', 'move') AND payload LIKE ?2 LIMIT 1",
-@@ -696,10 +1009,16 @@ impl Store {
+@@ -696,10 +1023,16 @@ impl Store {
  						row.has_attachment,
  						row.size,
  						has_pending,
@@ -7155,7 +7331,7 @@ index 632cb8c..6b491ec 100644
  			tx.commit()?;
  			Ok(())
  		})
-@@ -804,6 +1123,14 @@ impl Store {
+@@ -804,6 +1137,14 @@ impl Store {
  		})
  	}
  
@@ -7170,7 +7346,7 @@ index 632cb8c..6b491ec 100644
  	pub fn fail_action(&self, seq: i64, error: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
-@@ -869,14 +1196,15 @@ impl Store {
+@@ -869,14 +1210,15 @@ impl Store {
  		})
  	}
  
@@ -7188,7 +7364,7 @@ index 632cb8c..6b491ec 100644
  				"INSERT INTO bodies (account_id, id, html, has_remote_content, to_json, cc_json, reply_to_json, attachments_json,
  				 	message_id, references_json, fetched_at)
  				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-@@ -898,6 +1226,13 @@ impl Store {
+@@ -898,6 +1240,13 @@ impl Store {
  					now()
  				],
  			)?;
@@ -7202,7 +7378,7 @@ index 632cb8c..6b491ec 100644
  			Ok(())
  		})
  	}
-@@ -905,22 +1240,50 @@ impl Store {
+@@ -905,22 +1254,50 @@ impl Store {
  	pub fn detail(&self, account_id: &str, message_id: &str) -> Result<Option<MessageDetail>> {
  		let Some(summary) = self.summary(account_id, message_id)? else { return Ok(None) };
  		let Some(body) = self.body(account_id, message_id)? else { return Ok(None) };
@@ -7264,7 +7440,7 @@ index 632cb8c..6b491ec 100644
  	pub fn email_state(&self, account_id: &str) -> Result<Option<String>> {
  		self.read(|conn| {
  			Ok(conn
-@@ -946,6 +1309,7 @@ impl Store {
+@@ -946,6 +1323,7 @@ impl Store {
  		})
  	}
  
@@ -7272,7 +7448,7 @@ index 632cb8c..6b491ec 100644
  	pub fn set_auth_kind(&self, account_id: &str, kind: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute("UPDATE accounts SET auth_kind = ?2 WHERE id = ?1", params![account_id, kind])?;
-@@ -1086,8 +1450,12 @@ impl Store {
+@@ -1086,8 +1464,12 @@ impl Store {
  	pub fn reset_action(&self, account_id: &str, client_id: &str) -> Result<()> {
  		self.write(|conn| {
  			conn.execute(
@@ -7287,7 +7463,7 @@ index 632cb8c..6b491ec 100644
  			)?;
  			Ok(())
  		})
-@@ -1096,6 +1464,11 @@ impl Store {
+@@ -1096,6 +1478,11 @@ impl Store {
  	/// Moves messages locally and queues the server move in one transaction.
  	/// `moves` pairs message ids with target mailbox ids.
  	pub fn apply_move(&self, account_id: &str, moves: &[(String, String)], client_id: &str, payload: &str) -> Result<usize> {
@@ -7299,7 +7475,7 @@ index 632cb8c..6b491ec 100644
  		self.write(|conn| {
  			let tx = conn.transaction()?;
  			let mut changed = 0;
-@@ -1120,7 +1493,7 @@ impl Store {
+@@ -1120,7 +1507,7 @@ impl Store {
  					changed += 1;
  				}
  			}
@@ -7308,7 +7484,7 @@ index 632cb8c..6b491ec 100644
  				tx.execute(
  					"INSERT INTO actions (client_id, account_id, kind, payload, created_at) VALUES (?1, ?2, 'move', ?3, ?4)",
  					params![client_id, account_id, payload, now()],
-@@ -1186,7 +1559,65 @@ fn migrate(conn: &Connection) -> Result<()> {
+@@ -1186,7 +1573,70 @@ fn migrate(conn: &Connection) -> Result<()> {
  		conn.execute_batch(&format!("BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"))?;
  	}
  	if version < 7 {
@@ -7371,11 +7547,16 @@ index 632cb8c..6b491ec 100644
 +				account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 +				source TEXT NOT NULL, target TEXT NOT NULL, copied_id TEXT,
 +				PRIMARY KEY(account_id, source));
++			PRAGMA user_version = 15; COMMIT;"))?;
++	}
++	if version < 16 {
++		conn.execute_batch(&format!("BEGIN;
++			CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(account_id, thread_id, mailbox_id);
 +			PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
  	}
  	Ok(())
  }
-@@ -1197,6 +1628,9 @@ mod tests {
+@@ -1197,6 +1647,9 @@ mod tests {
  
  	fn message(id: &str, mailbox: &str, received_at: i64) -> StoredMessage {
  		StoredMessage {
@@ -7385,7 +7566,7 @@ index 632cb8c..6b491ec 100644
  			id: id.into(),
  			thread_id: id.into(),
  			mailbox_id: mailbox.into(),
-@@ -1209,6 +1643,7 @@ mod tests {
+@@ -1209,6 +1662,7 @@ mod tests {
  			seen: false,
  			flagged: false,
  			has_attachment: false,
@@ -7393,7 +7574,7 @@ index 632cb8c..6b491ec 100644
  			size: 1,
  		}
  	}
-@@ -1227,7 +1662,7 @@ mod tests {
+@@ -1227,7 +1681,7 @@ mod tests {
  				download_url: "",
  				upload_url: "",
  				jmap_account_id: "u1",
@@ -7402,7 +7583,7 @@ index 632cb8c..6b491ec 100644
  			.unwrap();
  		let mailbox = |id: &str, role: Option<&str>| Mailbox {
  			id: id.into(),
-@@ -1239,10 +1674,196 @@ mod tests {
+@@ -1239,10 +1693,196 @@ mod tests {
  			total_emails: 0,
  			unread_emails: 3,
  		};
@@ -7601,7 +7782,7 @@ index 632cb8c..6b491ec 100644
  	fn pages_newest_first_and_prunes_window() {
  		let (_dir, store) = store();
 diff --git a/src/sync.rs b/src/sync.rs
-index fe155d8..2cb38fb 100644
+index fe155d8..b90cebf 100644
 --- a/src/sync.rs
 +++ b/src/sync.rs
 @@ -4,12 +4,14 @@
@@ -7631,8 +7812,8 @@ index fe155d8..2cb38fb 100644
  
 -const SUMMARY_PROPERTIES: [&str; 11] =
 -	["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "preview", "receivedAt", "hasAttachment", "size"];
-+const SUMMARY_PROPERTIES: [&str; 12] =
-+	["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "preview", "receivedAt", "hasAttachment", "size", "attachments"];
++const SUMMARY_PROPERTIES: [&str; 13] =
++	["id", "threadId", "mailboxIds", "keywords", "from", "to", "subject", "preview", "receivedAt", "hasAttachment", "size", "attachments", "messageId"];
  
  pub struct Context<'a> {
  	pub account_id: String,
@@ -7665,17 +7846,18 @@ index fe155d8..2cb38fb 100644
  /// A summary row from an Email object. `preferred_mailbox` wins when the
  /// message is in it; otherwise the first of its `mailboxIds`.
  pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<StoredMessage> {
-@@ -115,6 +141,9 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
+@@ -115,6 +141,10 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
  		to_display.push_str(&format!(" +{}", to.len() - 3));
  	}
  	Some(StoredMessage {
 +		gmail_message_id: None,
-+		rfc_message_id: None,
++		rfc_message_id: email["messageId"].as_array().and_then(|ids| ids.first()).and_then(Value::as_str)
++			.map(|id| id.trim_matches(['<', '>']).to_string()),
 +		bimi_selector: None,
  		to_display,
  		thread_id: email["threadId"].as_str().unwrap_or(&id).to_string(),
  		mailbox_id,
-@@ -126,6 +155,7 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
+@@ -126,6 +156,7 @@ pub fn parse_summary(email: &Value, preferred_mailbox: Option<&str>) -> Option<S
  		seen: keyword(email, "$seen"),
  		flagged: keyword(email, "$flagged"),
  		has_attachment: email["hasAttachment"].as_bool().unwrap_or(false),
@@ -7683,7 +7865,7 @@ index fe155d8..2cb38fb 100644
  		size: email["size"].as_i64().unwrap_or(0),
  		id,
  	})
-@@ -165,6 +195,7 @@ fn query_and_get(ctx: &Context<'_>, tag: &str, filter: Value, position: u32, lim
+@@ -165,6 +196,7 @@ fn query_and_get(ctx: &Context<'_>, tag: &str, filter: Value, position: u32, lim
  				"accountId": ctx.account(),
  				"#ids": { "resultOf": query_id, "name": "Email/query", "path": "/ids" },
  				"properties": SUMMARY_PROPERTIES,
@@ -7691,7 +7873,7 @@ index fe155d8..2cb38fb 100644
  			}),
  			format!("g{tag}"),
  		),
-@@ -185,7 +216,22 @@ fn read_page(responses: &[jmap::Invocation], tag: &str, mailbox: Option<&str>) -
+@@ -185,7 +217,22 @@ fn read_page(responses: &[jmap::Invocation], tag: &str, mailbox: Option<&str>) -
  	Ok(Page { ids, total: query["total"].as_u64(), rows })
  }
  
@@ -7715,7 +7897,7 @@ index fe155d8..2cb38fb 100644
  	let responses = ctx
  		.call(vec![
  			("Mailbox/get".into(), json!({ "accountId": ctx.account(), "ids": null }), "m".into()),
-@@ -214,8 +260,8 @@ pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<M
+@@ -214,8 +261,8 @@ pub async fn sync_mailboxes(ctx: &Context<'_>, account_id: &str) -> Result<Vec<M
  	}
  	let mailboxes: Vec<Mailbox> =
  		list["list"].as_array().map(|items| items.iter().filter_map(|item| parse_mailbox(account_id, item)).collect()).unwrap_or_default();
@@ -7726,7 +7908,7 @@ index fe155d8..2cb38fb 100644
  }
  
  /// Mailboxes that hold messages directly. Mailflare's top-level mailbox per
-@@ -226,9 +272,9 @@ pub fn leaf_mailboxes(mailboxes: &[Mailbox]) -> Vec<&Mailbox> {
+@@ -226,9 +273,9 @@ pub fn leaf_mailboxes(mailboxes: &[Mailbox]) -> Vec<&Mailbox> {
  
  /// Re-queries the newest `WINDOW` messages of every mailbox, inboxes first.
  /// `on_progress` runs after each request has been stored.
@@ -7738,7 +7920,7 @@ index fe155d8..2cb38fb 100644
  	let mut batches: Vec<Vec<&Mailbox>> = Vec::new();
  	for group in [inboxes, others] {
  		batches.extend(group.chunks(MAILBOXES_PER_REQUEST).map(<[&Mailbox]>::to_vec));
-@@ -241,7 +287,7 @@ pub async fn sync_messages(ctx: &Context<'_>, account_id: &str, mailboxes: &[Mai
+@@ -241,7 +288,7 @@ pub async fn sync_messages(ctx: &Context<'_>, account_id: &str, mailboxes: &[Mai
  		let responses = ctx.call(calls).await?;
  		for (index, mailbox) in chunk.iter().enumerate() {
  			let page = read_page(&responses, &index.to_string(), Some(&mailbox.id))?;
@@ -7747,7 +7929,7 @@ index fe155d8..2cb38fb 100644
  			let complete = (page.ids.len() as u32) < WINDOW || page.total.is_some_and(|t| t as usize <= page.ids.len());
  			let since = if complete { None } else { page.rows.iter().map(|r| r.received_at).min() };
  			ctx.store.prune_mailbox(account_id, &mailbox.id, &page.ids, since)?;
-@@ -299,26 +345,51 @@ fn body_html(email: &Value, parts_key: &str) -> Option<String> {
+@@ -299,26 +346,51 @@ fn body_html(email: &Value, parts_key: &str) -> Option<String> {
  }
  
  pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str) -> Result<MessageDetail> {
@@ -7818,7 +8000,7 @@ index fe155d8..2cb38fb 100644
  
  	let raw = body_html(email, "htmlBody").or_else(|| body_html(email, "textBody")).unwrap_or_default();
  	let html = sanitize::sanitize_html(&raw);
-@@ -351,8 +422,8 @@ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str)
+@@ -351,8 +423,8 @@ pub async fn load_message(ctx: &Context<'_>, account_id: &str, message_id: &str)
  			.map(|ids| ids.iter().filter_map(Value::as_str).map(|id| id.trim_matches(['<', '>']).to_string()).collect())
  			.unwrap_or_default(),
  	};
@@ -7829,7 +8011,7 @@ index fe155d8..2cb38fb 100644
  }
  
  /// The account's current Email state (an `Email/get` for no ids).
-@@ -368,7 +439,7 @@ const CHANGES_PAGE: u32 = 200;
+@@ -368,7 +440,7 @@ const CHANGES_PAGE: u32 = 200;
  /// Applies `Email/changes` since `since` until the server has no more.
  /// Returns the new state, or `None` when the server cannot continue from
  /// `since` (unknown or expired state, or a server without a change log).
@@ -7838,7 +8020,7 @@ index fe155d8..2cb38fb 100644
  	let mut state = since.to_string();
  	for _ in 0..50 {
  		let get = |path: &str, call: &str| {
-@@ -378,6 +449,7 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
+@@ -378,6 +450,7 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
  					"accountId": ctx.account(),
  					"#ids": { "resultOf": "c", "name": "Email/changes", "path": path },
  					"properties": SUMMARY_PROPERTIES,
@@ -7846,7 +8028,7 @@ index fe155d8..2cb38fb 100644
  				}),
  				call.to_string(),
  			)
-@@ -401,12 +473,14 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
+@@ -401,12 +474,14 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
  			let list = jmap::response(&responses, call, "Email/get")?;
  			rows.extend(list["list"].as_array().into_iter().flatten().filter_map(|email| parse_summary(email, None)));
  		}
@@ -7863,7 +8045,7 @@ index fe155d8..2cb38fb 100644
  			return Ok(Some(state));
  		}
  	}
-@@ -414,16 +488,72 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
+@@ -414,16 +489,72 @@ pub async fn delta_sync(ctx: &Context<'_>, account_id: &str, since: &str) -> Res
  	Ok(Some(state))
  }
  
@@ -7944,7 +8126,7 @@ index fe155d8..2cb38fb 100644
  		}
  	}
  	Ok(results)
-@@ -433,6 +563,29 @@ pub async fn search_server(ctx: &Context<'_>, account_id: &str, query: &str, lim
+@@ -433,6 +564,29 @@ pub async fn search_server(ctx: &Context<'_>, account_id: &str, query: &str, lim
  mod tests {
  	use super::*;
  
@@ -7975,20 +8157,26 @@ index fe155d8..2cb38fb 100644
  	fn summary_prefers_queried_mailbox() {
  		let email = json!({
 diff --git a/src/types.rs b/src/types.rs
-index 396dcf4..0b859b9 100644
+index 396dcf4..aea8ad0 100644
 --- a/src/types.rs
 +++ b/src/types.rs
-@@ -47,6 +47,9 @@ pub struct MessageSummary {
+@@ -47,6 +47,15 @@ pub struct MessageSummary {
  	pub seen: bool,
  	pub flagged: bool,
  	pub has_attachment: bool,
 +	/// First named attachment. Empty if checked without a name, None if unknown.
 +	#[uniffi(default = None)]
 +	pub attachment_name: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, uniffi::Record)]
++pub struct ConversationMember {
++	pub summary: MessageSummary,
++	pub rfc_id: Option<String>,
  }
  
  #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]
-@@ -81,11 +84,13 @@ pub struct MessageDetail {
+@@ -81,11 +90,13 @@ pub struct MessageDetail {
  
  #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
  pub enum CoreEvent {

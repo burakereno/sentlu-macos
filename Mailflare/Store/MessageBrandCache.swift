@@ -56,6 +56,11 @@ final class MessageBrandCache {
 		self.session = session ?? MailOrigin.makeSession(resourceTimeout: 20)
 	}
 
+	func cachedImage(for lookup: Lookup) -> NSImage? {
+		guard let entry = entries[lookup], entry.until > Date() else { return nil }
+		return entry.image
+	}
+
 	func forget(account id: String) {
 		entries = entries.filter { $0.key.accountID != id }
 		pauseUntil[id] = nil

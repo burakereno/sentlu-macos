@@ -11,6 +11,8 @@ struct MessageListView: View {
 	@State private var swipeOffset: CGFloat = 0
 	@State private var toggledSections: Set<String> = []
 
+	private var listedMessages: [MessageSummary] { store.inboxConversations?.rows ?? store.messages }
+
 	var body: some View {
 		let search = store.isSearchActive ? SearchLayout(sections: store.searchResultSections, toggled: toggledSections, rowHeight: Self.rowHeight) : nil
 		VStack(spacing: 0) {
@@ -168,7 +170,7 @@ struct MessageListView: View {
 	/// Only the rows near the viewport exist as views; the rest are replaced by spacers of the same
 	/// height, so scrolling a long mailbox never builds (or keeps) thousands of rows.
 	private func list(search: SearchLayout?) -> some View {
-		let messages = search?.messages ?? store.messages
+		let messages = search?.messages ?? listedMessages
 		return ScrollViewReader { proxy in
 			ScrollView {
 				VStack(spacing: 0) {
@@ -181,24 +183,24 @@ struct MessageListView: View {
 			.focusEffectDisabled()
 			.onKeyPress(keys: [.delete, KeyEquivalent("\u{7f}")], phases: .down) { key in
 				guard listFocused, key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
-				let selected = store.multiSelection.isEmpty ? store.selectedID.map { [$0] } ?? [] : Array(store.multiSelection)
+				let selected = store.multiSelection.isEmpty ? store.selectedListRowID.map { [$0] } ?? [] : Array(store.multiSelection)
 				let ids = search == nil ? selected : selected.filter { id in messages.contains { $0.id == id } }
 				guard !ids.isEmpty else { return .ignored }
 				closeSwipe()
-				store.moveToTrash(ids: ids)
+				store.moveToTrash(ids: store.listActionIDs(for: Set(ids)))
 				return .handled
 			}
 			.onMoveCommand { direction in
-				guard let i = messages.firstIndex(where: { $0.id == store.selectedID }) else {
+				guard let i = messages.firstIndex(where: { $0.id == store.selectedListRowID }) else {
 					if let first = messages.first {
-						store.select(first.id)
+						store.openInboxRow(first)
 						if search != nil { proxy.scrollTo(ListPosition.top) }
 					}
 					return
 				}
 				let next = direction == .down ? i + 1 : (direction == .up ? i - 1 : i)
 				guard messages.indices.contains(next) else { return }
-				store.select(messages[next].id)
+				store.openInboxRow(messages[next])
 				proxy.scrollTo(messages[next].id)
 			}
 			.onExitCommand { closeSwipe() }
@@ -266,11 +268,26 @@ struct MessageListView: View {
 
 	/// Tells the store where the reader is, after a scroll and after the list changes (a short list
 	/// that does not fill the pane never scrolls); it decides what to load ahead.
-	private func loadMoreIfNearEnd() {
+	private struct GroupedPagePosition: Equatable {
+		let lastRow: String
+		let lastVisible: Int
+	}
+	@State private var groupedPagePosition: GroupedPagePosition?
+
+	private func loadMoreIfNearEnd(manual: Bool = false) {
 		guard !store.isSearchActive, store.canLoadMore else { return }
-		let count = store.messages.count
+		let count = listedMessages.count
 		let lastVisible = min(Self.rowIndex(at: scrollPosition.offset + viewportHeight - Self.listInset), count - 1)
-		store.loadMore(rowsBelow: count - 1 - lastVisible, screenRows: Int((viewportHeight / Self.rowHeight).rounded(.up)))
+		let remaining = count - 1 - lastVisible
+		let screen = max(1, Int((viewportHeight / Self.rowHeight).rounded(.up)))
+		if count < store.messages.count, let last = listedMessages.last, remaining < 4 * screen {
+			// An older page can consist entirely of replies already represented on screen.
+			// One automatic request at this position is enough. The footer can request another.
+			let position = GroupedPagePosition(lastRow: store.qualifiedID(last.id), lastVisible: lastVisible)
+			guard manual || groupedPagePosition != position else { return }
+			groupedPagePosition = position
+		} else { groupedPagePosition = nil }
+		store.loadMore(rowsBelow: remaining, screenRows: screen)
 	}
 
 	/// Below the last row: a spinner while older mail comes in, or a way to try again after it failed.
@@ -286,11 +303,13 @@ struct MessageListView: View {
 			.frame(maxWidth: .infinity).frame(height: 44)
 		} else if store.needsManualOlder && !store.messages.isEmpty {
 			Button("Check Older Mail") { store.retryLoadMore() }.buttonStyle(.pill).frame(height: 44)
+		} else if groupedPagePosition != nil && store.canLoadMore {
+			Button("Load older messages") { loadMoreIfNearEnd(manual: true) }.buttonStyle(.pill).frame(height: 44)
 		}
 	}
 
 	private var rows: some View {
-		let messages = store.messages
+		let messages = listedMessages
 		let count = messages.count
 		let pageRows = max(1, Int((viewportHeight / Self.rowHeight).rounded(.up)))
 		// Redraw at row boundaries. Use the same offset for both ends of the visible range.
@@ -306,8 +325,8 @@ struct MessageListView: View {
 			if start < end {
 				ForEach(Array(messages[start..<end].enumerated()), id: \.element.id) { offset, message in
 					let index = start + offset
-					let nextIsSelected = messages.indices.contains(index + 1) && (store.multiSelection.isEmpty ? messages[index + 1].id == store.selectedID : store.multiSelection.contains(messages[index + 1].id))
-					let selected = store.multiSelection.isEmpty ? message.id == store.selectedID : store.multiSelection.contains(message.id)
+					let nextIsSelected = messages.indices.contains(index + 1) && isSelected(messages[index + 1])
+					let selected = isSelected(message)
 					row(message, selected: selected, showsDivider: index < count - 1 && !selected && !nextIsSelected,
 								isVisible: index >= first && index <= lastVisible)
 						.id(message.id)
@@ -390,8 +409,9 @@ struct MessageListView: View {
 		@ViewBuilder rows: () -> Rows
 	) -> some View where Visible.Element == MessageSummary {
 		let prefetch = PrefetchWindow(context: store.bodyPrefetchContext, ids: visible.map(\.id))
-		let brandKeys = showAvatars && scenePhase == .active ? visible.compactMap {
-			store.imapBrandKey(for: $0, role: store.role(of: $0))
+		let brandKeys: [IMAPSenderBrands.Key] = showAvatars && scenePhase == .active ? visible.compactMap { row in
+			let displayed = search == nil ? store.inboxConversations?.latest(row) ?? row : row
+			return store.imapBrandKey(for: displayed, role: store.role(of: displayed))
 		} : []
 		let brands = store.imapSenderBrands
 		let lookupKeys = brands.online ? brandKeys : []
@@ -415,12 +435,12 @@ struct MessageListView: View {
 	}
 
 	private func isSelected(_ message: MessageSummary) -> Bool {
-		store.multiSelection.isEmpty ? message.id == store.selectedID : store.multiSelection.contains(message.id)
+		store.multiSelection.isEmpty ? message.id == store.selectedListRowID : store.multiSelection.contains(message.id)
 	}
 
 	private func extendSelection(to id: String, in messages: [MessageSummary]?) {
-		guard let messages else { store.extendSelection(to: id); return }
-		guard let anchor = messages.firstIndex(where: { $0.id == store.selectedID }),
+		let messages = messages ?? listedMessages
+		guard let anchor = messages.firstIndex(where: { $0.id == store.selectedListRowID }),
 			  let target = messages.firstIndex(where: { $0.id == id }), anchor != target else {
 			store.select(id)
 			return
@@ -434,7 +454,15 @@ struct MessageListView: View {
 		let offset = revealedID == message.id ? swipeOffset : 0
 		let leftAllowed = leftSwipe == .archive ? role != "archive" : role != "trash"
 		let leftTitle = leftSwipe == .archive ? "Archive" : "Delete"
-		let readTitle = message.seen ? "Mark as Unread" : "Mark as Read"
+		let thread = store.inboxConversations?.threads[message.id] ?? []
+		var displayed = thread.last?.summary ?? message
+		let displayedRole = store.role(of: displayed)
+		let inboxMembers = thread.filter { $0.summary.mailboxId == message.mailboxId }
+		if !inboxMembers.isEmpty {
+			displayed.seen = inboxMembers.allSatisfy { $0.summary.seen }
+			displayed.subject = thread.conversationSubject
+		}
+		let readTitle = displayed.seen ? "Mark as Unread" : "Mark as Read"
 		return ZStack {
 			if offset != 0 {
 				let trailing = offset < 0
@@ -442,13 +470,13 @@ struct MessageListView: View {
 					performSwipe(on: message, trailing: trailing)
 				} label: {
 					VStack(spacing: 2) {
-						HIcon(trailing ? (leftSwipe == .archive ? .archive : .trash) : (message.seen ? .markUnread : .markRead), size: 15)
+						HIcon(trailing ? (leftSwipe == .archive ? .archive : .trash) : (displayed.seen ? .markUnread : .markRead), size: 15)
 							.frame(minWidth: 0, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
 							.foregroundStyle(.white)
 							.background(trailing && leftSwipe == .trash ? Color.red : Color.accentColor)
 							.clipShape(Capsule())
 							.padding(.horizontal, 8)
-						Text(trailing ? leftTitle : (message.seen ? "Unread" : "Read")).font(.caption).fixedSize()
+						Text(trailing ? leftTitle : (displayed.seen ? "Unread" : "Read")).font(.caption).fixedSize()
 					}
 					.frame(width: abs(offset), height: Self.rowHeight)
 					.clipped()
@@ -458,18 +486,18 @@ struct MessageListView: View {
 				.accessibilityLabel(trailing ? leftTitle : readTitle)
 				.frame(maxWidth: .infinity, alignment: trailing ? .trailing : .leading)
 			}
-			MessageRow(message: message, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menuTarget == message.id,
+			MessageRow(message: displayed, conversationCount: thread.count, isDraft: role == "drafts", isSelected: selected, isMenuTarget: menuTarget == message.id,
 					   showsDivider: showsDivider,
-					   brandLookup: isVisible && showAvatars ? store.messageBrandLookup(for: message, role: role) : nil,
-					   imapBrandImage: showAvatars ? store.cachedIMAPBrand(for: message, role: role) : nil)
+					   brandLookup: isVisible && showAvatars ? store.messageBrandLookup(for: displayed, role: displayedRole) : nil,
+					   imapBrandImage: showAvatars ? store.cachedIMAPBrand(for: displayed, role: displayedRole) : nil)
 				.background(AppTheme.mailBackground)
 				.onTapGesture {
 					listFocused = true
 					if revealedID != nil { closeSwipe(); return }
 					let flags = NSEvent.modifierFlags
-				if flags.contains(.shift) { extendSelection(to: message.id, in: selectionOrder) }
+					if flags.contains(.shift) { extendSelection(to: message.id, in: selectionOrder) }
 					else if flags.contains(.command) { store.toggleSelection(of: message.id) }
-					else { store.select(message.id) }
+					else { store.openInboxRow(message) }
 				}
 				.onDrag { store.dragProvider(for: message.id) }
 				.accessibilityElement(children: .combine)
@@ -485,7 +513,7 @@ struct MessageListView: View {
 	private func message(at offset: CGFloat, search: SearchLayout?) -> MessageSummary? {
 		if let search { return search.message(at: offset) }
 		let index = Self.rowIndex(at: offset)
-		return offset >= 0 && store.messages.indices.contains(index) ? store.messages[index] : nil
+		return offset >= 0 && listedMessages.indices.contains(index) ? listedMessages[index] : nil
 	}
 
 	private func swipeTarget(at offset: CGFloat, search: SearchLayout?) -> MailSwipeTarget? {
@@ -502,7 +530,7 @@ struct MessageListView: View {
 	}
 
 	private func finishSwipe(_ target: MailSwipeTarget, offset: CGFloat, result: MailSwipeGesture.Finish, search: SearchLayout?) {
-		guard let message = (search?.messages ?? store.messages).first(where: { $0.id == target.id }),
+		guard let message = (search?.messages ?? listedMessages).first(where: { $0.id == target.id }),
 			  (store.accountID(of: message) ?? store.account?.id ?? "") == target.account else { closeSwipe(); return }
 		switch result {
 		case .close: closeSwipe()
@@ -514,9 +542,10 @@ struct MessageListView: View {
 
 	private func performSwipe(on message: MessageSummary, trailing: Bool) {
 		closeSwipe()
-		if !trailing { store.toggleRead(ids: [message.id]) }
-		else if leftSwipe == .archive { store.archive(ids: [message.id]) }
-		else { store.moveToTrash(ids: [message.id]) }
+		let ids = store.listActionIDs(for: [message.id])
+		if !trailing { store.toggleRead(ids: ids) }
+		else if leftSwipe == .archive { store.archive(ids: ids) }
+		else { store.moveToTrash(ids: ids) }
 	}
 
 	private func closeSwipe() {
@@ -534,7 +563,9 @@ struct MessageListView: View {
 
 		let ids = store.actionIDs(for: message.id)
 		let idSet = Set(ids)
-		let picked = store.messages.filter { idSet.contains($0.id) }
+		let picked = store.actionSummaries(for: idSet)
+		let replyTarget = store.inboxConversations?.latest(message) ?? message
+		let singleRow = store.multiSelection.count < 2
 		let trash = picked.count == ids.count && picked.allSatisfy { store.role(of: $0) == "trash" }
 		let role = store.role(of: message)
 		let menu = NSMenu()
@@ -545,8 +576,11 @@ struct MessageListView: View {
 			item.isEnabled = enabled
 			menu.addItem(item)
 		}
-		add("Reply", .reply, enabled: ids.count == 1) { store.reply(to: message.id, all: false) }
-		add("Forward", .forward, enabled: ids.count == 1) { store.forward(message.id) }
+		add("Reply", .reply, enabled: singleRow) { store.reply(to: replyTarget.id, all: false) }
+		if role != "drafts" {
+			add("Reply All", .replyAll, enabled: singleRow) { store.reply(to: replyTarget.id, all: true) }
+		}
+		add("Forward", .forward, enabled: singleRow) { store.forward(replyTarget.id) }
 		menu.addItem(.separator())
 		let flagged = picked.allSatisfy(\.flagged)
 		add(flagged ? "Remove Flag" : "Flag", flagged ? .unflag : .flag) { store.toggleFlag(ids: ids) }
@@ -661,6 +695,7 @@ struct MessageRow: View {
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
 
 	let message: MessageSummary
+	var conversationCount = 0
 	let isDraft: Bool
 	let isSelected: Bool
 	/// The row a right-click menu is open on, drawn as if hovered.
@@ -699,6 +734,10 @@ struct MessageRow: View {
 					if subject.isEmpty { noSubject } else { Text(subject).font(titleFont).foregroundStyle(.primary).lineLimit(1) }
 				} else {
 					Text(title.isEmpty ? "Draft" : title).font(titleFont).foregroundStyle(.primary).lineLimit(1)
+				}
+				if conversationCount > 1 {
+					Text(conversationCount, format: .number).font(Typography.meta).foregroundStyle(.secondary)
+						.accessibilityLabel("\(conversationCount) messages")
 				}
 				Spacer(minLength: 4)
 				if showsSubjectInTitle {
@@ -793,7 +832,7 @@ struct SenderAvatar: View {
 
 	var body: some View {
 		let projectImage = usesProjectLogo ? messageAvatars.senderKey(for: email).flatMap { store.avatars.images[$0] } : nil
-		let workspaceBrand = brand.flatMap { $0.lookup == brandLookup ? $0.image : nil }
+		let workspaceBrand = brand.flatMap { $0.lookup == brandLookup ? $0.image : nil } ?? brandLookup.flatMap(store.cachedMessageBrand)
 		Group {
 			if let verifiedImage = workspaceBrand ?? imapBrandImage {
 				Image(nsImage: verifiedImage).resizable().scaledToFit()

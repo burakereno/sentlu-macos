@@ -5,7 +5,12 @@ import AppKit
 /// off the main thread, and once more when the app quits.
 @MainActor
 final class QuickReplies {
-	private var replies: [String: String] = [:]
+	struct Draft: Codable, Equatable {
+		var html = ""
+		var replyAll = false
+	}
+
+	private var replies: [String: Draft] = [:]
 	private let file: URL?
 	private let writes = DispatchQueue(label: "com.sentlu.quick-reply-writes", qos: .utility)
 	private var writeTask: Task<Void, Never>?
@@ -15,7 +20,13 @@ final class QuickReplies {
 	init(file: URL?) {
 		self.file = file
 		guard let file else { return }
-		if let data = try? Data(contentsOf: file) { replies = (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:] }
+		if let data = try? Data(contentsOf: file) {
+			let decoder = JSONDecoder()
+			if let saved = try? decoder.decode([String: Draft].self, from: data) { replies = saved }
+			else if let legacy = try? decoder.decode([String: String].self, from: data) {
+				replies = legacy.mapValues { Draft(html: $0) }
+			}
+		}
 		quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
 			MainActor.assumeIsolated { self?.flush() }
 		}
@@ -24,12 +35,12 @@ final class QuickReplies {
 	/// The key of a message: its account and the account's own id for it.
 	static func key(account: String, message: String) -> String { account + "\n" + message }
 
-	func reply(for key: String) -> String { replies[key] ?? "" }
+	func draft(for key: String) -> Draft? { replies[key] }
 
-	/// Keeps `html` as the reply to a message; an empty reply is dropped.
-	func set(_ html: String, for key: String) {
-		guard replies[key, default: ""] != html else { return }
-		if html.isEmpty { replies[key] = nil } else { replies[key] = html }
+	func set(_ draft: Draft, for key: String) {
+		let value = draft.html.isEmpty ? nil : draft
+		guard replies[key] != value else { return }
+		replies[key] = value
 		scheduleWrite()
 	}
 

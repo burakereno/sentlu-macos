@@ -4,14 +4,24 @@ import MailflareCore
 
 struct ReaderView: View {
 	@Environment(MailStore.self) private var store
+	@State private var pages = ReaderPageCache()
 
 	var body: some View {
+		content.onChange(of: store.availableAccounts.map(\.id)) { _, accounts in
+			pages.keep(accounts: Set(accounts))
+		}
+	}
+
+	@ViewBuilder private var content: some View {
 		if store.multiSelection.count > 1 {
 			EmptyStateView(icon: .inbox, title: "\(store.multiSelection.count) Messages Selected", message: "Right-click to archive, flag or delete them together.")
 				.background(AppTheme.mailBackground)
 		} else if let message = store.selectedMessage {
 			let source = store.qualifiedID(message.id)
-			MessageDetail(message: message, source: source).id(source)
+			let thread = store.readerConversation(for: message)
+			// Keep the scroll view and its rows mounted while selecting another member.
+			let anchor = thread.first.map { store.qualifiedID($0.summary.id) } ?? source
+			MessageDetail(message: message, source: source, thread: thread, pages: pages).id(anchor)
 		} else {
 			EmptyStateView(icon: .inbox, title: "No Message Selected")
 				.background(AppTheme.mailBackground)
@@ -24,40 +34,19 @@ private struct MessageDetail: View {
 	@Environment(\.scenePhase) private var scenePhase
 	let message: MessageSummary
 	let source: String
+	let thread: [ConversationMember]
+	let pages: ReaderPageCache
 	@Environment(\.colorScheme) private var colorScheme
-	@State private var showDetails = false
-	@State private var editingContact = false
-	/// The AI summary saved with this message, kept in the store so the toolbar button can make it.
-	private var summary: String? { store.summaries[store.quickReplyKey(source)] }
-	/// Whether this sender's mail is re-colored for the dark window; the toolbar's colors button sets it.
-	private var adapts: Bool { store.adaptColors }
-	/// The Settings default; changing it re-derives `adapts` for the open message.
 	@AppStorage(MessageAppearance.adaptKey) private var adaptByDefault = MessageAppearance.defaultAdaptation
-
-	/// The web view reports its height so the message body and sent replies can scroll together.
-	@State private var webHeight: CGFloat = 0
-	/// Remote content the user allowed for this message alone, where the settings would block it.
-	@State private var loadRemoteOnce = false
-	/// Files dropped on the message or the reply box, sent with the quick reply.
-	@State private var replyAttachments: [OutgoingAttachment] = []
-	@State private var dropError: String?
+	@State private var foldedID: String?
+	@State private var replyAttachments: [String: [OutgoingAttachment]] = [:]
+	@State private var dropErrors: [String: String] = [:]
 	@State private var isDropTarget = false
-	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemoteContent = false
-
-	init(message: MessageSummary, source: String) {
-		self.message = message
-		self.source = source
-	}
 
 	private var imapBrandKey: IMAPSenderBrands.Key? {
 		guard store.detail?.summary.id == message.id else { return nil }
 		return store.imapBrandKey(for: message, role: store.role(of: message))
 	}
-
-	private var isJunk: Bool { store.role(of: message) == "junk" }
-	/// Remote images and styles load when Settings allow it, except in Junk. Where blocked (they can
-	/// track opens), a button loads them for the one message.
-	private var allowsRemote: Bool { (loadRemoteContent && !isJunk) || loadRemoteOnce }
 
 	var body: some View {
 		let html = colorScheme == .dark ? store.detail?.html : nil
@@ -66,28 +55,37 @@ private struct MessageDetail: View {
 		let lookupKey = brands.online ? displayedKey : nil
 		let deadline = displayedKey.flatMap { brands.nextDisplayDeadline(for: [$0]) }
 		return VStack(spacing: 0) {
-			header
-				.padding(.horizontal, 20)
-				.frame(height: PaneHeader.height)
+			if thread.count > 1 {
+				HStack(spacing: 8) {
+					Text(thread.conversationSubject.isEmpty ? "(No Subject)" : thread.conversationSubject)
+						.font(Typography.bodySemibold).lineLimit(1)
+					Spacer()
+					Text("\(thread.count) messages").font(Typography.meta).foregroundStyle(.secondary)
+				}
+				.padding(.horizontal, 20).frame(height: PaneHeader.height)
+			} else { ReaderMessageHeader(message: message, expanded: true) }
 			Rectangle().fill(AppTheme.cardStroke).frame(height: 1)
 			content
 			if let attachments = store.detail?.attachments, !attachments.isEmpty {
 				Divider().overlay(AppTheme.cardStroke)
-				ReceivedAttachmentsView(attachments: attachments, source: source)
+				ReceivedAttachmentsView(attachments: attachments, source: source).id(source)
 			}
 			if store.role(of: message) != "drafts" {
-				QuickReplyBox(message: message, source: source, attachments: $replyAttachments, error: $dropError)
+				Rectangle().fill(AppTheme.cardStroke).frame(height: 1)
+				QuickReplyBox(message: message, source: source, attachments: Binding(get: { replyAttachments[source] ?? [] }, set: { replyAttachments[source] = $0 }), error: $dropErrors[source])
+					.id(source)
 			}
 		}
 		.background(AppTheme.mailBackground)
 		.overlay { if isDropTarget && store.role(of: message) != "drafts" { Rectangle().stroke(Color.accentColor, lineWidth: 2).allowsHitTesting(false) } }
 		.attachmentDrop(enabled: store.role(of: message) != "drafts", isTargeted: $isDropTarget) { urls in
-			let result = AttachmentFiles.make(from: urls, existing: replyAttachments)
-			replyAttachments += result.attachments
-			dropError = result.error
+			let result = AttachmentFiles.make(from: urls, existing: replyAttachments[source] ?? [])
+			replyAttachments[source, default: []] += result.attachments
+			dropErrors[source] = result.error
 		}
 		.task(id: html) { await store.readerPalette.prepare(html) }
-		.task { store.loadSavedSummary(for: message.id) }
+		.task(id: source) { store.loadSavedSummary(for: message.id) }
+		.onChange(of: source) { foldedID = nil }
 		.task(id: lookupKey, priority: .utility) {
 			if let lookupKey { await store.verifyOpenedIMAPBrand(lookupKey) }
 		}
@@ -98,24 +96,21 @@ private struct MessageDetail: View {
 	private var content: some View {
 		ScrollViewReader { scroller in
 			ScrollView {
-				VStack(alignment: .leading, spacing: 0) {
-					if summary != nil || store.summaryError != nil {
-						VStack(alignment: .leading, spacing: 12) {
-							if let summary { summaryCard(summary) }
-							if let error = store.summaryError { Text(error).font(Typography.meta).foregroundStyle(.orange) }
+				LazyVStack(alignment: .leading, spacing: 0) {
+					if thread.count > 1 {
+						ForEach(thread, id: \.summary.id) { item in
+							let row = item.summary
+							let expanded = row.id == message.id && foldedID != row.id
+							ConversationRow(message: row, expanded: expanded, parent: expanded ? replyParent : nil,
+											pages: pages, showsDivider: row.id != thread.last?.summary.id) {
+								setExpanded(!expanded, for: row, in: scroller)
+							} openParent: { parent in
+								setExpanded(true, for: parent, in: scroller, anchor: .top)
+							}
+							.id(row.id)
 						}
-						.padding(.horizontal, 20).padding(.vertical, 8)
-					}
-					if let body = store.detail {
-						if body.hasRemoteContent && !allowsRemote { remoteContentNotice }
-						if let choice = colorScheme == .dark ? store.readerPalette.choice(for: body.html) : false {
-							MessageWebView(html: body.html, mode: .reading(choice, in: colorScheme, adapt: adapts), allowsRemote: allowsRemote, contentHeight: $webHeight)
-								.frame(height: max(webHeight, 40))
-						} else { bodySkeleton }
-					} else {
-						bodySkeleton
-					}
-					ForEach(store.sentReplies[store.quickReplyKey(source)] ?? []) { reply in
+					} else { ReaderMessageBody(message: message, source: source, pages: pages) }
+					ForEach(thread.count > 1 ? [] : (store.sentReplies[store.quickReplyKey(source)] ?? [])) { reply in
 						SentReplyView(reply: reply) {
 							// Follow the reply to the bottom when WebKit measures its text.
 							withAnimation(.snappy(duration: 0.3)) { scroller.scrollTo("end", anchor: .bottom) }
@@ -126,10 +121,166 @@ private struct MessageDetail: View {
 				}
 				.frame(maxWidth: .infinity, alignment: .leading)
 			}
+			.onAppear {
+				if thread.count > 5 { scroller.scrollTo(message.id, anchor: .top) }
+			}
 			.onChange(of: store.sentReplies[store.quickReplyKey(source)]?.count ?? 0) { _, _ in
+				guard thread.count < 2 else { return }
 				DispatchQueue.main.async { withAnimation(.snappy(duration: 0.35)) { scroller.scrollTo("end", anchor: .bottom) } }
 			}
 		}
+	}
+
+	private func setExpanded(_ expanded: Bool, for row: MessageSummary, in scroller: ScrollViewProxy, anchor: UnitPoint? = nil) {
+		var transaction = Transaction(animation: nil)
+		transaction.disablesAnimations = true
+		withTransaction(transaction) {
+			foldedID = expanded ? nil : row.id
+			if expanded {
+				store.select(row.id, notification: row)
+				scroller.scrollTo(ConversationRow.HeaderID(message: row.id), anchor: anchor)
+			}
+		}
+	}
+
+	private var replyParent: MessageSummary? {
+		guard let reference = store.detail?.references.last else { return nil }
+		let id = reference.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+		let matches = thread.filter { $0.rfcId == id && $0.summary.id != message.id }
+		return matches.count == 1 ? matches[0].summary : nil
+	}
+
+}
+
+private struct ConversationRow: View {
+	struct HeaderID: Hashable { let message: String }
+
+	@Environment(MailStore.self) private var store
+	let message: MessageSummary
+	let expanded: Bool
+	let parent: MessageSummary?
+	let pages: ReaderPageCache
+	let showsDivider: Bool
+	let toggle: () -> Void
+	let openParent: (MessageSummary) -> Void
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 0) {
+			ReaderMessageHeader(message: message, expanded: expanded, toggle: toggle, replyParent: parent.map { parent in
+				.init(message: parent, open: { openParent(parent) })
+			})
+				.id(HeaderID(message: message.id))
+			if expanded {
+				let showsActions = store.role(of: message) != "drafts"
+				if showsActions {
+					MessageActionBar(message: message)
+						.frame(maxWidth: .infinity, alignment: .trailing)
+						.padding(.horizontal, 20)
+				}
+				ReaderMessageBody(message: message, source: store.qualifiedID(message.id), pages: pages, belowActionBar: showsActions)
+			}
+			if showsDivider {
+				Divider().overlay(AppTheme.cardStroke)
+			}
+		}
+	}
+}
+
+private struct MessageActionBar: View {
+	@Environment(MailStore.self) private var store
+	let message: MessageSummary
+	private let controlHeight: CGFloat = 24
+
+	var body: some View {
+		HStack(spacing: 2) {
+			action("Reply", icon: .reply) { store.reply(to: message.id, all: false) }
+			action("Reply All", icon: .replyAll) { store.reply(to: message.id, all: true) }
+			action("Forward", icon: .forward) { store.forward(message.id) }
+			Divider().frame(height: 12)
+			Menu {
+				Button(message.flagged ? "Remove Flag" : "Flag") { store.toggleFlag(message.id) }
+				Button(message.seen ? "Mark as Unread" : "Mark as Read") { store.toggleRead(ids: [message.id]) }
+			} label: {
+				Label("More", systemImage: "ellipsis").labelStyle(.iconOnly)
+					.frame(width: 26, height: controlHeight).contentShape(Rectangle())
+			}
+			.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("More")
+			.padding(.trailing, 5.5)
+		}
+		.font(Typography.meta).foregroundStyle(.secondary)
+		.padding(.horizontal, 3)
+		.background(AppTheme.composerContextFill, in: Capsule())
+		.overlay { Capsule().strokeBorder(AppTheme.composerStroke).allowsHitTesting(false) }
+	}
+
+	private func action(_ title: LocalizedStringKey, icon: AppIcon, perform: @escaping () -> Void) -> some View {
+		Button(action: perform) {
+			HStack(spacing: 5) {
+				HIcon(icon, size: 14).accessibilityHidden(true)
+				Text(title).lineLimit(1)
+			}
+			.padding(.horizontal, 8).frame(height: controlHeight).contentShape(Rectangle())
+		}
+		.buttonStyle(.light)
+	}
+}
+
+private struct ReaderMessageBody: View {
+	@Environment(MailStore.self) private var store
+	@Environment(\.colorScheme) private var colorScheme
+	let message: MessageSummary
+	let source: String
+	let pages: ReaderPageCache
+	var belowActionBar = false
+	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemoteContent = false
+	@State private var loadRemoteOnce = false
+	private var summary: String? { store.summaries[store.quickReplyKey(source)] }
+	private var isJunk: Bool { store.role(of: message) == "junk" }
+	private var allowsRemote: Bool { (loadRemoteContent && !isJunk) || loadRemoteOnce }
+
+	@ViewBuilder var body: some View {
+		if summary != nil || store.summaryError != nil {
+			VStack(alignment: .leading, spacing: 12) {
+				if let summary { summaryCard(summary) }
+				if let error = store.summaryError { Text(error).font(Typography.meta).foregroundStyle(.orange) }
+			}
+			.padding(.horizontal, 20).padding(.vertical, 8)
+		}
+		if let error = store.detailLoadError, store.selectedID == message.id {
+			HStack(spacing: 10) {
+				Text(error).font(Typography.notice).foregroundStyle(.secondary)
+				Spacer()
+				Button("Retry") { store.retrySelectedDetail() }.buttonStyle(.pill)
+			}
+			.noticeSurface(radius: 12)
+			.padding(.horizontal, 20).padding(.vertical, 8)
+		} else {
+			messageContent
+		}
+	}
+
+	@ViewBuilder private var messageContent: some View {
+		let detail = store.detail.flatMap { $0.summary.id == message.id ? $0 : nil }
+		if detail?.hasRemoteContent == true && !allowsRemote { remoteContentNotice }
+		let page = detail.flatMap { detail -> ReaderPage? in
+			guard let choice = colorScheme == .dark ? store.readerPalette.choice(for: detail.html) : false else { return nil }
+			let document = MessageWebView.Document(mode: .reading(choice, in: colorScheme, adapt: store.adaptColors),
+												  allowsRemote: allowsRemote, foldsQuotes: true, html: detail.html, belowActionBar: belowActionBar)
+			return pages.page(for: source, document: document, scheme: colorScheme)
+		}
+		let height = page?.height ?? 0
+		let previousHeight = pages.previousHeight(for: source)
+		ZStack(alignment: .topLeading) {
+			if let page {
+				MessageWebView(page: page)
+					.id(ObjectIdentifier(page))
+			}
+			if height == 0 && previousHeight == nil {
+				DelayedReaderPlaceholder { bodySkeleton }
+			}
+		}
+		.frame(height: height > 0 ? height : previousHeight ?? 113)
+		.clipped()
 	}
 
 	/// Stands in for the message while its body loads: four lines of text.
@@ -139,7 +290,7 @@ private struct MessageDetail: View {
 				GeometryReader { proxy in SkeletonBar(width: proxy.size.width * fraction, height: 13) }.frame(height: 13)
 			}
 		}
-		.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 20)
+		.padding(.horizontal, 20).padding(.top, belowActionBar ? 6 : 14).padding(.bottom, 20)
 		.accessibilityLabel("Loading message")
 	}
 
@@ -170,52 +321,130 @@ private struct MessageDetail: View {
 		.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.outline, lineWidth: 1))
 	}
 
-	/// The sender and recipients, each with their address beside their name.
-	private var header: some View {
-		let to = store.detail?.to ?? []
-		let cc = store.detail?.cc ?? []
-		let recipients = [
-			to.isEmpty && !cc.isEmpty ? nil : recipientLine("To", to),
-			cc.isEmpty ? nil : recipientLine("Cc", cc)
-		].compactMap { $0 }.joined(separator: "   ")
-		return HStack(spacing: 10) {
-			// Opens the sender's profile: picture, name and description.
+}
+
+struct ReaderMessageHeader: View {
+	struct ReplyParent {
+		let message: MessageSummary
+		let open: () -> Void
+	}
+
+	@Environment(MailStore.self) private var store
+	let message: MessageSummary
+	let expanded: Bool
+	var toggle: (() -> Void)?
+	var replyParent: ReplyParent?
+	@State private var editingContact = false
+	@State private var isHovering = false
+
+	var body: some View {
+		let role = store.role(of: message)
+		let date = MailDate.full(message.date)
+		HStack(spacing: 10) {
 			Button { editingContact = true } label: {
 				SenderAvatar(email: message.fromEmail, name: message.senderDisplay, size: 36, usesProjectLogo: true,
-							 brandLookup: store.messageBrandLookup(for: message, role: store.role(of: message)),
-							 imapBrandImage: store.cachedIMAPBrand(for: message, role: store.role(of: message)))
+							 brandLookup: store.messageBrandLookup(for: message, role: role),
+							 imapBrandImage: store.cachedIMAPBrand(for: message, role: role))
 			}
 			.buttonStyle(.plain).help("Edit contact")
 			.popover(isPresented: $editingContact, arrowEdge: .bottom) { ContactEditor(contact: message.sender) }
 			VStack(alignment: .leading, spacing: 3) {
-				HStack(alignment: .firstTextBaseline, spacing: 6) {
-					senderLine
-					Spacer(minLength: 8)
-					if store.role(of: message) == "drafts" {
+				if toggle == nil {
+					Button { editingContact = true } label: { senderLine }.buttonStyle(.plain)
+				} else {
+					senderLine.allowsHitTesting(false)
+				}
+				if expanded {
+					ReaderRecipients(message: message, replyParent: replyParent)
+				} else {
+					Text(verbatim: PreviewText.forMessageList(message.preview, attachmentName: message.attachmentName))
+						.font(Typography.notice).foregroundStyle(.secondary).lineLimit(1)
+				}
+			}
+			.frame(maxWidth: .infinity, alignment: .leading)
+
+			HStack(spacing: 6) {
+				if expanded {
+					if role == "drafts" {
 						Button("Edit Draft") { store.editDraft(message.id) }.buttonStyle(.pill)
 					}
 					if message.hasAttachment { HIcon(.attachment, size: 13).foregroundStyle(.secondary) }
 					if message.flagged { HIcon(.flagged, size: 13).foregroundStyle(.orange) }
-					Text(MailDate.full(message.date))
-						.font(Typography.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
 				}
-				HStack(alignment: .firstTextBaseline, spacing: 6) {
-					if store.detail == nil {
-						// Recipients arrive with the body.
-						SkeletonBar(width: 220, height: 10).padding(.vertical, 3)
-					} else {
-						Text(recipients)
-							.font(Typography.notice).foregroundStyle(.secondary)
-							.lineLimit(1).truncationMode(.tail)
-							.textSelection(.enabled)
-						Button("Details") { showDetails = true }
-							.buttonStyle(.light).font(Typography.notice).foregroundStyle(Color.accentColor)
-							.fixedSize()
-							.popover(isPresented: $showDetails, arrowEdge: .bottom) { messageDetails(to: to, cc: cc) }
-					}
-					Spacer(minLength: 0)
-				}
+				Text(verbatim: date).font(Typography.meta).foregroundStyle(.secondary)
+					.lineLimit(1).fixedSize().allowsHitTesting(false)
 			}
+		}
+		.allowsHitTesting(expanded)
+		.accessibilityHidden(!expanded)
+		.padding(.horizontal, 20).frame(height: PaneHeader.height)
+		.background {
+			if let toggle {
+				Button(action: toggle) {
+					Rectangle().fill(isHovering && !expanded ? AppTheme.rowHighlight.opacity(0.5) : .clear)
+						.contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+				.onHover { isHovering = $0 }
+				.help(expanded ? "Collapse message" : "Expand message")
+				.accessibilityLabel(expanded ? "Collapse message" : "Expand message")
+				.accessibilityValue("\(message.senderDisplay), \(date), \(PreviewText.plain(message.preview))")
+			}
+		}
+		.animation(nil, value: expanded)
+	}
+
+	private var senderLine: some View {
+		let name = store.contacts.name(for: message.fromEmail) ?? message.senderDisplay
+		let address = message.fromEmail
+		let named = !name.isEmpty && name.lowercased() != address.lowercased()
+		return (Text(named ? name : address).font(Typography.bodySemibold)
+			+ Text(expanded && named ? "  \(address)" : "").font(Typography.notice).foregroundStyle(.secondary))
+			.lineLimit(1).truncationMode(.tail)
+	}
+}
+
+/// Removing the pending placeholder cancels its timer, including when the reader switches messages.
+struct DelayedReaderPlaceholder<Content: View>: View {
+	@ViewBuilder let content: () -> Content
+	@State private var visible = false
+
+	var body: some View {
+		Color.clear.overlay(alignment: .topLeading) {
+			if visible { content() }
+		}
+		.allowsHitTesting(false)
+		.task {
+			do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+			visible = true
+		}
+	}
+}
+
+private struct ReaderRecipients: View {
+	@Environment(MailStore.self) private var store
+	let message: MessageSummary
+	let replyParent: ReaderMessageHeader.ReplyParent?
+	@State private var showDetails = false
+
+	var body: some View {
+		if let detail = store.detail, detail.summary.id == message.id {
+			recipientSummary(to: detail.to, cc: detail.cc)
+		} else {
+			DelayedReaderPlaceholder { SkeletonBar(width: 180, height: 10) }
+				.frame(width: 180, height: 10).padding(.vertical, 3)
+		}
+	}
+
+	private func recipientSummary(to: [EmailAddress], cc: [EmailAddress]) -> some View {
+		let lines = [to.isEmpty && !cc.isEmpty ? nil : recipientLine("To", to),
+					 cc.isEmpty ? nil : recipientLine("Cc", cc)].compactMap { $0 }.joined(separator: "   ")
+		return HStack(spacing: 6) {
+			Text(verbatim: lines).font(Typography.notice).foregroundStyle(.secondary)
+				.lineLimit(1).truncationMode(.tail).textSelection(.enabled)
+			Button("Details") { showDetails = true }
+				.buttonStyle(.light).font(Typography.notice).foregroundStyle(Color.accentColor).fixedSize()
+				.popover(isPresented: $showDetails, arrowEdge: .bottom) { messageDetails(to: to, cc: cc) }
 		}
 	}
 
@@ -225,6 +454,15 @@ private struct MessageDetail: View {
 			Text(recipientLine("To", to))
 			if !cc.isEmpty { Text(recipientLine("Cc", cc)) }
 			Text("Date: \(message.date.formatted(date: .complete, time: .shortened))")
+			if let replyParent {
+				Button {
+					showDetails = false
+					replyParent.open()
+				} label: {
+					Label("In reply to \(replyParent.message.senderDisplay) · \(MailDate.list(replyParent.message.date))", systemImage: "arrowshape.turn.up.left")
+				}
+				.buttonStyle(.link)
+			}
 		}
 		.font(Typography.notice)
 		.textSelection(.enabled)
@@ -238,20 +476,6 @@ private struct MessageDetail: View {
 		.frame(width: 320)
 		.frame(maxHeight: 260)
 		.padding(14)
-	}
-
-	/// "Name  address", the name bold and the address quieter; just the address when there is no name.
-	/// A name given to the contact on this Mac replaces the sender's own. Clicking opens the contact.
-	private var senderLine: some View {
-		let name = store.contacts.name(for: message.fromEmail) ?? message.senderDisplay
-		let address = message.fromEmail
-		let named = !name.isEmpty && name.lowercased() != address.lowercased()
-		return Button { editingContact = true } label: {
-			(Text(named ? name : address).font(Typography.bodySemibold)
-				+ Text(named ? "  \(address)" : "").font(Typography.notice).foregroundStyle(.secondary))
-				.lineLimit(1).truncationMode(.tail)
-		}
-		.buttonStyle(.plain)
 	}
 
 	/// "To: Name <address>, …" or "Cc: …", every recipient with its address.
@@ -283,6 +507,9 @@ private struct SentReplyView: View {
 						Text(MailDate.full(reply.date)).font(Typography.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
 					}
 					Text("To: \(reply.to)").font(Typography.notice).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+					if !reply.cc.isEmpty {
+						Text("Cc: \(reply.cc)").font(Typography.notice).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+					}
 				}
 			}
 			.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 8)
@@ -293,25 +520,72 @@ private struct SentReplyView: View {
 	}
 }
 
-struct Avatar: View {
-	let contact: EmailAddress
-	var size: CGFloat = 32
-
-	var body: some View {
-		Text(contact.initials)
-			.font(.system(size: size * 0.38, weight: .semibold))
-			.foregroundStyle(.primary)
-			.frame(width: size, height: size)
-			.background(AppTheme.railSelection, in: Circle())
-	}
-}
-
 /// A web view that never scrolls on its own: scroll gestures go to the scroll view around it, and
 /// it reports its content's height so it can be sized to show all of it.
 private final class PassthroughWebView: WKWebView {
 	override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
 	/// The reader takes no drops itself; leaving them to the page would swallow dropped files.
 	override func registerForDraggedTypes(_ newTypes: [NSPasteboard.PasteboardType]) {}
+}
+
+/// Keep recently displayed documents with their actual WebKit layout, scoped to this reader window.
+@MainActor private final class ReaderPageCache {
+	private var recent: [ReaderPage] = []
+	// Keep just a height after releasing a web view. Returning to older mail can start
+	// drawing its local HTML immediately without going back to the first-open skeleton.
+	private var releasedHeights: [String: CGFloat] = [:]
+
+	func previousHeight(for source: String) -> CGFloat? {
+		releasedHeights[source]
+	}
+
+	private func release(at index: Int) {
+		let page = recent.remove(at: index)
+		if page.height > 0 { releasedHeights[page.source] = page.height }
+	}
+
+	func page(for source: String, document: MessageWebView.Document, scheme: ColorScheme) -> ReaderPage {
+		if let index = recent.firstIndex(where: { $0.source == source }) {
+			let page = recent[index]
+			if page.document == document && page.scheme == scheme {
+				if index != recent.count - 1 { recent.append(recent.remove(at: index)) }
+				return page
+			}
+			release(at: index)
+		}
+		let page = ReaderPage(source: source, document: document, scheme: scheme)
+		if recent.count == 6 { release(at: 0) }
+		recent.append(page)
+		return page
+	}
+
+	func keep(accounts: Set<String>) {
+		func isAvailable(_ source: String) -> Bool {
+			ViewMessageID.split(source).account.map(accounts.contains) ?? false
+		}
+		recent.removeAll { !isAvailable($0.source) }
+		releasedHeights = releasedHeights.filter { isAvailable($0.key) }
+	}
+}
+
+@MainActor @Observable fileprivate final class ReaderPage {
+	let source: String
+	let document: MessageWebView.Document
+	let scheme: ColorScheme
+	let coordinator = MessageWebView.Coordinator()
+	let webView: WKWebView
+	private(set) var height: CGFloat = 0
+
+	init(source: String, document: MessageWebView.Document, scheme: ColorScheme) {
+		self.source = source
+		self.document = document
+		self.scheme = scheme
+		webView = MessageWebView.makeWebView(coordinator)
+		coordinator.onHeight = { [weak self] height in
+			guard let self, abs(self.height - height) > 0.5 else { return }
+			self.height = height
+		}
+	}
 }
 
 /// Renders mail HTML with JavaScript off. Remote images, styles and fonts load only when
@@ -331,10 +605,21 @@ struct MessageWebView: NSViewRepresentable {
 
 	@Environment(\.colorScheme) private var colorScheme
 
-	let html: String
-	let mode: Mode
-	var allowsRemote = false
-	@Binding var contentHeight: CGFloat
+	private let document: Document
+	private let page: ReaderPage?
+	private let contentHeight: Binding<CGFloat>?
+
+	init(html: String, mode: Mode, allowsRemote: Bool = false, foldsQuotes: Bool = false, contentHeight: Binding<CGFloat>) {
+		document = Document(mode: mode, allowsRemote: allowsRemote, foldsQuotes: foldsQuotes, html: html)
+		self.contentHeight = contentHeight
+		page = nil
+	}
+
+	fileprivate init(page: ReaderPage) {
+		document = page.document
+		self.page = page
+		contentHeight = nil
+	}
 
 	// Measure the initial text layout before the navigation finishes loading remote images.
 	private static let bodyReadyScript = WKUserScript(
@@ -342,17 +627,22 @@ struct MessageWebView: NSViewRepresentable {
 		injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient)
 
 	func makeNSView(context: Context) -> WKWebView {
+		page?.webView ?? Self.makeWebView(context.coordinator)
+	}
+
+	fileprivate static func makeWebView(_ coordinator: Coordinator) -> WKWebView {
 		let config = WKWebViewConfiguration()
 		config.defaultWebpagePreferences.allowsContentJavaScript = false
 		config.userContentController.addUserScript(MessageAppearance.userScript)
+		config.userContentController.addUserScript(ReaderQuotes.script)
 		config.userContentController.addUserScript(Self.bodyReadyScript)
-		config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "bodyReady")
+		config.userContentController.add(coordinator, contentWorld: .defaultClient, name: "bodyReady")
 		let view = PassthroughWebView(frame: .zero, configuration: config)
-		view.navigationDelegate = context.coordinator
+		view.navigationDelegate = coordinator
 		view.unregisterDraggedTypes()
 		view.setValue(false, forKey: "drawsBackground")
 		view.postsFrameChangedNotifications = true
-		context.coordinator.observe(view)
+		coordinator.observe(view)
 		return view
 	}
 
@@ -360,35 +650,42 @@ struct MessageWebView: NSViewRepresentable {
 		// Dark Glass uses a light reader inside a dark window.
 		let appearance: NSAppearance.Name = colorScheme == .dark ? .darkAqua : .aqua
 		if view.appearance?.name != appearance { view.appearance = NSAppearance(named: appearance) }
-		let height = $contentHeight
-		context.coordinator.onHeight = { h in if abs(height.wrappedValue - h) > 0.5 { height.wrappedValue = h } }
-		let key = Document(mode: mode, allowsRemote: allowsRemote, html: html)
-		guard context.coordinator.loaded != key else { return }
-		context.coordinator.loaded = key
-		let csp = allowsRemote
-			? "default-src 'none'; img-src data: cid: http: https:; style-src 'unsafe-inline' http: https:; font-src data: http: https:; media-src http: https:"
-			: "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:"
-		// Adapted pages stay hidden until the script has re-colored them, so they never flash light.
-		let htmlTag = mode == .adapted ? #"<html data-adapt="1" style="visibility:hidden">"# : "<html>"
-		let scheme = mode == .original ? "light" : "light dark"
-		let paper = mode == .original ? "html{background:#fff}" : ""
-		let doc = """
-		<!doctype html>\(htmlTag)<head><meta charset="utf-8">
-		<meta http-equiv="Content-Security-Policy" content="\(csp)">
-		<meta name="color-scheme" content="\(scheme)">
-		<style>html,body{margin:0;padding:0;overflow-x:hidden}\(paper)
-		#c{font:14px -apple-system,system-ui;padding:16px 20px;word-wrap:break-word;overflow-wrap:anywhere}
-		img{max-width:100%;height:auto}pre{font-family:inherit;white-space:pre-wrap}</style></head><body><div id="c">\(html)</div></body></html>
-		"""
-		view.loadHTMLString(doc, baseURL: nil)
+		if let height = contentHeight {
+			context.coordinator.onHeight = { h in if abs(height.wrappedValue - h) > 0.5 { height.wrappedValue = h } }
+		}
+		guard context.coordinator.loaded != document else { return }
+		context.coordinator.load(document, in: view)
 	}
 
-	func makeCoordinator() -> Coordinator { Coordinator() }
+	func makeCoordinator() -> Coordinator { page?.coordinator ?? Coordinator() }
 
 	struct Document: Equatable {
 		let mode: Mode
 		let allowsRemote: Bool
+		let foldsQuotes: Bool
 		let html: String
+		var belowActionBar = false
+
+		var markup: String {
+			let csp = allowsRemote
+				? "default-src 'none'; img-src data: cid: http: https:; style-src 'unsafe-inline' http: https:; font-src data: http: https:; media-src http: https:"
+				: "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:"
+			// Adapted pages stay hidden until the script has re-colored them, so they never flash light.
+			let adapt = mode == .adapted ? #" data-adapt="1" style="visibility:hidden""# : ""
+			let htmlTag = "<html data-fold-quotes='\(foldsQuotes ? 1 : 0)'\(adapt)>"
+			let scheme = mode == .original ? "light" : "light dark"
+			let paper = mode == .original ? "html{background:#fff}" : ""
+			return """
+			<!doctype html>\(htmlTag)<head><meta charset="utf-8">
+			<meta http-equiv="Content-Security-Policy" content="\(csp)">
+			<meta name="color-scheme" content="\(scheme)">
+			<style>html,body{margin:0;padding:0;overflow-x:hidden}\(paper)
+			#c{font:14px -apple-system,system-ui;padding:\(belowActionBar ? 6 : 16)px 20px 16px;word-wrap:break-word;overflow-wrap:anywhere}
+			img{max-width:100%;height:auto}pre{font-family:inherit;white-space:pre-wrap}
+			details.sentlu-reader-quote>summary{cursor:pointer;width:fit-content;font:12px -apple-system,system-ui;color:inherit;opacity:.72;padding:4px 0}
+			details.sentlu-reader-quote[open]>summary{margin-bottom:8px}</style></head><body><div id="c">\(html)</div></body></html>
+			"""
+		}
 	}
 
 	final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -398,6 +695,18 @@ struct MessageWebView: NSViewRepresentable {
 		var onHeight: (CGFloat) -> Void = { _ in }
 		private var lastWidth: CGFloat = 0
 		private var observer: NSObjectProtocol?
+
+		func load(_ document: Document, in view: WKWebView) {
+			loaded = document
+			view.loadHTMLString(document.markup, baseURL: nil)
+		}
+
+		func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+			let document = loaded
+			loaded = nil
+			onHeight(0)
+			if webView.window != nil, let document { load(document, in: webView) }
+		}
 
 		/// A new width reflows the text, so the height is read again.
 		func observe(_ view: WKWebView) {
@@ -426,10 +735,11 @@ struct MessageWebView: NSViewRepresentable {
 		/// own height, which does not stretch to the view's, so it can shrink again.
 		private static let fitScript = """
 		(function(){
-		var c=document.getElementById('c')||document.body;
+		var c=document.getElementById('c'),w=document.documentElement.clientWidth;
+		if(!c||w<=1)return 0;
 		c.style.zoom='';
-		var w=document.documentElement.clientWidth,s=c.scrollWidth;
-		if(w>0&&s>w+1){c.style.zoom=String(w/s);}
+		var s=c.scrollWidth;
+		if(s>w+1){c.style.zoom=String(w/s);}
 		return c.getBoundingClientRect().height;
 		})()
 		"""
@@ -437,12 +747,14 @@ struct MessageWebView: NSViewRepresentable {
 		func measure(_ view: WKWebView) {
 			// Bound live-resize work to one WebKit request and one trailing measurement.
 			if measuring { measureAgain = true; return }
-			guard let document = loaded else { return }
+			let width = view.bounds.width
+			guard let document = loaded, width > 1 else { return }
 			measuring = true
 			view.evaluateJavaScript(Self.fitScript) { [weak self, weak view] result, _ in
 				guard let self, let view else { return }
 				self.measuring = false
-				if self.loaded == document, let height = (result as? NSNumber)?.doubleValue, height > 0 {
+				if self.loaded == document, view.window != nil, abs(view.bounds.width - width) < 0.5,
+				   let height = (result as? NSNumber)?.doubleValue, height > 0 {
 					self.onHeight(CGFloat(height.rounded(.up)))
 				}
 				if self.measureAgain {

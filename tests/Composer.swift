@@ -182,6 +182,14 @@ struct ComposerSmoke {
 			try await waitFor("No received message in the second account") { store.messages.contains { $0.subject == subject } }
 			let received = store.messages.first { $0.subject == subject }!
 			precondition(received.hasAttachment)
+			let preview = try await store.prepareQuickReplyAll(to: received.id)
+			precondition(preview.to.map(\.email) == ["delegate@example.com"] && preview.cc.isEmpty)
+			store.reply(to: received.id, all: true)
+			try await waitFor("Reply All composer did not open") { store.compose != nil }
+			let all = store.compose!
+			precondition(all.title == "Reply All" && Addresses.parse(all.to).map(\.email) == ["delegate@example.com"])
+			precondition(all.cc.isEmpty && all.bcc.isEmpty && all.identityID?.hasSuffix("~support@example.com") == true)
+			store.closeComposer(all.id)
 			store.reply(to: received.id, all: false)
 			try await waitFor("Reply composer did not open") { store.compose != nil }
 			var reply = store.compose!
@@ -197,13 +205,45 @@ struct ComposerSmoke {
 			let incoming = store.messages.first { $0.subject == replySubject }!
 			let key = store.quickReplyKey(incoming.id)
 			var queued = false
-			store.sendQuickReply(to: incoming.id, html: "<p>Quick acknowledgement</p>", onQueued: { queued = true },
+			store.sendQuickReply(to: incoming.id, content: .init(html: "<p>Quick acknowledgement</p>"), onQueued: { queued = true },
 								 onFailure: { fatalError("Quick reply failed") })
 			try await waitFor("Quick reply did not reach Outbox") { queued }
 			precondition(store.sentReplies[key, default: []].isEmpty)
 			let gate = URL(string: server + "/test/release-quick-receipt")!
 			_ = try await URLSession.shared.data(from: gate)
 			try await waitFor("Quick reply did not receive its own receipt") { store.sentReplies[key]?.count == 1 }
+		case "quick-modes":
+			store.sync()
+			try await waitFor("No group message") { store.messages.contains { $0.subject == "Quick reply modes" } }
+			let incoming = store.messages.first { $0.subject == "Quick reply modes" }!
+			let source = store.qualifiedID(incoming.id)
+			let key = store.quickReplyKey(source)
+			let file = URL(fileURLWithPath: root).appendingPathComponent("quick.txt")
+			let data = Data("quick attachment".utf8)
+			try data.write(to: file)
+			let attachment = OutgoingAttachment(filePath: file.path, blobId: nil, name: file.lastPathComponent, mimeType: "text/plain", size: UInt64(data.count))
+			store.select(incoming.id)
+			let preview = try await store.prepareQuickReplyAll(to: source)
+			precondition(preview.to.map(\.email) == ["admin@example.com"])
+			precondition(preview.cc.map(\.email) == ["team@example.com"])
+			var rejected = false
+			store.sendQuickReply(to: store.qualifiedID("another-message"), content: .init(html: "Mismatch", replyAll: true),
+								 preview: preview, onQueued: { fatalError("Queued with another message's recipients") }, onFailure: { rejected = true })
+			try await waitFor("Mismatched preview was not rejected") { rejected }
+			for all in [false, true] {
+				let draft = QuickReplies.Draft(html: all ? "<p>Whole group</p>" : "<p>Sender only</p>", replyAll: all)
+				store.keepQuickReply(draft, source: source)
+				store.sendQuickReply(to: source, content: draft, preview: preview, attachments: [attachment], onQueued: {}, onFailure: { fatalError("Quick reply failed") })
+				try await waitFor("Group reply delivery receipt") { store.sentReplies[key]?.last?.html == draft.html }
+				let sent = store.sentReplies[key]!.last!
+				precondition(sent.to.contains("admin@example.com"))
+				precondition(all ? sent.cc.contains("team@example.com") : sent.cc.isEmpty)
+				if all {
+					precondition(sent.to == preview.to.map(\.formatted).joined(separator: ", "))
+					precondition(sent.cc == preview.cc.map(\.formatted).joined(separator: ", "))
+				}
+				precondition(store.quickReplies.draft(for: key) == nil)
+			}
 		default: fatalError("Unknown test role")
 		}
 		print("Swift composer verified " + role)

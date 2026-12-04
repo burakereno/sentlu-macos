@@ -17,10 +17,10 @@ enum AppTheme {
 		appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.04) : NSColor(white: 0, alpha: 0.10)
 	})
 	/// Primary actions use the same blue fill in both appearances.
-	static let prominentPillFill = Color(nsColor: NSColor(rgb: 0x2240FC))
+	static let prominentPillFill = Color(nsColor: NSColor(rgb: SentluBrand.primary))
 	static let prominentPillText = Color.white
 	/// The selected row in lists, and the soft pill button's fill.
-	static let railSelection = Color.accentColor.opacity(0.16)
+	static let railSelection = adaptive(dark: 0x444444, light: NSColor(white: 0.898, alpha: 1))
 	/// Notices, summaries, chips and fields: a light borderless band.
 	static let composerContextFill = adaptive(dark: 0x272727, light: NSColor(white: 0.96, alpha: 1))
 	/// The hairline between panes and around cards.

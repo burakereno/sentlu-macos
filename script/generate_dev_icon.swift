@@ -4,9 +4,22 @@ import AppKit
 let assets = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent()
     .appendingPathComponent("Mailflare/Assets.xcassets")
+let check = CommandLine.arguments.contains("--check")
 let source = assets.appendingPathComponent("AppIcon.appiconset")
 let destination = assets.appendingPathComponent("AppIcon-Dev.appiconset")
-try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+if !check {
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+}
+
+func save(_ data: Data, as filename: String) throws {
+    let file = destination.appendingPathComponent(filename)
+    if (try? Data(contentsOf: file)) == data { return }
+    if check {
+        FileHandle.standardError.write(Data("Out of date: \(file.path)\n".utf8))
+        exit(EXIT_FAILURE)
+    }
+    try data.write(to: file, options: .atomic)
+}
 
 struct Catalog: Decodable {
     struct Image: Decodable { let filename: String }
@@ -46,6 +59,6 @@ for entry in try JSONDecoder().decode(Catalog.self, from: contents).images {
     guard let png = bitmap.representation(using: .png, properties: [:]) else {
         fatalError("Could not encode \(entry.filename)")
     }
-    try png.write(to: destination.appendingPathComponent(entry.filename), options: .atomic)
+    try save(png, as: entry.filename)
 }
-try contents.write(to: destination.appendingPathComponent("Contents.json"), options: .atomic)
+try save(contents, as: "Contents.json")

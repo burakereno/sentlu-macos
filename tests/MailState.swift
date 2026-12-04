@@ -238,12 +238,18 @@ enum MailStateTests {
 		try afterRemoval.load("A"); try afterRemoval.load("B")
 		precondition(afterRemoval.list("A").isEmpty && afterRemoval.list("B") == [other])
 
-		let replies = QuickReplies(file: directory.appendingPathComponent("quick.json"))
+		let quickFile = directory.appendingPathComponent("quick.json")
 		let keyA = QuickReplies.key(account: "A", message: "42")
 		let keyB = QuickReplies.key(account: "B", message: "42")
-		replies.set("reply A", for: keyA); replies.set("reply B", for: keyB); replies.forget(account: "A")
-		let reopenedReplies = QuickReplies(file: directory.appendingPathComponent("quick.json"))
-		precondition(reopenedReplies.reply(for: keyA).isEmpty && reopenedReplies.reply(for: keyB) == "reply B")
+		try JSONEncoder().encode([keyA: "reply A", keyB: "reply B"]).write(to: quickFile)
+		let replies = QuickReplies(file: quickFile)
+		precondition(replies.draft(for: keyA) == .init(html: "reply A"))
+		guard var groupDraft = replies.draft(for: keyB) else { fatalError("Missing migrated quick reply") }
+		groupDraft.replyAll = true
+		replies.set(groupDraft, for: keyB)
+		replies.forget(account: "A")
+		let reopenedReplies = QuickReplies(file: quickFile)
+		precondition(reopenedReplies.draft(for: keyA) == nil && reopenedReplies.draft(for: keyB) == .init(html: "reply B", replyAll: true))
 
 		let origin = MailOrigin.server("mail.example.test")!
 		precondition(MailOrigin.same(origin, URL(string: "https://MAIL.example.test:443/api")!))
@@ -415,12 +421,13 @@ enum MailStateTests {
 		let pinnedReply = store.qualifiedID("1")
 		let secondary = Account(id: "second", email: "other@example.invalid", displayName: "Other", serverUrl: "http://127.0.0.1:1")
 		store.account = secondary; store.accountList = [account, secondary]
-		store.keepQuickReply("Late edit", source: pinnedReply)
-		precondition(store.quickReplies.reply(for: store.quickReplyKey("1")).isEmpty)
-		precondition(store.quickReplies.reply(for: store.quickReplyKey(pinnedReply)) == "Late edit")
+		let lateDraft = QuickReplies.Draft(html: "Late edit", replyAll: true)
+		store.keepQuickReply(lateDraft, source: pinnedReply)
+		precondition(store.quickReplies.draft(for: store.quickReplyKey("1")) == nil)
+		precondition(store.quickReplies.draft(for: store.quickReplyKey(pinnedReply)) == lateDraft)
 		store.accountList = [secondary]
-		store.keepQuickReply("After sign-out", source: pinnedReply)
-		precondition(store.quickReplies.reply(for: store.quickReplyKey(pinnedReply)) == "Late edit")
+		store.keepQuickReply(.init(html: "After sign-out"), source: pinnedReply)
+		precondition(store.quickReplies.draft(for: store.quickReplyKey(pinnedReply)) == lateDraft)
 		store.accountList = [account]; store.account = account
 		store.mailboxes = [Mailbox(id: "inbox", accountId: "test", name: "Inbox", parentId: nil,
 			role: "inbox", sortOrder: 0, totalEmails: 1501, unreadEmails: 2)]

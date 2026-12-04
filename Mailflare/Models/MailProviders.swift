@@ -85,7 +85,7 @@ struct MailProvider: Identifiable, Hashable {
 
 enum MailProviders {
 	static let workspaceHost = "workspace.sentlu.com"
-	static let sentlu = MailProvider(id: "sentlu", name: "Sentlu Workspace", color: 0x2240FC, kind: .sentlu, username: .email, domains: [])
+	static let sentlu = MailProvider(id: "sentlu", name: "Sentlu Workspace", color: SentluBrand.primary, kind: .sentlu, username: .email, domains: [])
 	static let custom = MailProvider(id: "custom", name: "Other mail server", color: 0x757575, kind: .custom, username: .email, domains: [])
 
 	/// Common providers with their published IMAP and SMTP settings.

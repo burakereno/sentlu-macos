@@ -59,6 +59,7 @@ enum SettingsSection: CaseIterable, Identifiable {
 
 /// Keys and defaults of the preferences that code outside the Settings view reads.
 enum ReadingSettings {
+	static let quickReplyAllKey = "defaultQuickReplyAll"
 	static let markReadDelayKey = "markReadDelay"
 	static let loadRemoteContentKey = "loadRemoteContent"
 	static let autoCheckUpdatesKey = "autoCheckUpdates"

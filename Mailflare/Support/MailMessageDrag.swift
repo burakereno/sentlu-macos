@@ -22,7 +22,7 @@ enum MailDropTarget {
 extension MailStore {
 	func dragProvider(for id: String) -> NSItemProvider {
 		let ids = Set(actionIDs(for: id))
-		let rows = messages.filter { ids.contains($0.id) }.map(dragRow)
+		let rows = actionSummaries(for: ids).map(dragRow)
 		let drag = MailMessageDrag(rows: rows)
 		draggedMessages = drag
 		let provider = NSItemProvider()
@@ -75,7 +75,11 @@ extension MailStore {
 		draggedMessages = nil
 		guard accepts(drag, at: target) else { return false }
 		let wanted = Dictionary(uniqueKeysWithValues: drag.rows.map { ($0.qualifiedID, $0) })
-		let ids = messages.compactMap { message -> String? in
+		let selectedIDs = Set(drag.rows.map { row in activeViewID == nil ? ViewMessageID.split(row.qualifiedID).message : row.qualifiedID })
+		let listed = Set(messages.map(\.id))
+		let index = inboxConversations
+		guard selectedIDs.allSatisfy({ listed.contains($0) || index?.rowIDs[$0] != nil }) else { return false }
+		let ids = actionSummaries(for: selectedIDs).compactMap { message -> String? in
 			let row = dragRow(message)
 			return wanted[row.qualifiedID] == row ? message.id : nil
 		}

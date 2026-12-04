@@ -248,6 +248,7 @@ private struct GeneralSettings: View {
 	@AppStorage(AppAppearance.key) private var appearance = AppAppearance.system.rawValue
 	@AppStorage(MessageAppearance.adaptKey) private var adaptColors = MessageAppearance.defaultAdaptation
 	@AppStorage(LeftSwipeAction.key) private var leftSwipe = LeftSwipeAction.trash
+	@AppStorage(ReadingSettings.quickReplyAllKey) private var quickReplyAll = false
 	@AppStorage(ReadingSettings.markReadDelayKey) private var markReadDelay = 0
 	@AppStorage(ReadingSettings.loadRemoteContentKey) private var loadRemote = false
 	@AppStorage(ReadingSettings.showAvatarsKey) private var showAvatars = true
@@ -278,6 +279,8 @@ private struct GeneralSettings: View {
 				isOn: $adaptColors)
 		}
 		SettingsGroup(title: "Emails") {
+			SettingsPicker(title: "Default quick reply", options: [("Reply", false), ("Reply All", true)], selection: $quickReplyAll)
+			SettingsDivider()
 			SettingsPicker(title: "Swipe left", options: [("Move to Trash", LeftSwipeAction.trash), ("Archive", .archive)], selection: $leftSwipe)
 			SettingsDivider()
 			SettingsToggle(

@@ -539,8 +539,7 @@ private struct MailPanes: View {
 	private func applicableActions(_ message: MessageSummary, role: String?) -> Set<HeaderAction> {
 		var set: Set<HeaderAction> = [.trash]
 		guard role != "drafts" else { return set }
-		set.formUnion([.reply, .forward])
-		if store.canReplyAll { set.insert(.replyAll) }
+		set.formUnion([.reply, .replyAll, .forward])
 		if role != "archive" { set.insert(.archive) }
 		if role != "junk" && role != "sent" { set.insert(.junk) }
 		if store.ai.isConfigured { set.insert(.summarize) }
@@ -574,9 +573,9 @@ private struct MailPanes: View {
 		case .reply: store.reply(to: message.id, all: false)
 		case .replyAll: store.reply(to: message.id, all: true)
 		case .forward: store.forward(message.id)
-		case .archive: store.archive(message.id)
-		case .trash: store.trash(message.id)
-		case .junk: store.junk(message.id)
+		case .archive: store.archive(ids: store.readerMoveTarget(for: message).ids)
+		case .trash: store.trash(ids: store.readerMoveTarget(for: message).ids)
+		case .junk: store.junk(ids: store.readerMoveTarget(for: message).ids)
 		case .summarize: store.summarizeSelected()
 		case .colors: store.toggleAdaptColors()
 		}
@@ -602,7 +601,7 @@ private struct MailPanes: View {
 	/// into the More menu, and come back as it widens.
 	private var messageActions: some View {
 		let message = store.multiSelection.isEmpty ? store.selectedMessage : nil
-		let role = message.map { store.role(of: $0) } ?? nil
+		let role = message.flatMap { store.role(of: store.readerMoveTarget(for: $0).anchor) }
 		let isDraft = role == "drafts"
 		var shown = message.map { applicableActions($0, role: role) } ?? []
 		let applicable = shown
@@ -628,16 +627,16 @@ private struct MailPanes: View {
 					if shown.contains(.reply) || shown.contains(.replyAll) || shown.contains(.forward) { separator }
 				}
 				if shown.contains(.archive) {
-					TitlebarIconButton(icon: .archive, help: "Archive (⌃⌘A)") { store.archive(message.id) }
+					TitlebarIconButton(icon: .archive, help: "Archive (⌃⌘A)") { store.archive(ids: store.readerMoveTarget(for: message).ids) }
 						.keyboardShortcut("a", modifiers: [.command, .control])
 				}
 				if shown.contains(.trash) {
 					TitlebarIconButton(icon: .trash, help: role == "trash" ? "Delete Permanently (⌘⌫)" : "Move to Trash (⌘⌫)",
-									   isEnabled: role != "trash" || !store.cleanupBusy) { store.trash(message.id) }
+									   isEnabled: role != "trash" || !store.cleanupBusy) { store.trash(ids: store.readerMoveTarget(for: message).ids) }
 						.keyboardShortcut(.delete, modifiers: .command)
 				}
 				if shown.contains(.junk) {
-					TitlebarIconButton(icon: .junk, help: "Move to Junk (⇧⌘J)") { store.junk(message.id) }
+					TitlebarIconButton(icon: .junk, help: "Move to Junk (⇧⌘J)") { store.junk(ids: store.readerMoveTarget(for: message).ids) }
 						.keyboardShortcut("j", modifiers: [.command, .shift])
 				}
 				if !isDraft {
@@ -698,12 +697,12 @@ private struct MailPanes: View {
 			Button("Block Contact") { store.block(message.sender, messageID: message.id) }
 			Button("Show Original") { store.original = message }
 			if role == "trash" {
-				Button("Delete Permanently", role: .destructive) { store.trash(message.id) }.disabled(store.cleanupBusy)
+				Button("Delete Permanently", role: .destructive) { store.trash(ids: store.readerMoveTarget(for: message).ids) }.disabled(store.cleanupBusy)
 			}
 			Section("Move to") {
-				Button("Archive") { store.archive(message.id) }.disabled(role == "archive")
-				Button("Spam") { store.junk(message.id) }.disabled(role == "junk")
-				if role != "trash" { Button("Trash") { store.trash(message.id) } }
+				Button("Archive") { store.archive(ids: store.readerMoveTarget(for: message).ids) }.disabled(role == "archive")
+				Button("Spam") { store.junk(ids: store.readerMoveTarget(for: message).ids) }.disabled(role == "junk")
+				if role != "trash" { Button("Trash") { store.trash(ids: store.readerMoveTarget(for: message).ids) } }
 			}
 		}
 	}

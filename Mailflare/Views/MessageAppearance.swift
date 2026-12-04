@@ -13,15 +13,23 @@ private actor PaletteClassifier {
 
 @MainActor @Observable
 final class MessagePalette {
-	private var result: (html: String, required: Bool)?
+	private var results: [(html: String, required: Bool)] = []
 
-	func choice(for html: String) -> Bool? { result?.html == html ? result?.required : nil }
+	func choice(for html: String) -> Bool? {
+		if html.utf8.count > MessageAppearance.classificationLimit { return true }
+		return results.last(where: { $0.html == html })?.required
+	}
 
 	func prepare(_ html: String?) async {
-		guard let html else { result = nil; return }
-		guard choice(for: html) == nil else { return }
+		guard let html, html.utf8.count <= MessageAppearance.classificationLimit else { return }
+		if let index = results.lastIndex(where: { $0.html == html }) {
+			if index != results.count - 1 { results.append(results.remove(at: index)) }
+			return
+		}
 		let required = await PaletteClassifier.shared.classify(html)
-		if !Task.isCancelled { result = (html, required) }
+		guard !Task.isCancelled, choice(for: html) == nil else { return }
+		if results.count == 12 { results.removeFirst() }
+		results.append((html, required))
 	}
 }
 
@@ -59,8 +67,10 @@ enum MessageAppearance {
 	}
 
 	/// Preserve the sender's palette for oversized messages without building an unbounded DOM.
+	static let classificationLimit = 512 * 1024
+
 	static func needsColorChoice(_ html: String) -> Bool {
-		if html.utf8.count > 512 * 1024 { return true }
+		if html.utf8.count > classificationLimit { return true }
 		return !supportsDark(html) && hasAuthoredColors(html)
 	}
 

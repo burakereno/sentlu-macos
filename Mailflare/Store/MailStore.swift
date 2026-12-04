@@ -143,7 +143,7 @@ final class MailStore {
 	@ObservationIgnored private(set) var avatars = AvatarCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sentlu-avatars", isDirectory: true))
 
 	var sidebar: SidebarItem = .allInboxes
-	var messages: [MessageSummary] = []
+	var messages: [MessageSummary] = [] { didSet { inboxCache = nil } }
 	var total = 0
 	var selectedID: String?
 	/// Several messages picked at once with Shift or Command; empty when one message (or none) is.
@@ -151,6 +151,7 @@ final class MailStore {
 	var multiSelection: Set<String> = []
 	let readerPalette = MessagePalette()
 	var detail: MessageDetail?
+	private(set) var detailLoadError: String?
 	var searchText = ""
 	/// Whether the open message's colors are re-made for the dark window (see `MessageAppearance`);
 	/// the toolbar's colors button flips it for that sender.
@@ -929,7 +930,7 @@ final class MailStore {
 		}
 		isSearchingServer = false
 		dropCaches()
-		messages = []; mailboxes = []; identities = []; detail = nil; selectedID = nil
+		messages = []; mailboxes = []; identities = []; detail = nil; detailLoadError = nil; selectedID = nil
 		if !keepComposer { compose = nil }
 		searchText = ""; scopeID = nil
 		chat.reset()
@@ -1037,6 +1038,10 @@ final class MailStore {
 		guard !lockedAccounts.contains(source.account), !removingAccounts.contains(source.account),
 			  let account = accountList.first(where: { $0.id == source.account }) else { return nil }
 		return MessageBrandCache.Lookup(accountID: account.id, server: account.serverUrl, messageID: source.message)
+	}
+
+	func cachedMessageBrand(_ lookup: MessageBrandCache.Lookup) -> NSImage? {
+		messageBrands.cachedImage(for: lookup)
 	}
 
 	func messageBrand(_ lookup: MessageBrandCache.Lookup) async -> NSImage? {
@@ -2944,22 +2949,106 @@ final class MailStore {
 		if let sender = selectedMessage?.fromEmail { MessageAppearance.setAdapts(adaptColors, sender: sender) }
 	}
 
+	@ObservationIgnored private var inboxCache: (context: String, revision: Int, index: InboxConversations)?
+	@ObservationIgnored private var readerThreadCache: (source: String, folder: String, thread: String, revision: Int, members: [ConversationMember])?
+
+	var inboxConversations: InboxConversations? {
+		guard !isSearchActive else { return nil }
+		switch sidebar {
+		case .allInboxes: break
+		case .mailbox(let id) where mailbox(id)?.role == "inbox": break
+		default: return nil
+		}
+		// Track the list even on a cache hit. Scroll and hover redraws reuse its index.
+		let listed = messages
+		let context = listContext
+		if let cache = inboxCache, cache.context == context, cache.revision == mailRevision { return cache.index }
+		var index = InboxConversations()
+		let byAccount = Dictionary(grouping: listed) { owner(of: $0.id).account }
+		for (account, rows) in byAccount {
+			for (_, inbox) in Dictionary(grouping: rows, by: \.mailboxId) {
+				guard let first = inbox.first else { continue }
+				index.add(inbox, members: conversationMembers(anchoredAt: first, account: account, threads: Set(inbox.map(\.threadId))))
+			}
+		}
+		index.sortRows()
+		inboxCache = (context, mailRevision, index)
+		return index
+	}
+
+	/// Read only local envelopes. A collapsed message never starts a body download.
+	private func conversationMembers(anchoredAt anchor: MessageSummary, account: String, threads: Set<String>) -> [ConversationMember] {
+		guard let core, !lockedAccounts.contains(account), !removingAccounts.contains(account) else { return [] }
+		let boxes = mailboxes(of: account)
+		guard let folder = boxes.first(where: { $0.id == anchor.mailboxId }),
+			  !["junk", "trash", "drafts"].contains(folder.role) else { return [] }
+		let roots = Set(Self.addressMailboxes(in: boxes).map(\.id))
+		let parents = Dictionary(uniqueKeysWithValues: boxes.compactMap { box in box.parentId.map { (box.id, $0) } })
+		var root = folder.id
+		var visited = Set<String>()
+		while !roots.contains(root), let parent = parents[root], visited.insert(root).inserted { root = parent }
+		let scope = roots.isEmpty ? nil : searchMailboxIDs(for: .init(id: account, inboxIDs: [root]))
+		let folders = boxes.filter {
+			(scope?.contains($0.id) ?? true) && !["junk", "trash", "drafts"].contains($0.role)
+		}.map(\.id)
+		guard let loaded = try? core.conversationMembers(accountId: account, threadIds: Array(threads.subtracting([""])), mailboxIds: folders) else { return [] }
+		var members = loaded
+		// Gmail stores label copies under different local IDs. Prefer the selected folder's copy.
+		if Set(loaded.map { $0.summary.mailboxId }).count > 1, folderSupport(accountID: account)?.noun == "label",
+		   let keys = try? core.gmailMessageIds(accountId: account, messageIds: loaded.map { $0.summary.id }) {
+			var preferred: [String: String] = [:]
+			for item in loaded {
+				let row = item.summary
+				if let key = keys[row.id], preferred[key] == nil || row.mailboxId == folder.id { preferred[key] = row.id }
+			}
+			members = loaded.filter { item in keys[item.summary.id].map { preferred[$0] == item.summary.id } ?? true }
+		}
+		if accountID(of: anchor) != nil {
+			for i in members.indices { members[i].summary = tag(members[i].summary, account) }
+		}
+		return members
+	}
+
+	func readerConversation(for message: MessageSummary) -> [ConversationMember] {
+		if let inbox = inboxConversations {
+			let members = inbox.members(for: message.id)
+			if !members.isEmpty || messages.contains(where: { $0.id == message.id }) { return members }
+		}
+		let source = qualifiedID(message.id)
+		if let cache = readerThreadCache, cache.source == source, cache.folder == message.mailboxId,
+		   cache.thread == message.threadId, cache.revision == mailRevision { return cache.members.count > 1 ? cache.members : [] }
+		let members = conversationMembers(anchoredAt: message, account: owner(of: source).account, threads: [message.threadId])
+		readerThreadCache = (source, message.mailboxId, message.threadId, mailRevision, members)
+		return members.count > 1 ? members : []
+	}
+
+	var selectedListRowID: String? {
+		selectedID.map { inboxConversations?.rowIDs[$0] ?? $0 }
+	}
+
+	func actionSummaries(for ids: Set<String>) -> [MessageSummary] {
+		var found = messages.filter { ids.contains($0.id) }
+		for id in ids.subtracting(found.map(\.id)) {
+			let source = owner(of: id)
+			if var row = try? core?.messageSummary(accountId: source.account, messageId: source.message) {
+				row.id = id
+				found.append(row)
+			}
+		}
+		return found
+	}
+
+	func openInboxRow(_ message: MessageSummary) {
+		let latest = inboxConversations?.latest(message) ?? message
+		select(latest.id)
+	}
+
 	var selectedMessage: MessageSummary? {
 		guard let selectedID else { return nil }
 		if let listed = messages.first(where: { $0.id == selectedID }) { return listed }
 		// An older delivered notification can open mail beyond the first page of the list.
+		if let index = inboxConversations, let member = index.members(for: selectedID).first(where: { $0.summary.id == selectedID }) { return member.summary }
 		return notificationSelection?.id == selectedID ? notificationSelection : nil
-	}
-
-	/// Whether Reply All would reach anyone beyond Reply: the reply target (Reply-To, else the
-	/// sender) and every To/Cc recipient, less this account's own addresses, come to more than one.
-	/// False until the body has loaded.
-	var canReplyAll: Bool {
-		guard let detail, detail.summary.id == selectedID else { return false }
-		let mine = Set(identities(forAccount: owner(of: detail.summary.id).account).map { $0.email.lowercased() })
-		let target = detail.replyTo.isEmpty ? [detail.summary.fromEmail] : detail.replyTo.map(\.email)
-		let everyone = target + (detail.to + detail.cc).map(\.email)
-		return Set(everyone.map { $0.lowercased() }).subtracting(mine).count > 1
 	}
 
 	// MARK: Selection and body
@@ -3125,34 +3214,58 @@ final class MailStore {
 
 	func select(_ id: String?, notification: MessageSummary? = nil) {
 		multiSelection = []
-		guard id != selectedID else { return }
+		guard id != selectedID else {
+			if detailLoadError != nil { retrySelectedDetail() }
+			return
+		}
 		notificationSelection = notification
 		selectedID = id
 		detail = nil
+		detailLoadError = nil
 		refreshAdaptColors()
 		detailTask?.cancel()
+		detailTask = nil
 		markReadTask?.cancel()
 		guard let id, let core else { return }
 		let (acct, raw) = owner(of: id)
-		guard !lockedAccounts.contains(acct) else { selectedID = nil; return }
+		guard !lockedAccounts.contains(acct), !removingAccounts.contains(acct) else { selectedID = nil; return }
 		if let m = selectedMessage, !m.seen {
 			if openedContext != listContext { opened.removeAll(); openedContext = listContext }
 			opened[id] = m
 			scheduleMarkRead(id)
 		}
-		if let cached = try? core.cachedMessage(accountId: acct, messageId: raw) {
-			learnAttachmentName(from: cached, account: acct)
+		loadReaderDetail(id, account: acct, rawID: raw, core: core)
+	}
+
+	func retrySelectedDetail() {
+		guard let id = selectedID, let core, detail == nil, detailTask == nil else { return }
+		let (account, raw) = owner(of: id)
+		guard !lockedAccounts.contains(account), !removingAccounts.contains(account) else { return }
+		loadReaderDetail(id, account: account, rawID: raw, core: core)
+	}
+
+	private func loadReaderDetail(_ id: String, account: String, rawID: String, core: MailCore) {
+		detailLoadError = nil
+		if let cached = try? core.cachedMessage(accountId: account, messageId: rawID) {
+			learnAttachmentName(from: cached, account: account)
 			detail = Self.tagged(cached, id: id)
 			return
 		}
 		detailTask = Task { [weak self] in
-			do {
-				guard let self else { return }
-				let body = try await self.loadSelectedBody(raw, account: acct, core: core)
-				self.learnAttachmentName(from: body, account: acct)
-				if !Task.isCancelled, !self.lockedAccounts.contains(acct), self.selectedID == id,
-				   self.owner(of: id).account == acct { self.detail = Self.tagged(body, id: id) }
-			} catch { if !Task.isCancelled { self?.banner = describe(error) } }
+			guard let self else { return }
+			let result: Result<MessageDetail, Error>
+			do { result = .success(try await self.loadSelectedBody(rawID, account: account, core: core)) }
+			catch { result = .failure(error) }
+			guard !Task.isCancelled, self.selectedID == id, self.owner(of: id).account == account else { return }
+			self.detailTask = nil
+			guard !self.lockedAccounts.contains(account), !self.removingAccounts.contains(account) else { return }
+			switch result {
+			case .success(let body):
+				self.learnAttachmentName(from: body, account: account)
+				self.detail = Self.tagged(body, id: id)
+			case .failure(let error):
+				self.detailLoadError = describe(error)
+			}
 		}
 	}
 
@@ -3169,7 +3282,7 @@ final class MailStore {
 
 	/// Command click: adds `id` to the picked messages, or takes it out.
 	func toggleSelection(of id: String) {
-		var picked = multiSelection.isEmpty ? Set(selectedID.map { [$0] } ?? []) : multiSelection
+		var picked = multiSelection.isEmpty ? Set(selectedListRowID.map { [$0] } ?? []) : multiSelection
 		if picked.contains(id) { picked.remove(id) } else { picked.insert(id) }
 		switch picked.count {
 		case 0: select(nil)
@@ -3180,7 +3293,22 @@ final class MailStore {
 
 	/// The messages an action from the list applies to: the picked ones when `id` is among them.
 	func actionIDs(for id: String) -> [String] {
-		multiSelection.contains(id) ? messages.map(\.id).filter(multiSelection.contains) : [id]
+		listActionIDs(for: multiSelection.contains(id) ? multiSelection : [id])
+	}
+
+	/// The Inbox toolbar acts on the displayed list row, even when its newest reply is in Sent.
+	func readerMoveTarget(for message: MessageSummary) -> (anchor: MessageSummary, ids: [String]) {
+		guard let index = inboxConversations, let rowID = index.rowIDs[message.id],
+			  let anchor = index.rows.first(where: { $0.id == rowID }) else { return (message, [message.id]) }
+		return (anchor, listActionIDs(for: [rowID]))
+	}
+
+	func listActionIDs(for selected: Set<String>) -> [String] {
+		guard let index = inboxConversations else { return selected.sorted() }
+		return selected.flatMap { rowID -> [String] in
+			guard let thread = index.threads[rowID], let anchor = thread.first(where: { $0.summary.id == rowID }) else { return [rowID] }
+			return thread.filter { $0.summary.mailboxId == anchor.summary.mailboxId }.map { $0.summary.id }
+		}
 	}
 
 	// User edits keep only the property they changed. Undoing a move preserves later read/flag changes.
@@ -3270,7 +3398,8 @@ final class MailStore {
 	}
 
 	private func refreshAfterEdit(affected: Set<String>) {
-		if let anchor = selectedID, let i = messages.firstIndex(where: { $0.id == anchor }), affected.contains(qualifiedID(anchor)) {
+		if let anchor = selectedID, let rowID = selectedListRowID, let i = messages.firstIndex(where: { $0.id == rowID }),
+		   affected.contains(qualifiedID(anchor)) || affected.contains(qualifiedID(rowID)) {
 			let candidates = (Array(messages.suffix(from: i + 1)) + messages.prefix(i).reversed())
 				.map(\.id).filter { !affected.contains(qualifiedID($0)) }
 			selectionRecovery = (anchor, candidates)
@@ -3288,7 +3417,9 @@ final class MailStore {
 		guard let recovery = selectionRecovery else { return }
 		selectionRecovery = nil
 		guard selectedID == recovery.anchor else { return }
-		if !visible.contains(recovery.anchor) { select(recovery.candidates.first(where: visible.contains) ?? messages.first?.id) }
+		if !visible.contains(recovery.anchor), inboxConversations?.rowIDs[recovery.anchor] == nil {
+			select(recovery.candidates.first(where: visible.contains) ?? messages.first?.id)
+		}
 	}
 
 	static func destination(forRole role: String, source: Mailbox, in boxes: [Mailbox]) -> Mailbox? {
@@ -3488,14 +3619,14 @@ final class MailStore {
 
 	func toggleFlag(ids: [String]) {
 		let requested = Set(ids)
-		let selected = messages.filter { requested.contains($0.id) }
+		let selected = actionSummaries(for: requested)
 		let flagged = !selected.allSatisfy(\.flagged)
 		edit(ids, named: flagged ? "Flag" : "Remove Flag") { _, _ in .flagged(flagged) }
 	}
 
 	func toggleRead(ids: [String]) {
 		let requested = Set(ids)
-		let read = !messages.filter { requested.contains($0.id) }.allSatisfy(\.seen)
+		let read = !actionSummaries(for: requested).allSatisfy(\.seen)
 		changeRead(ids, read: read)
 	}
 
@@ -3913,10 +4044,10 @@ final class MailStore {
 		return ViewMessageID.make(account: target.account, message: target.message)
 	}
 
-	func keepQuickReply(_ html: String, source: String) {
+	func keepQuickReply(_ draft: QuickReplies.Draft, source: String) {
 		guard let account = ViewMessageID.split(source).account, accountList.contains(where: { $0.id == account }),
 			  !removingAccounts.contains(account) else { return }
-		quickReplies.set(html, for: quickReplyKey(source))
+		quickReplies.set(draft, for: quickReplyKey(source))
 	}
 
 	/// The key a listed message's reply is kept under.
@@ -3930,6 +4061,7 @@ final class MailStore {
 		let id = UUID()
 		let html: String
 		let to: String
+		let cc: String
 		let accountID: String
 		let date: Date
 	}
@@ -3958,28 +4090,59 @@ final class MailStore {
 		if registeringReplies == 0 { earlyReceipts.removeAll() }
 	}
 
-	/// Sends `html` as a reply to a listed message, as the composer's Reply would: to the sender, with
-	/// subject and quoted original. The editor clears when the outbox accepts the reply.
+	struct QuickReplyAllPreview {
+		fileprivate let source: String
+		fileprivate let template: ComposeTemplate
+		var to: [EmailAddress] { template.to }
+		var cc: [EmailAddress] { template.cc }
+	}
+
+	func prepareQuickReplyAll(to id: String) async throws -> QuickReplyAllPreview {
+		let source = qualifiedID(id)
+		let (acct, raw) = owner(of: source)
+		guard let core, availableAccounts.contains(where: { $0.id == acct }) else {
+			throw CoreError.InvalidInput(message: "This account is unavailable.")
+		}
+		// Let the reader finish fetching this message before asking the core for its reply headers.
+		if detail == nil, let selectedID, qualifiedID(selectedID) == source { await detailTask?.value }
+		try Task.checkCancellation()
+		let template = try await core.composeTemplate(accountId: acct, messageId: raw, kind: .replyAll)
+		return QuickReplyAllPreview(source: source, template: template)
+	}
+
+	/// Uses the same recipient and threading rules as the full composer.
 	/// Only a delivery receipt adds it to the reader.
-	func sendQuickReply(to id: String, html: String, attachments: [OutgoingAttachment] = [], onQueued: @escaping () -> Void, onFailure: @escaping () -> Void) {
+	func sendQuickReply(to id: String, content: QuickReplies.Draft, preview: QuickReplyAllPreview? = nil,
+						attachments: [OutgoingAttachment] = [], onQueued: @escaping () -> Void, onFailure: @escaping () -> Void) {
 		guard let core else { onFailure(); return }
-		let (acct, raw) = owner(of: id)
-		let key = quickReplyKey(id)
+		let source = qualifiedID(id)
+		let (acct, raw) = owner(of: source)
+		let key = quickReplyKey(source)
 		Task {
 			do {
+				let template: ComposeTemplate
+				if content.replyAll {
+					guard let preview, preview.source == source else {
+						throw CoreError.InvalidInput(message: "Review the recipients before sending.")
+					}
+					template = preview.template
+				} else {
+					template = try await core.composeTemplate(accountId: acct, messageId: raw, kind: .reply)
+				}
 				await refreshSignatures(acct)
-				var reply = draft(from: try await core.composeTemplate(accountId: acct, messageId: raw, kind: .reply), title: "Reply", accountID: acct)
+				var reply = draft(from: template, title: content.replyAll ? "Reply All" : "Reply", accountID: acct)
 				// The template's body is the signature, which goes below what was written.
-				reply.body = reply.body.isEmpty ? html : html + reply.body
+				reply.body = content.html + reply.body
 				reply.attachments += attachments
 				let message = try outgoing(reply)
 				guard !message.to.isEmpty else { throw CoreError.InvalidInput(message: "This message has no address to reply to.") }
-				let sent = SentReply(html: html, to: message.to.map(\.formatted).joined(separator: ", "), accountID: acct, date: .now)
+				let sent = SentReply(html: content.html, to: message.to.map(\.formatted).joined(separator: ", "),
+									 cc: message.cc.map(\.formatted).joined(separator: ", "), accountID: acct, date: .now)
 				registeringReplies += 1
 				enqueue(message, accountID: acct, send: true, showsProgress: false, onSuccess: { [self] clientID in
 					defer { registeredReply() }
 					guard accountList.contains(where: { $0.id == acct }) else { return }
-					quickReplies.set("", for: key)
+					if quickReplies.draft(for: key) == content { quickReplies.set(.init(), for: key) }
 					let receipt = QuickReplies.key(account: acct, message: clientID)
 					pendingReplies[receipt] = PendingReply(messageKey: key, reply: sent)
 					if earlyReceipts.remove(receipt) != nil {
