@@ -476,7 +476,7 @@ struct ComposeView: View {
 	private func recipientRow(_ title: String, text: Binding<String>) -> some View {
 		HStack(alignment: .firstTextBaseline, spacing: 8) {
 			label(title)
-			ComposeRecipientField(text: text, title: title) { store.suggestions($0, for: draft) }
+			ComposeRecipientField(text: text, title: title, accountID: store.composeAccount(for: draft)) { await store.suggestions($0, for: draft) }
 			if title == "To" { ccToggles }
 		}
 		.composeHeaderRow()

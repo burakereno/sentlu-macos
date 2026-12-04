@@ -474,9 +474,9 @@ final class MailStore {
 	@ObservationIgnored private var pollTask: Task<Void, Never>?
 	@ObservationIgnored private lazy var realtime = MailRealtime(
 		secret: { [weak self] in self?.credentials.load(accountId: $0) },
-		listenToGmail: { [weak self] id, event in
+		listenToIMAP: { [weak self] id, event in
 			guard let core = self?.core else { return 300 }
-			return try await GmailInboxListener.listen(core, accountID: id, event: event)
+			return try await IMAPInboxListener.listen(core, accountID: id, event: event)
 		},
 		availabilityChanged: { [weak self] in self?.imapSenderBrands.setOnline($0) },
 		eventReceived: { [weak self] id, event in
@@ -941,13 +941,13 @@ final class MailStore {
 	func signOut(_ target: Account) async {
 		guard let core, removingAccounts.insert(target.id).inserted else { return }
 		defer { removingAccounts.remove(target.id) }
-		let watchesGmail = MailRealtime.Account(id: target.id, email: target.email, serverURL: target.serverUrl)?.transport == .gmail
-		if watchesGmail { configureRealtime() }
+		let watchesIMAP = MailRealtime.Account(id: target.id, email: target.email, serverURL: target.serverUrl)?.transport == .imapIdle
+		if watchesIMAP { configureRealtime() }
 		if account?.id == target.id { chat.stop() }
 		do {
 			try await core.signOut(accountId: target.id)
 		} catch {
-			if watchesGmail {
+			if watchesIMAP {
 				removingAccounts.remove(target.id)
 				configureRealtime()
 			}
@@ -1402,7 +1402,7 @@ final class MailStore {
 		let liveAccounts = accountList.compactMap { account -> MailRealtime.Account? in
 			guard !lockedAccounts.contains(account.id),
 				  let live = MailRealtime.Account(id: account.id, email: account.email, serverURL: account.serverUrl),
-				  live.transport != .gmail || !removingAccounts.contains(account.id) else { return nil }
+				  live.transport != .imapIdle || !removingAccounts.contains(account.id) else { return nil }
 			return live
 		}
 		let monitorIMAP = availableAccounts.contains { !removingAccounts.contains($0.id) && $0.serverUrl.hasPrefix("imap://") }
@@ -2900,7 +2900,6 @@ final class MailStore {
 	private func fetchOlder() {
 		guard let core, !isLoadingMore, !reachedEnd, !loadMoreFailed, !olderSources.isEmpty else { return }
 		let sources = olderSources, context = listContext
-		let before = sources.reduce(0) { $0 + Int((try? core.messageCount(accountId: $1.account, folder: $1.folder)) ?? 0) }
 		isLoadingMore = true
 		olderTask = Task { [weak self] in
 			// Sources in different accounts don't wait on each other.
@@ -2914,15 +2913,11 @@ final class MailStore {
 			let fetched = results.reduce(0) { $0 + ($1 ?? 0) }
 			self.olderTask = nil
 			self.isLoadingMore = false
+			self.loadMoreFailed = results.contains(where: { $0 == nil })
 			if fetched > 0 {
 				self.invalidateCaches()
 				self.reload()
-				// Rows the store already held: nothing older came, so don't ask again.
-				let after = sources.reduce(0) { $0 + Int((try? core.messageCount(accountId: $1.account, folder: $1.folder)) ?? 0) }
-				if after <= before { self.reachedEnd = true }
-			} else if results.contains(where: { $0 == nil }) {
-				self.loadMoreFailed = true
-			} else {
+			} else if !self.loadMoreFailed {
 				self.reachedEnd = true
 			}
 		}
@@ -3805,7 +3800,7 @@ final class MailStore {
 		var id: String { ViewMessageID.make(account: accountID, message: identity.id) }
 	}
 
-	private func composeAccount(for draft: ComposeDraft) -> String {
+	func composeAccount(for draft: ComposeDraft) -> String {
 		draft.senderAccountID ?? draft.accountID ?? accountID
 	}
 
@@ -4170,10 +4165,12 @@ final class MailStore {
 		}
 	}
 
-	func suggestions(_ prefix: String, for draft: ComposeDraft) -> [EmailAddress] {
+	func suggestions(_ prefix: String, for draft: ComposeDraft) async -> [EmailAddress] {
 		let id = composeAccount(for: draft)
 		guard let core, prefix.count >= 2, !removingAccounts.contains(id), availableAccounts.contains(where: { $0.id == id }) else { return [] }
-		return (try? core.suggestContacts(accountId: id, prefix: prefix, limit: 5)) ?? []
+		let matches = await Task.detached(priority: .userInitiated) { (try? core.suggestContacts(accountId: id, prefix: prefix, limit: 5)) ?? [] }.value
+		guard !lockedAccounts.contains(id), !removingAccounts.contains(id), availableAccounts.contains(where: { $0.id == id }) else { return [] }
+		return matches
 	}
 
 	// MARK: Attachments

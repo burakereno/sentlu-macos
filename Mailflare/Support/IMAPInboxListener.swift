@@ -2,7 +2,7 @@ import Foundation
 import MailflareCore
 
 /// Keeps the FFI watch tied to the Swift task that owns the connection.
-final class GmailInboxListener: GmailIdleListener {
+final class IMAPInboxListener: GmailIdleListener {
 	private let continuation: AsyncStream<GmailIdleEvent>.Continuation
 
 	private init(_ continuation: AsyncStream<GmailIdleEvent>.Continuation) {
@@ -18,7 +18,7 @@ final class GmailInboxListener: GmailIdleListener {
 	static func listen(_ core: MailCore, accountID: String, event: (MailRealtime.Event) -> Void) async throws -> TimeInterval? {
 		try Task.checkCancellation()
 		let (updates, continuation) = AsyncStream<GmailIdleEvent>.makeStream(bufferingPolicy: .bufferingNewest(2))
-		let watch = try core.startGmailIdle(accountId: accountID, listener: GmailInboxListener(continuation))
+		let watch = try core.startImapIdle(accountId: accountID, listener: IMAPInboxListener(continuation))
 		return await withTaskCancellationHandler {
 			var opened = false
 			for await update in updates {

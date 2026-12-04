@@ -469,6 +469,8 @@ enum MailStateTests {
 				('test','saved','saved','drafts','test@example.invalid',0);
 			INSERT INTO mailboxes (account_id,id,name,role) VALUES ('test','drafts','Drafts','drafts');
 			INSERT INTO bodies (account_id,id,html,fetched_at) VALUES ('test','saved','<p>Review</p>',0);
+			INSERT INTO draft_headers (account_id,id,bcc,in_reply_to) VALUES
+				('test','saved','[{"email":"blind@example.invalid"}]','parent@example.invalid');
 			"""
 		precondition(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK, String(cString: sqlite3_errmsg(database)))
 		store.accountList = [primary, secondary]
@@ -487,9 +489,11 @@ enum MailStateTests {
 		let choices = store.composeSenders(for: draft)
 		precondition(choices.count == 2 && Set(choices.map(\.id)).count == 2)
 		precondition(store.composeSender(for: draft)?.accountID == primary.id)
-		precondition(store.suggestions("fixture", for: draft).map(\.email) == ["fixture-primary@example.invalid"])
+		let primarySuggestions = await store.suggestions("fixture", for: draft)
+		precondition(primarySuggestions.map(\.email) == ["fixture-primary@example.invalid"])
 		precondition(store.chooseSender(choices[1], for: &draft))
-		precondition(store.suggestions("fixture", for: draft).map(\.email) == ["fixture-secondary@example.invalid"])
+		let secondarySuggestions = await store.suggestions("fixture", for: draft)
+		precondition(secondarySuggestions.map(\.email) == ["fixture-secondary@example.invalid"])
 		precondition(store.composeSender(for: draft)?.identity.email == secondary.email)
 		var reply = ComposeDraft()
 		reply.accountID = primary.id
@@ -562,6 +566,7 @@ enum MailStateTests {
 		try await store.reviewDraft("saved", accountID: primary.id)
 		let reviewed = store.compose!
 		precondition(reviewed.replacesDraftID == "saved" && reviewed.accountID == primary.id)
+		precondition(Addresses.parse(reviewed.bcc).map(\.email) == ["blind@example.invalid"] && reviewed.inReplyTo == "parent@example.invalid")
 		try await store.reviewDraft("saved", accountID: primary.id)
 		precondition(store.compose?.id == reviewed.id, "Repeated review replaced the user's editor")
 		store.closeComposer(reviewed.id)

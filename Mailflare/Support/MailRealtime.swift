@@ -6,7 +6,7 @@ import Network
 @MainActor
 final class MailRealtime {
 	struct Account: Equatable {
-		enum Transport: Equatable { case workspace(URL), gmail }
+		enum Transport: Equatable { case workspace(URL), imapIdle }
 		let id: String
 		let email: String
 		let transport: Transport
@@ -16,8 +16,8 @@ final class MailRealtime {
 			self.email = email
 			if let origin = MailOrigin.server(serverURL) {
 				transport = .workspace(origin)
-			} else if serverURL.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("imap://imap.gmail.com") == .orderedSame {
-				transport = .gmail
+			} else if ["imap://imap.gmail.com", "imap://imap.mail.me.com"].contains(serverURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+				transport = .imapIdle
 			} else {
 				return nil
 			}
@@ -42,18 +42,18 @@ final class MailRealtime {
 	private var lastInterface: [String]?
 	private var wakeObservers: [NSObjectProtocol] = []
 	private let secret: (String) -> String?
-	private let listenToGmail: (String, (Event) -> Void) async throws -> TimeInterval?
+	private let listenToIMAP: (String, (Event) -> Void) async throws -> TimeInterval?
 	private let availabilityChanged: (Bool) -> Void
 	private let eventReceived: (String, Event) -> Void
 
 	init(
 		secret: @escaping (String) -> String?,
-		listenToGmail: @escaping (String, (Event) -> Void) async throws -> TimeInterval?,
+		listenToIMAP: @escaping (String, (Event) -> Void) async throws -> TimeInterval?,
 		availabilityChanged: @escaping (Bool) -> Void = { _ in },
 		eventReceived: @escaping (String, Event) -> Void
 	) {
 		self.secret = secret
-		self.listenToGmail = listenToGmail
+		self.listenToIMAP = listenToIMAP
 		self.availabilityChanged = availabilityChanged
 		self.eventReceived = eventReceived
 	}
@@ -82,14 +82,14 @@ final class MailRealtime {
 
 	func safetyInterval(for id: String) -> TimeInterval {
 		// A network can silently drop an IMAP session without closing the socket.
-		accounts[id]?.transport == .gmail ? 5 * 60 : 30 * 60
+		accounts[id]?.transport == .imapIdle ? 5 * 60 : 30 * 60
 	}
 
 	private func connectMissing() {
 		for (id, account) in accounts where watches[id] == nil && canReach(id) {
 			let token = UUID()
-			let task = Task { [weak self, secret, listenToGmail] in
-				await Self.watch(account, secret: { secret(id) }, listenToGmail: listenToGmail, event: { [weak self] event in
+			let task = Task { [weak self, secret, listenToIMAP] in
+				await Self.watch(account, secret: { secret(id) }, listenToIMAP: listenToIMAP, event: { [weak self] event in
 					guard let self, self.watches[id]?.token == token else { return }
 					switch event {
 					case .opened: self.connected.insert(id)
@@ -211,7 +211,7 @@ final class MailRealtime {
 
 	private static func watch(
 		_ account: Account, secret: () -> String?,
-		listenToGmail: (String, (Event) -> Void) async throws -> TimeInterval?, event: @escaping (Event) -> Void
+		listenToIMAP: (String, (Event) -> Void) async throws -> TimeInterval?, event: @escaping (Event) -> Void
 	) async {
 		var url: URL?
 		var delay: TimeInterval = 2
@@ -221,9 +221,9 @@ final class MailRealtime {
 				var started: Date?
 				defer { if let started, Date().timeIntervalSince(started) > 60 { delay = 2 } }
 				switch account.transport {
-				case .gmail:
+				case .imapIdle:
 					started = Date()
-					suggested = try await listenToGmail(account.id, event)
+					suggested = try await listenToIMAP(account.id, event)
 				case .workspace(let origin):
 					guard let key = secret() else { throw Failure(retryAfter: 300) }
 					let auth = "Basic " + Data("\(account.email):\(key)".utf8).base64EncodedString()
